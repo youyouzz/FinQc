@@ -26,6 +26,9 @@ class MultiFactorParams:
     universe_size: int = 500  # Rank only the largest N eligible stocks by market cap.
     holdings: int = 50
     invested: Decimal = Decimal("0.98")  # Total target weight; the rest stays in cash.
+    universe_skip: int = (
+        0  # Skip the largest N first (500: ranks 501 to 500 + universe_size).
+    )
     model: Composite = field(default=US_PRICE)
     window: int = stock.WINDOW  # Closes per stock handed to the factors.
 
@@ -34,6 +37,8 @@ class MultiFactorParams:
             raise ValueError("holdings must be positive and at most universe_size")
         if not 0 < self.invested <= 1:
             raise ValueError("invested must be in (0, 1]")
+        if self.universe_skip < 0:
+            raise ValueError("universe_skip must be nonnegative")
         unknown = (
             set(self.model.factors) - set(stock.FACTORS) - set(fundamentals.FACTORS)
         )

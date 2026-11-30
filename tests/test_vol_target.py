@@ -146,3 +146,11 @@ def test_daily_vol_target_cuts_exposure_after_a_volatility_spike(
     assert strategy.applied is not None and strategy.applied < 0.5
     # The selection itself still changed only on rebalance dates.
     assert strategy.last_rebalance in rebalance_on
+
+
+def test_universe_skip_takes_the_next_ranks() -> None:
+    from finqc.strategies.portfolio import select_universe
+
+    caps = {"A": 5.0, "B": 4.0, "C": 3.0, "D": 2.0, "E": None}
+    assert select_universe(caps, 2, skip=1) == ["B", "C"]
+    assert select_universe(caps, 10, skip=3) == ["D"]

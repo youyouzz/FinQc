@@ -6,9 +6,11 @@
     python -m finqc.research.us_equity <snapshot> --overlay                         # + us_exposure
     python -m finqc.research.us_equity <snapshot> --model combined                  # + fundamentals
     python -m finqc.research.us_equity <snapshot> --vol-target 0.15 --schedule daily_close
+    python -m finqc.research.us_equity <snapshot> --universe-skip 500                # mid caps
 
 Writes the replayable TradeMaster bundle (`request.json`, `result.json`) and `summary.json`
-under `data/runs/us-equity/`. The benchmark is SPY's adjusted close from the same cleaned data.
+under `data/runs/us-equity/`. Benchmarks are SPY and `--benchmark` (adjusted closes from the same
+cleaned data).
 """
 
 from __future__ import annotations
@@ -76,10 +78,12 @@ def performance(sessions: Sequence[date], values: Sequence[float]) -> dict[str, 
     }
 
 
-def benchmark(clean: Path, start: date, end: date) -> list[tuple[date, float]]:
+def benchmark(
+    clean: Path, start: date, end: date, symbol: str = "SPY.US"
+) -> list[tuple[date, float]]:
     relation = duckdb.sql(f"""
         SELECT session, adj_close FROM read_parquet('{clean / "daily.parquet"}')
-        WHERE symbol = 'SPY.US' AND session BETWEEN DATE '{start}' AND DATE '{end}'
+        WHERE symbol = '{symbol}' AND session BETWEEN DATE '{start}' AND DATE '{end}'
           AND adj_close IS NOT NULL
         ORDER BY session
     """)
@@ -126,6 +130,12 @@ def main() -> None:
     parser.add_argument("--universe", type=int, default=MomentumParams.universe_size)
     parser.add_argument("--holdings", type=int, default=MomentumParams.holdings)
     parser.add_argument(
+        "--universe-skip",
+        type=int,
+        default=0,
+        help="multi-factor only: skip the largest N stocks (500 = ranks 501-1000)",
+    )
+    parser.add_argument(
         "--overlay",
         action="store_true",
         help="scale holdings by the us_exposure market factor",
@@ -151,6 +161,9 @@ def main() -> None:
         choices=("week_end", "daily_close"),
         default="week_end",
         help="decision days; stock selection stays on the first week-end of each month",
+    )
+    parser.add_argument(
+        "--benchmark", default="SPY.US", help="second benchmark symbol, e.g. IJH.US"
     )
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     args = parser.parse_args()
@@ -183,6 +196,8 @@ def main() -> None:
     }
     strategy: MonthlySelection
     params: dict[str, Any]
+    if args.strategy == "momentum" and args.universe_skip:
+        parser.error("--universe-skip applies to the multi-factor strategy only")
     if args.strategy == "momentum":
         momentum = MomentumParams(universe_size=args.universe, holdings=args.holdings)
         strategy = Momentum(
@@ -196,6 +211,7 @@ def main() -> None:
         multifactor = MultiFactorParams(
             universe_size=args.universe,
             holdings=args.holdings,
+            universe_skip=args.universe_skip,
             model=parse_weights(MODELS[args.model], args.weights),
         )
         table = None
@@ -244,6 +260,7 @@ def main() -> None:
     start_index = max(0, equity.index(invested[0]) - 1)
     window = equity[start_index:]
     spy = benchmark(args.clean, window[0][0], window[-1][0])
+    other = benchmark(args.clean, window[0][0], window[-1][0], args.benchmark)
 
     traded = sum(
         Decimal(f["quantity"]) * Decimal(f["price"]) / 100_000_000 for f in result.fills
@@ -264,6 +281,10 @@ def main() -> None:
         "measured_to": window[-1][0].isoformat(),
         "strategy": performance([d for d, _ in window], [v for _, v in window]),
         "spy": performance([d for d, _ in spy], [v for _, v in spy]),
+        "benchmark": {
+            "symbol": args.benchmark,
+            **performance([d for d, _ in other], [v for _, v in other]),
+        },
         "annual_turnover": float(traded) / 2 / avg_equity / years,
         "elapsed_seconds": elapsed,
     }

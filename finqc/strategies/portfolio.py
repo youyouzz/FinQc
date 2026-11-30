@@ -39,14 +39,19 @@ def monthly_rebalance_sessions(
     return out
 
 
-def select_universe(market_caps: Mapping[str, float | None], size: int) -> list[str]:
-    """The `size` largest instruments with a known positive market cap, ties broken by ID."""
+def select_universe(
+    market_caps: Mapping[str, float | None], size: int, skip: int = 0
+) -> list[str]:
+    """Instruments ranked `skip + 1` to `skip + size` by known positive market cap.
+
+    Ties are broken by ID. `skip=0` takes the largest `size`.
+    """
     ranked = sorted(
         (-cap, symbol)
         for symbol, cap in market_caps.items()
         if cap is not None and isfinite(cap) and cap > 0
     )
-    return [symbol for _, symbol in ranked[:size]]
+    return [symbol for _, symbol in ranked[skip : skip + size]]
 
 
 def drop_untraded(

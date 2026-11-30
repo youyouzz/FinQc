@@ -30,7 +30,7 @@ class MonthlySelection:
     """`on_close` callback for `trademaster.backtest.backtest(..., schedule="week_end")`.
 
     At each rebalance (the sessions in `rebalance_on`, else the first decision of each month),
-    the largest `universe_size` stocks by market cap are handed with their trailing `window`
+    the `universe_size` stocks after the largest `universe_skip` by market cap are handed with their trailing `window`
     adjusted closes and as-of market caps to `weights`; between rebalances, holdings that stop
     trading are dropped. With `rebalance_on`, the selection is the same under the `week_end` and
     `daily_close` schedules; only the overlays and exits are checked more often.
@@ -41,6 +41,7 @@ class MonthlySelection:
     """
 
     universe_size: int
+    universe_skip: int = 0
     window: int
 
     def __init__(
@@ -102,7 +103,7 @@ class MonthlySelection:
             self.targets = reduced
             return reduced
         caps = day.scores(MARKET_CAP)
-        universe = select_universe(caps, self.universe_size)
+        universe = select_universe(caps, self.universe_size, self.universe_skip)
         closes = {
             symbol: day.closes(symbol, adjusted=True, limit=self.window)
             for symbol in universe
@@ -150,6 +151,7 @@ class MultiFactor(MonthlySelection):
         self.params = params or MultiFactorParams()
         self.fundamentals = fundamentals
         self.universe_size = self.params.universe_size
+        self.universe_skip = self.params.universe_skip
         self.window = self.params.window
         if self.params.fundamental_factors and fundamentals is None:
             raise ValueError("the model uses fundamental factors; pass `fundamentals`")
