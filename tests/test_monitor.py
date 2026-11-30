@@ -233,3 +233,12 @@ def test_telegram_splits_long_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(telegram.requests, "post", post)
     assert telegram.send(text) is True
     assert sent == chunks
+
+
+def test_first_run_inside_band_keeps_alert_from_history(root: Path) -> None:
+    # No saved state: the hysteresis is replayed from the data, so a close inside the band
+    # (99.5) after a break below it (98) keeps the alert instead of reporting it cleared.
+    path = run(root, _at(DAYS[-2]), DAYS[-2].date(), push=False)
+    saved = json.loads((root / "runs/monitor/alerts.json").read_text())
+    assert regime.BELOW_MA200 in saved["active"]["SPY.US"]
+    assert "解除：SPY 跌破 200 日均线" not in path.read_text()

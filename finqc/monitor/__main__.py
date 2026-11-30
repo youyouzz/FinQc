@@ -24,15 +24,13 @@ def run(root: Path, now: datetime, report_date: date, *, push: bool) -> Path:
     folder = root / "runs" / "monitor"
     log = AlertLog(folder)
     session = freshness.expected_session("us", now, root=root).session
-    previous = log.previous(session)
-    persist = previous is not None
-    base = previous or {}
-    market = state.build(root=root, now=now, previous=base)
-    changes = (
+    market = state.build(root=root, now=now)
+    # Alerts are replayed from the data, so the report always shows the change from the
+    # previous session; the log only records changes it has not recorded yet.
+    base = market.previous_alerts
+    changes = diff(base, market.alerts)
+    if log.previous(session) is not None:  # None: a rerun older than the saved state
         log.record(session, base, market.alerts)
-        if persist
-        else diff(base, market.alerts)
-    )
     text = report.render(market, report_date, changes, report.warnings_for(market))
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{report_date.isoformat()}.md"

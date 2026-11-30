@@ -45,8 +45,13 @@ MEMORY_LIMIT = (
 
 _US_CLEAN = ("market", "us", "clean", "daily.parquet")
 _US_CALENDAR = ("market", "us", "tushare", "us_tradecal")
-_CN_CALENDAR = ("market", "cn", "full-a", "raw", "trade_cal")
-_CN_INDEX = ("market", "cn", "full-a", "raw", "index_daily")
+_CN_ROOT = ("market", "cn", "full-a")
+# Same merge rule as `finqc.ingest.tables.tushare_scan`: TradeMaster's `raw/` objects plus the
+# `updates/` files of `finqc.ingest.cn`, the latest fetch (`@<stamp>` in the name) winning.
+_CN_PARTITIONS = {
+    "trade_cal": "exchange, cal_date",
+    "index_daily": "ts_code, trade_date",
+}
 
 
 @contextmanager
@@ -66,6 +71,23 @@ def _parquet_glob(folder: Path) -> str:
     return str(folder / "**" / "*.parquet")
 
 
+def _cn_table(root: Path, dataset: str) -> str:
+    """SQL table expression of one A-share Tushare dataset, raw objects merged with updates."""
+    base = root.joinpath(*_CN_ROOT)
+    files = [_parquet_glob(base / "raw" / dataset)]
+    updates = base / "updates" / dataset
+    if updates.is_dir() and any(updates.glob("*.parquet")):
+        files.append(str(updates / "*.parquet"))
+    return f"""(
+        SELECT * EXCLUDE (filename, _fetched) FROM (
+            SELECT *, coalesce(regexp_extract(filename, '@([0-9]{{8}}T[0-9]{{6}}Z)-', 1), '')
+                AS _fetched
+            FROM read_parquet({files}, union_by_name=true, filename=true)
+        )
+        QUALIFY _fetched = max(_fetched) OVER (PARTITION BY {_CN_PARTITIONS[dataset]})
+    )"""
+
+
 def _dates(values: pd.Series | list[str]) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(pd.to_datetime(pd.Series(values), format="%Y%m%d"))
 
@@ -73,15 +95,16 @@ def _dates(values: pd.Series | list[str]) -> pd.DatetimeIndex:
 def sessions(market: Market, *, root: Path = DATA) -> pd.DatetimeIndex:
     """Open sessions of the market's exchange calendar (Tushare SSE / US calendar)."""
     if market == "us":
-        folder, where = root.joinpath(*_US_CALENDAR), "is_open = 1"
+        glob = _parquet_glob(root.joinpath(*_US_CALENDAR))
+        source, where = f"read_parquet('{glob}', union_by_name=true)", "is_open = 1"
     elif market == "cn":
-        folder, where = root.joinpath(*_CN_CALENDAR), "is_open = 1 AND exchange = 'SSE'"
+        source = _cn_table(root, "trade_cal")
+        where = "is_open = 1 AND exchange = 'SSE'"
     else:
         raise ValueError(f"unknown market: {market}")
     with _duckdb() as con:
         rows = con.execute(
-            f"SELECT DISTINCT cal_date FROM read_parquet('{_parquet_glob(folder)}', "
-            f"union_by_name=true) WHERE {where} ORDER BY cal_date"
+            f"SELECT DISTINCT cal_date FROM {source} WHERE {where} ORDER BY cal_date"
         ).fetchall()
     return pd.DatetimeIndex(_dates([r[0] for r in rows]), name="session")
 
@@ -107,10 +130,9 @@ def close(
             f"WHERE symbol = ? AND {column} IS NOT NULL AND NOT coalesce({flag}, false)"
         )
     elif market == "cn":
-        glob = _parquet_glob(root.joinpath(*_CN_INDEX))
         sql = (
             "SELECT DISTINCT strptime(trade_date, '%Y%m%d')::DATE AS day, close AS value "
-            f"FROM read_parquet('{glob}', union_by_name=true) "
+            f"FROM {_cn_table(root, 'index_daily')} "
             "WHERE ts_code = ? AND close IS NOT NULL"
         )
     else:

@@ -7,7 +7,7 @@ FinQc 是私有研究系统：A 股、港股、美股日频数据下载到本地
 **自己写的东西都放在 FinQc。** TradeMaster 是同事的公开仓库（这里以 fork + submodule 引入），当作锁定版本的第三方库使用，只用其中三样：
 
 - `trademaster.backtest`：快照、按目标权重成交、记账、净值；
-- `trademaster.data` 的下载器：IndexOne、Tushare（含 A 股全市场下载）；
+- `trademaster.data` 的下载器：IndexOne、Tushare（含 A 股全市场下载 `tm-research-full-a` 及其限速客户端 `trademaster.research.tushare.RateLimitedTushareClient`）；
 - `trademaster.reporting` 的绩效指标函数。
 
 它的 `factors`、`signals`、`strategies`、`research`、`e2e` 是同事的参考实现，可以读、可以借鉴（Apache-2.0，重写时注明出处），但不作为 FinQc 的框架，也不 import。只有被引擎卡住时（bug、内存、缺少市场规则）才改 TradeMaster：单独开分支，按可被上游接受的标准写（英文文档、测试、spec），并在 `docs/engine-changes.md` 记一行原因。**绝不放策略、台账、AI 或任何私有内容**——fork 是公开的。
@@ -24,7 +24,7 @@ FinQc 是私有研究系统：A 股、港股、美股日频数据下载到本地
 | `finqc/research/` | 评估、统一摘要、预注册、holdout、DSR/PBO、台账 API。 |
 | `finqc/ai/` | AI 提假设、自动挖因子、简报、预测、新闻。见下方 AI 规则。 |
 | `finqc/monitor/` | 每日市场监控与推送。 |
-| `jobs/` | 定时任务（每日下载与监控、每周预测）。 |
+| `jobs/` | 定时任务：`daily.sh`（增量下载 → 质量检查 → 清洗 → 日报推送）；将来每周预测。 |
 | `notebooks/` | 临时探索，不被任何代码 import。 |
 | `ledger/` | 实验、预测、简报记录，只追加，见 `ledger/README.md`。 |
 | `qc/` | QuantConnect（预留），见 `qc/README.md`。 |
@@ -51,7 +51,8 @@ FinQc 是私有研究系统：A 股、港股、美股日频数据下载到本地
 ## 数据规则
 
 - `data/market/{cn,hk,us}`：行情与财务（Tushare：A 股；IndexOne：港股、美股，Tushare 补参考数据）。`data/macro/<source>/<series>/`：宏观与指数估值，每次抓取存一个修订版本（vintage）。`data/fx`：汇率。`data/text`：新闻与政策文本及索引。
-- `market/*/raw`、`macro/`、`text/` 不可重建，需备份；`market/*/clean`、`features/`、`models/`、`snapshots/`、`runs/` 可由原始数据重建，可清理。港股 / 美股的原始数据是 `indexone*/`、`tushare/` 和 `eod_status*.jsonl`。
+- 每日增量：`jobs/daily.sh` 依次更新美股、港股、A 股与宏观数据，跑 `quality`、`clean`，再生成日报。增量写入 `market/{us,hk}/indexone-updates/`、`eod_status-updates.jsonl`、`market/cn/full-a/updates/`，每次运行在各市场根目录的 `updates.jsonl` 追加一行；同一行情以最新一次抓取为准。
+- `market/*/raw`、增量目录与 `updates.jsonl`、`macro/`、`text/` 不可重建，需备份；`market/*/clean`、`features/`、`models/`、`snapshots/`、`runs/` 可由原始数据重建，可清理。港股 / 美股的原始数据是 `indexone*/`、`tushare/` 和 `eod_status*.jsonl`。
 - 回测只用清洗后的数据：港股 / 美股读 `clean/`，A 股套用 `clean/exclusions.parquet`；`price_imprecise` / `adj_imprecise` 行不进入信号。
 - 密钥（`TUSHARE_TOKEN`、`INDEXONE_API_KEY`、推送 token）只从环境变量读取，不写入代码、日志、manifest 或台账。
 

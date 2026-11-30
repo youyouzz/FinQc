@@ -65,6 +65,14 @@ class Result:
 _named = "(SELECT e.id AS instrument_id, f.symbol, e.d, e.close, e.volume FROM eod e JOIN ref f USING (id))"
 
 
+_STATUS_ROWS = """(
+    SELECT s.id, coalesce(s.rows, 0) AS status_rows, coalesce(e.n, 0) AS n FROM status s
+    LEFT JOIN (
+        SELECT e.id, count(*) n FROM eod e JOIN status t USING (id)
+        WHERE t.first IS NULL OR e.d BETWEEN CAST(t.first AS DATE) AND CAST(t.last AS DATE)
+        GROUP BY e.id) e USING (id))"""
+
+
 def indexone_checks(end: str) -> list[Spec]:
     life = "(SELECT id, min(d) f, max(d) l, count(*) n FROM eod GROUP BY id)"
     return [
@@ -74,13 +82,19 @@ def indexone_checks(end: str) -> list[Spec]:
             "SELECT count(*) FROM status WHERE status = 'failed'",
             unit="securities",
         ),
+        # Rows the status log recorded for a security's fetched history, counted inside its
+        # [first, last]: fewer stored rows means a broken download. Daily updates may add rows
+        # there later (late or backfilled bars in their window), which is not an error.
         Spec(
             "status_rowcount_mismatch",
             "error",
-            """
-            SELECT count(*) FROM status s
-            LEFT JOIN (SELECT id, count(*) n FROM eod GROUP BY id) e USING (id)
-            WHERE coalesce(e.n, 0) <> coalesce(s.rows, 0)""",
+            f"SELECT count(*) FROM {_STATUS_ROWS} WHERE n < status_rows",
+            unit="securities",
+        ),
+        Spec(
+            "rows_added_by_updates",
+            "info",
+            f"SELECT count(*) FROM {_STATUS_ROWS} WHERE n > status_rows",
             unit="securities",
         ),
         Spec(
@@ -426,7 +440,7 @@ def run(market: str, root: Path, work: Path, reuse: bool) -> list[Result]:
             specs = cn_checks(root)
         else:
             if reuse and "eod" in loaded:
-                config = json.loads((root / "run.json").read_text())
+                config = tables.indexone_window(root)
             else:
                 config = tables.load_indexone(con, root)
             specs = indexone_checks(config["end"])

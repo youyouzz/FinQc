@@ -9,6 +9,7 @@ Usage (TUSHARE_TOKEN and INDEXONE_API_KEY in the environment):
     python -m finqc.ingest.hk --root data/market/hk            # full run / resume
     python -m finqc.ingest.hk --root data/market/hk --limit 5  # dry run on five securities
     python -m finqc.ingest.hk --root data/market/hk --summary  # status only, no network
+    python -m finqc.ingest.hk --root data/market/hk --update   # daily incremental update
     python -m finqc.ingest.hk --root data/market/hk --shard 0/3 --skip-reference  # one of 3 parallel workers
 """
 
@@ -53,4 +54,4 @@ def universe(source: IndexOneDataSource) -> list[dict[str, Any]]:
 
 
 if __name__ == "__main__":
-    cli(__doc__, "data/market/hk", universe, fetch_reference)
+    cli(__doc__, "data/market/hk", universe, fetch_reference, "hk")

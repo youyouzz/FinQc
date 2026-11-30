@@ -235,9 +235,9 @@ def test_quality_indexone(us_root: Path, tmp_path: Path) -> None:
     assert results["duplicate_histories"].value == 1
     assert not any(r.failed for r in results.values())
 
-    # A status log that disagrees with the stored rows is a broken download.
+    # A status log claiming more rows than are stored is a broken download.
     log = us_root / "eod_status-0of3.jsonl"
-    log.write_text(log.read_text().replace('"rows": 20', '"rows": 19', 1))
+    log.write_text(log.read_text().replace('"rows": 20', '"rows": 21', 1))
     results = {
         r.name: r for r in quality.run("us", us_root, tmp_path / "work", reuse=False)
     }

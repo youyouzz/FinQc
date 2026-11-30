@@ -247,6 +247,7 @@ def cli(
     default_root: str,
     universe: Universe,
     fetch_reference: Callable[[Path, dict[str, str]], None],
+    market: str,
 ) -> None:
     import argparse
     import sys
@@ -266,11 +267,30 @@ def cli(
     parser.add_argument(
         "--shard", default="0/1", help="i/n: process every n-th security from i"
     )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="daily incremental update through the latest closed session",
+    )
+    parser.add_argument(
+        "--work", type=Path, default=Path("data/runs/qc"), help="scratch DuckDB dir"
+    )
     args = parser.parse_args()
     root = args.root.resolve()
     if args.summary:
         summary(root)
         return
+    if args.update:
+        from finqc.ingest.update_indexone import update  # imports this module
+
+        failures = update(
+            root,
+            market,
+            universe,
+            None if args.skip_reference else fetch_reference,
+            work=args.work,
+        )
+        sys.exit(1 if failures else 0)
     index, count = (int(x) for x in args.shard.split("/"))
     if not 0 <= index < count:
         raise SystemExit("--shard must be i/n with 0 <= i < n")

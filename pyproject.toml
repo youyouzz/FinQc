@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
   "pandas>=2.2",
   "requests>=2.32",
+  "six>=1.16",  # tushare imports six without declaring it
   "trademaster",
 ]
 

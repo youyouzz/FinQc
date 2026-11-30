@@ -71,6 +71,7 @@ class IndexState:
     inputs: RegimeInputs | None = None
     alerts: frozenset[str] = frozenset()
     advice: regime.Advice | None = None
+    previous_alerts: frozenset[str] = frozenset()  # At the session before the latest.
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,10 @@ class MarketState:
     @property
     def alerts(self) -> dict[str, frozenset[str]]:
         return {i.symbol: i.alerts for i in self.us.indices}
+
+    @property
+    def previous_alerts(self) -> dict[str, frozenset[str]]:
+        return {i.symbol: i.previous_alerts for i in self.us.indices}
 
 
 def _feature_key(fn: Callable[..., Any]) -> str:
@@ -276,6 +281,41 @@ def _valuation(
     )
 
 
+def _on(series: pd.Series | None, index: pd.Index) -> pd.Series | None:
+    """Latest observation at or before each date of `index` (None stays None)."""
+    if series is None:
+        return None
+    known = series.dropna()
+    return known.reindex(known.index.union(index)).ffill().reindex(index)
+
+
+def _regime_history(
+    close: pd.Series,
+    inputs: Mapping[str, pd.Series | None],
+    thresholds: RegimeThresholds,
+) -> pd.DataFrame:
+    """Replay the alert hysteresis over the whole history of one index.
+
+    The active alerts then depend only on the data, not on which days the monitor happened to
+    run, and match what `regime.alert_series` gives a backtest.
+    """
+    columns: dict[str, pd.Series] = {
+        "ma200_gap": price.ma_gap(close),
+        "drawdown": price.drawdown(close),
+    }
+    for name, series in inputs.items():
+        on = _on(series, close.index)
+        if on is not None:
+            columns[name] = on
+    return regime.alert_series(pd.DataFrame(columns, index=close.index), thresholds)
+
+
+def _active(history: pd.DataFrame, row: int) -> frozenset[str]:
+    if len(history) < abs(row):
+        return frozenset()
+    return frozenset(a for a in regime.ALERTS if bool(history[a].iloc[row]))
+
+
 def _num(value: Value) -> float | None:
     if value.value is None or math.isnan(value.value):
         return None
@@ -286,15 +326,13 @@ def build(
     *,
     root: Path = pit.DATA,
     now: datetime | None = None,
-    previous: Mapping[str, frozenset[str]] | None = None,
     thresholds: RegimeThresholds = regime.DEFAULT_THRESHOLDS,
 ) -> MarketState:
     """Compute the market state as known at `now` (default: the current time).
 
-    `previous` holds yesterday's active alerts per US index symbol, for hysteresis.
+    Alerts replay the hysteresis over each index's full history, so they need no saved state.
     """
     now = now or datetime.now(UTC)
-    previous = previous or {}
     expected = {m: freshness.expected_session(m, now, root=root) for m in ("us", "cn")}
     reader = _Reader(root, now, {m: e.session for m, e in expected.items()})
 
@@ -315,11 +353,10 @@ def build(
     hy_change = last(macro.change(hy)) if hy is not None else Value()
     term_now = last(term)
     rsp, spy = closes[BREADTH[0]], closes[BREADTH[1]]
-    breadth = (
-        last(price.relative_return(rsp, spy))
-        if rsp is not None and spy is not None
-        else Value()
+    breadth_series = (
+        price.relative_return(rsp, spy) if rsp is not None and spy is not None else None
     )
+    breadth = last(breadth_series) if breadth_series is not None else Value()
 
     indices = []
     for symbol, name in US_INDICES.items():
@@ -333,7 +370,21 @@ def build(
             term_spread=_num(term_now),
             breadth_3m=_num(breadth) if symbol == BREADTH[1] else None,
         )
-        active = regime.alerts(inputs, previous.get(symbol, frozenset()), thresholds)
+        active = previous_active = frozenset[str]()
+        close = closes[symbol]
+        if close is not None:
+            history = _regime_history(
+                close,
+                {
+                    "vix": vix,
+                    "hy_spread": hy,
+                    "hy_3m_change": macro.change(hy) if hy is not None else None,
+                    "term_spread": term,
+                    "breadth_3m": breadth_series if symbol == BREADTH[1] else None,
+                },
+                thresholds,
+            )
+            active, previous_active = _active(history, -1), _active(history, -2)
         advice = regime.advice(inputs, thresholds) if base.close.ok else None
         indices.append(
             IndexState(
@@ -346,6 +397,7 @@ def build(
                 inputs,
                 active,
                 advice,
+                previous_active,
             )
         )
     us = UsState(

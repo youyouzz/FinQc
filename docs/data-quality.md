@@ -92,3 +92,35 @@ python -m finqc.ingest.clean cn       # 写出清洗产物和 clean.json
 - 每次增量下载后先跑 `quality`，出现 error 就停下排查；然后重跑 `clean`。
 - 修改规则时提升 `clean.RULESET_VERSION`，并在实验记录中写明 ruleset 版本和 `clean.json` 中的 `outputs` 哈希。
 - 多个 DuckDB 进程不能共用临时目录：各进程会覆盖对方的溢写文件，导致崩溃或**静默算错**。`tables.connect` 已为每个进程分配独立目录，不要改回共用。
+
+## A 股每日增量（`finqc/ingest/cn.py`）
+
+TradeMaster 的全市场计划只覆盖到 2026-11-25；新开计划会把全部财报重下一遍，所以增量由 FinQc 自己做，**不写 TradeMaster 的 `raw/` 和 catalog**。
+
+```bash
+python -m finqc.ingest.cn --update                       # 补到最近一个已完成的交易日
+python -m finqc.ingest.cn --update --through 2026-11-27  # 只补到指定日期
+python -m finqc.ingest.cn --update --dry-run             # 只列出要补的交易日
+```
+
+- **范围**：已有 `daily` 最后一个交易日之后的每个上交所交易日，取计划里的 6 个按日端点（`daily`、`adj_factor`、`daily_basic`、`stk_limit`、`suspend_d`、`stock_st`，字段与计划一致）；8 个基准指数的 `index_daily` 新增区间；当年的 `trade_cal`（SSE、SZSE）；`stock_basic` 全量快照（D/G/L/P）。
+- **截止规则**：北京时间 18:00 之后当天才算完成（`daily_basic` 17:00 前更新完），否则只补到前一交易日。一个交易日 6 个端点全部成功，且 `adj_factor`、`daily_basic` 行数不少于 `daily` 的 98%，才写入该日；遇到第一个不完整的交易日就停止，不会越过缺口写后面的日子。
+- **存储**：`full-a/updates/<dataset>/<key>@<抓取时间>-<内容哈希前 12 位>.parquet`，内容与同 key 最新文件相同就不写；每次运行在 `full-a/updates.jsonl` 追加一行记录。`updates/` 和 `raw/` 一样不可重建，需要备份。
+- **读取**：`tables.tushare_scan` 和 `features/pit.py` 合并 `raw/` 与 `updates/`：按日数据集按交易日、`index_daily` 按 (代码, 日期)、`trade_cal` 按 (交易所, 日期) 取最新一次抓取；`stock_basic` 只用最新快照。
+- **复权**：Tushare 的 `adj_factor` 是累计因子，历史值不随新事件改写（2026-11-30 抽查 2025-01-03 的 5,386 只股票，与计划下载的值完全一致），所以只拉新交易日即可。
+- **待办**：财报（`income`、`balancesheet`、`cashflow`、`fina_indicator`）和申万行业成员尚未增量更新。建议按公告日增量：用 `*_vip` 接口按 `ann_date` 或 `period` 拉取新披露，写入同一 `updates/` 结构，as-of 层按 `ann_date`/`f_ann_date` 取当时可见的版本。
+
+## 美股 / 港股每日增量（`finqc/ingest/update_indexone.py`）
+
+```bash
+python -m finqc.ingest.us --root data/market/us --update
+python -m finqc.ingest.hk --root data/market/hk --update
+```
+
+- **截止规则**：只取到"最近一个已收盘交易日"（Tushare 交易日历；美股收盘 16:00 纽约后 1.5 小时、港股 16:00 香港后 2 小时）。IndexOne 盘中就会返回当天的行，这些行不请求。收盘后几个小时内 IndexOne 仍会修订最新一天的价格（全量下载在美东晚间运行，存下的 2026-11-25 收盘价有约 3,900 只与次日返回的不同），所以最新一天可能是初值，下次更新的窗口会把它替换掉。
+- **窗口**：从当前数据最后一个交易日往前 7 个交易日开始，到截止日为止；按 1,000 个 id 一批查询（`id in [...]`）。窗口里的行按"最新抓取优先"替换已有行，修正后的K线和补发的行由此生效；中间漏跑几天会自然补上。
+- **复权基准**：IndexOne 的全复权价在每次分红、拆股后整体改写历史，拆股复权价在拆股后改写，原始收盘价不变。所以在重叠交易日上，**原始收盘价不变而 splitAdjClose 或 adjClose 变了**（价格为 2 位小数，差 > 0.005 即为真实变化），说明复权基准变了，整段重拉该证券 2010 年起的历史（25 个 id 一批，超过行数上限时自动对半拆分）。原始收盘价变了只是K线修正，不重拉。另外这些情况也整段重拉：已有的重叠行在新返回里消失、停牌后复牌（重叠期内没有已存行，无法校验）、此前为空的证券开始有数据、新上市证券。
+- **读取**：`tables.load_indexone` 读取所有 `indexone*/` 缓存，同一 (id, 日期) 取抓取时间（各缓存 `indexone.duckdb` 的 `fetched_at`）最新的文件；同一文件内的重复仍交给 `dedupe` 规则。证券参考表同样取最新抓取。`status_rowcount_mismatch` 改为只比较状态记录 `[first, last]` 区间内的行数（之后的行来自增量）。
+- **记录**：增量缓存在 `indexone-updates/`，重拉和新上市证券的状态写入 `eod_status-updates.jsonl`，每次运行在市场根目录 `updates.jsonl` 追加一行（截止日、窗口起点、查询数、行数、重拉 id、新上市 id、失败 id）。无失败的运行才把数据窗口的 `end` 推进到截止日（`tables.indexone_window`）；有失败时下次运行重复同一窗口，并重试上次没拉成的整段历史。`indexone-updates/` 和其他 `indexone*/` 一样不可重建，需要备份。
+- **参考数据**：每次更新刷新 IndexOne 证券列表（发现新上市）和 Tushare 的 `us_basic`/`hk_basic`、交易日历。日历只拉到当天：读日历的代码（`features/pit.py`、`clean` 的 `cal`）会把未来的交易日当成缺数据。
+- 每次更新后照常跑 `quality`、`clean`。

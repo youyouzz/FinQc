@@ -64,9 +64,12 @@ def alert_text(alert: str, state: MarketState, symbol: str) -> str:
     name = index.name if index else symbol
     if alert == regime.BELOW_MA200:
         gap = _pct(index.ma200_gap) if index else MISSING
-        return f"{name} 跌破 200 日均线（{gap}）"
+        band = regime.DEFAULT_THRESHOLDS.ma200_band_pct
+        return f"{name} 跌破 200 日均线（{gap}；回到均线上方 {band:g}% 才解除）"
     if alert == regime.VIX_PANIC:
-        return f"VIX 进入恐慌区（{_num(us.vix, '.1f')}）"
+        th = regime.DEFAULT_THRESHOLDS
+        stay = th.vix_panic - th.vix_stay_margin
+        return f"VIX 恐慌预警（{_num(us.vix, '.1f')}；≥{th.vix_panic:g} 触发，降到 {stay:g} 以下才解除）"
     if alert == regime.HY_STRESS:
         return f"高收益债利差预警（{_num(us.hy_spread, '.2f', '%')}，3个月 {_pp(us.hy_3m_change)}）"
     if alert == regime.CURVE_INVERTED:

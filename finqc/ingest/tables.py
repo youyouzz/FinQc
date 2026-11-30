@@ -42,31 +42,90 @@ def _files(root: Path, pattern: str) -> list[str]:
     return files
 
 
+def indexone_window(root: Path) -> dict[str, str]:
+    """The IndexOne market root's data window: `run.json` pins the full download, and every
+    daily update that finished without failures (`updates.jsonl`) extends `end` to its `through`.
+    `base_end` keeps the full download's end."""
+    config: dict[str, str] = json.loads((root / "run.json").read_text())
+    end = config["end"]
+    updates = root / "updates.jsonl"
+    if updates.exists():
+        for line in updates.read_text().splitlines():
+            record = json.loads(line)
+            if not record.get("failures") and record.get("through", "") > end:
+                end = record["through"]
+    return {"start": config["start"], "end": end, "base_end": config["end"]}
+
+
+def register_fetched(con: duckdb.DuckDBPyConnection, root: Path) -> None:
+    """Create temp table `fetched(file, fetched_at)`: when each IndexOne evidence file under
+    `root` was fetched, from every cache's `indexone.duckdb` catalog. Paths are spelled as
+    `root.glob` spells them, matching `read_parquet(..., filename=true)` over `_files`."""
+    files: list[str] = []
+    stamps: list[str] = []
+    for catalog in sorted(root.glob("indexone*/indexone.duckdb")):
+        with duckdb.connect(str(catalog), read_only=True) as cat:
+            rows = cat.execute(
+                "SELECT relative_path, max(CAST(fetched_at AS VARCHAR)) "
+                "FROM indexone_requests GROUP BY relative_path"
+            ).fetchall()
+        files.extend(str(catalog.parent / rel) for rel, _ in rows)
+        stamps.extend(str(at) for _, at in rows)
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE fetched (file VARCHAR, fetched_at TIMESTAMPTZ)"
+    )
+    if files:
+        con.execute(
+            "INSERT INTO fetched SELECT unnest(?), CAST(unnest(?) AS TIMESTAMPTZ)",
+            [files, stamps],
+        )
+
+
+# Several evidence files can hold the same (id, date): shard caches overlap a dry run, and daily
+# updates re-fetch recent windows or whole histories after an adjustment change. The latest fetch
+# wins; rows repeated inside one file stay for the `dedupe` rule. Files without a catalog entry
+# (hand-made fixtures) rank last and tie among themselves by name.
+LATEST_FETCH = (
+    "rank() OVER (PARTITION BY {key} "
+    "ORDER BY f.fetched_at DESC NULLS LAST, r.filename DESC) = 1"
+)
+
+
+def latest_eod_sql(files: list[str], where: str = "TRUE") -> str:
+    """SQL reading IndexOne EOD rows with the latest fetch winning per (id, date)."""
+    return f"""
+        SELECT r.id, CAST(r.date AS DATE) AS d, r.open, r.high, r.low, r.close, r.volume,
+               r.splitAdjClose AS sac, r.adjOpen AS ao, r.adjHigh AS ah, r.adjLow AS al,
+               r.adjClose AS ac, r.marketCap AS mcap
+        FROM read_parquet({files}, filename=true) r
+        LEFT JOIN fetched f ON f.file = r.filename
+        WHERE {where}
+        QUALIFY {LATEST_FETCH.format(key="r.id, CAST(r.date AS DATE)")}
+    """
+
+
 def load_indexone(con: duckdb.DuckDBPyConnection, root: Path) -> dict[str, str]:
     """Create `eod`, `ref`, `cal` and `status` for an IndexOne market root (HK or US).
 
-    Reads every cache under `indexone*/`: shard caches and the unsharded one a dry run writes.
-    Returns the pinned run window from `run.json`.
+    Reads every cache under `indexone*/`: shard caches, the unsharded one a dry run writes and
+    the daily-update cache, the latest fetch winning per (id, date) and per reference id.
+    Returns the data window (`indexone_window`).
     """
-    config: dict[str, str] = json.loads((root / "run.json").read_text())
+    config = indexone_window(root)
     eod = _files(root, "indexone*/raw/indexone/i1_core_eod/*.parquet")
     ref = _files(root, "indexone*/raw/indexone/core_securities_reference/*.parquet")
     cal = _files(root, "tushare/*_tradecal/*.parquet")
     status = _files(root, "eod_status*.jsonl")
     start, end = config["start"], config["end"]
-    con.execute(f"""
-        CREATE OR REPLACE TABLE eod AS
-        SELECT id, CAST(date AS DATE) AS d, open, high, low, close, volume,
-               splitAdjClose AS sac, adjOpen AS ao, adjHigh AS ah, adjLow AS al,
-               adjClose AS ac, marketCap AS mcap
-        FROM read_parquet({eod})
-        ORDER BY id, d
-    """)
-    # Shards hold overlapping reference snapshots; keep one deterministic row per id.
+    register_fetched(con, root)
+    con.execute(f"CREATE OR REPLACE TABLE eod AS {latest_eod_sql(eod)} ORDER BY id, d")
     con.execute(f"""
         CREATE OR REPLACE TABLE ref AS
-        SELECT * EXCLUDE (filename) FROM read_parquet({ref}, filename=true, union_by_name=true)
-        QUALIFY row_number() OVER (PARTITION BY id ORDER BY filename DESC) = 1
+        SELECT r.* EXCLUDE (filename)
+        FROM read_parquet({ref}, filename=true, union_by_name=true) r
+        LEFT JOIN fetched f ON f.file = r.filename
+        QUALIFY row_number() OVER (
+            PARTITION BY r.id ORDER BY f.fetched_at DESC NULLS LAST, r.filename DESC) = 1
     """)
     con.execute(f"""
         CREATE OR REPLACE TABLE cal AS
@@ -128,7 +187,35 @@ def load_tushare_cn(con: duckdb.DuckDBPyConnection, raw: Path) -> None:
     """)
 
 
+# How `finqc.ingest.cn` update files replace the plan's objects: per partition, rows of the latest
+# fetch win (update files carry `@<fetched>` in their name; plan objects rank below any update).
+TUSHARE_PARTITIONS: dict[str, tuple[str, ...]] = {
+    "daily": ("trade_date",),
+    "adj_factor": ("trade_date",),
+    "daily_basic": ("trade_date",),
+    "stk_limit": ("trade_date",),
+    "suspend_d": ("trade_date",),
+    "stock_st": ("trade_date",),
+    "index_daily": ("ts_code", "trade_date"),
+    "trade_cal": ("exchange", "cal_date"),
+    "stock_basic": (),  # the latest snapshot replaces the whole table
+}
+
+
 def tushare_scan(raw: Path, dataset: str) -> str:
-    """SQL table expression reading one raw Tushare dataset."""
+    """SQL table expression reading one Tushare dataset: TradeMaster's `raw/` objects merged with
+    the `updates/` files that `finqc.ingest.cn` writes next to it (see TUSHARE_PARTITIONS)."""
     _files(raw, f"{dataset}/*.parquet")  # fail clearly when the dataset is missing
-    return f"read_parquet('{raw / dataset}/*.parquet', union_by_name=true)"
+    updates = raw.parent / "updates" / dataset
+    if dataset not in TUSHARE_PARTITIONS or not any(updates.glob("*.parquet")):
+        return f"read_parquet('{raw / dataset}/*.parquet', union_by_name=true)"
+    files = [str(raw / dataset / "*.parquet"), str(updates / "*.parquet")]
+    partition = ", ".join(TUSHARE_PARTITIONS[dataset]) or "NULL"
+    return f"""(
+        SELECT * EXCLUDE (filename, _fetched) FROM (
+            SELECT *, coalesce(regexp_extract(filename, '@([0-9]{{8}}T[0-9]{{6}}Z)-', 1), '')
+                AS _fetched
+            FROM read_parquet({files}, union_by_name=true, filename=true)
+        )
+        QUALIFY _fetched = max(_fetched) OVER (PARTITION BY {partition})
+    )"""
