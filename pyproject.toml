@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Private research system: macro, risk, strategies and AI on top of the TradeMaster engine"
 requires-python = ">=3.12"
 dependencies = [
+  "pandas>=2.2",
+  "requests>=2.32",
   "trademaster",
 ]
 
@@ -18,7 +20,7 @@ build-backend = "hatchling.build"
 packages = ["finqc"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["mypy>=1.15", "pandas-stubs>=2.2", "pytest>=8", "ruff>=0.11"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -28,3 +30,7 @@ extend-exclude = ["skills"]
 
 [tool.mypy]
 exclude = ["^skills/"]
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*", "tushare", "tushare.*"]
+ignore_missing_imports = true

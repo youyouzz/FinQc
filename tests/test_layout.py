@@ -12,7 +12,16 @@ import ast
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1] / "finqc"
-LAYERS = ["ingest", "features", "models", "strategies", "engine", "research", "ai", "monitor"]
+LAYERS = [
+    "ingest",
+    "features",
+    "models",
+    "strategies",
+    "engine",
+    "research",
+    "ai",
+    "monitor",
+]
 ENGINE_GATEWAYS = {"engine", "ingest"}
 
 
@@ -61,5 +70,7 @@ def test_layers_import_downward_only() -> None:
                 continue
             target = parts[1]
             if LAYERS.index(target) > LAYERS.index(layer):
-                offenders.append(f"{path.relative_to(PACKAGE.parent)} ({layer}) imports {name}")
+                offenders.append(
+                    f"{path.relative_to(PACKAGE.parent)} ({layer}) imports {name}"
+                )
     assert not offenders, "\n".join(offenders)

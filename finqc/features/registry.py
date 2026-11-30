@@ -1,0 +1,92 @@
+"""Catalog of features by `id@version`.
+
+Bump a feature's version whenever its definition or defaults change, so experiment records that
+cite `id@version` stay reproducible.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from finqc.features import macro, price
+
+
+@dataclass(frozen=True)
+class FeatureSpec:
+    id: str
+    version: str
+    scope: Literal["market", "instrument"]
+    fn: Callable[..., Any]
+    description: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.id}@{self.version}"
+
+
+_SPECS = (
+    FeatureSpec(
+        "sma", "1", "instrument", price.sma, "simple moving average over n sessions"
+    ),
+    FeatureSpec(
+        "ma_gap", "1", "instrument", price.ma_gap, "close / n-session average - 1"
+    ),
+    FeatureSpec(
+        "ma_streak",
+        "1",
+        "instrument",
+        price.ma_streak,
+        "signed sessions on one side of the average",
+    ),
+    FeatureSpec(
+        "drawdown", "1", "instrument", price.drawdown, "close / running max - 1"
+    ),
+    FeatureSpec(
+        "trailing_return",
+        "1",
+        "instrument",
+        price.trailing_return,
+        "return over n sessions",
+    ),
+    FeatureSpec(
+        "relative_return",
+        "1",
+        "instrument",
+        price.relative_return,
+        "a vs b return over n sessions",
+    ),
+    FeatureSpec(
+        "rolling_percentile",
+        "1",
+        "market",
+        macro.rolling_percentile,
+        "share of the trailing window below the current value",
+    ),
+    FeatureSpec(
+        "expanding_percentile",
+        "1",
+        "market",
+        macro.expanding_percentile,
+        "share of all earlier observations below the current value",
+    ),
+    FeatureSpec(
+        "change", "1", "market", macro.change, "difference over n observations"
+    ),
+    FeatureSpec(
+        "erp", "1", "market", macro.erp, "earnings yield minus bond yield (pp)"
+    ),
+    FeatureSpec(
+        "eps_from_pe", "1", "market", macro.eps_from_pe, "index earnings = price / PE"
+    ),
+    FeatureSpec(
+        "ratio_to_rolling_max",
+        "1",
+        "market",
+        macro.ratio_to_rolling_max,
+        "current value / max of the trailing window",
+    ),
+)
+
+FEATURES: dict[str, FeatureSpec] = {spec.key: spec for spec in _SPECS}
