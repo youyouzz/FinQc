@@ -9,11 +9,26 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
-from decimal import ROUND_DOWN, Decimal
+from decimal import Decimal
 from math import isfinite
 
-WEIGHT_STEP = Decimal("0.00000001")  # Engines accept weights in multiples of 1e-8.
+from finqc.strategies.portfolio import (
+    WEIGHT_STEP,
+    drop_untraded,
+    equal_weight_top,
+    is_rebalance,
+    select_universe,
+)
+
+__all__ = [
+    "WEIGHT_STEP",
+    "MomentumParams",
+    "drop_untraded",
+    "is_rebalance",
+    "momentum_score",
+    "momentum_weights",
+    "select_universe",
+]
 
 
 @dataclass(frozen=True)
@@ -38,24 +53,6 @@ class MomentumParams:
         return self.lookback + 1
 
 
-def is_rebalance(session: date, last_rebalance: date | None) -> bool:
-    """Rebalance at the first decision of each calendar month."""
-    return last_rebalance is None or (session.year, session.month) != (
-        last_rebalance.year,
-        last_rebalance.month,
-    )
-
-
-def select_universe(market_caps: Mapping[str, float | None], size: int) -> list[str]:
-    """The `size` largest instruments with a known positive market cap, ties broken by ID."""
-    ranked = sorted(
-        (-cap, symbol)
-        for symbol, cap in market_caps.items()
-        if cap is not None and isfinite(cap) and cap > 0
-    )
-    return [symbol for _, symbol in ranked[:size]]
-
-
 def momentum_score(
     closes: Sequence[float | None], params: MomentumParams
 ) -> float | None:
@@ -74,29 +71,13 @@ def momentum_score(
     return score if isfinite(score) else None
 
 
-def drop_untraded(
-    targets: Mapping[str, Decimal], latest_close: Mapping[str, float | None]
-) -> dict[str, Decimal] | None:
-    """Between rebalances, exit targets that have no close today (halted or delisted).
-
-    Returns the reduced targets, or None when every target still trades. Freed weight stays in
-    cash until the next rebalance.
-    """
-    kept = {s: w for s, w in targets.items() if latest_close.get(s) is not None}
-    return kept if len(kept) < len(targets) else None
-
-
 def momentum_weights(
     closes: Mapping[str, Sequence[float | None]], params: MomentumParams
 ) -> dict[str, Decimal]:
     """Equal weights on the `holdings` highest-scoring stocks, ties broken by ID."""
-    scored = [
-        (-score, symbol)
+    scores = {
+        symbol: score
         for symbol, history in closes.items()
         if (score := momentum_score(history, params)) is not None
-    ]
-    winners = [symbol for _, symbol in sorted(scored)[: params.holdings]]
-    weight = (params.invested / params.holdings).quantize(
-        WEIGHT_STEP, rounding=ROUND_DOWN
-    )
-    return {symbol: weight for symbol in winners}
+    }
+    return equal_weight_top(scores, params.holdings, params.invested)

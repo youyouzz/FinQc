@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from finqc.features import macro, pit, price, regime
+from finqc.features import macro, pit, price, regime, stock
 from finqc.features.registry import FEATURES
 
 
@@ -108,6 +108,11 @@ CASES: dict[str, Callable[[pd.Series, pd.Series], pd.Series]] = {
             )
         )
     ),
+    "momentum": lambda s, _: stock.momentum(s, 40, 5),
+    "reversal": lambda s, _: stock.reversal(s, 10),
+    "volatility": lambda s, _: stock.volatility(s, 30, 20),
+    "high_proximity": lambda s, _: stock.high_proximity(s, 30, 20),
+    "max_return": lambda s, _: stock.max_return(s, 10, 7),
 }
 
 

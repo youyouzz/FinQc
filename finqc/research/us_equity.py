@@ -1,14 +1,18 @@
-"""Run the US large-cap 12-1 momentum strategy on a published snapshot and summarize it.
+"""Run a US large-cap stock strategy on a published snapshot and summarize it.
 
-    python -m finqc.research.us_momentum data/snapshots/us-top1000-<hash>
+    python -m finqc.research.us_equity data/snapshots/us-top1000-<hash>            # multi-factor
+    python -m finqc.research.us_equity <snapshot> --strategy momentum               # 12-1 only
+    python -m finqc.research.us_equity <snapshot> --weights reversal=0,momentum=2   # reweighted
+    python -m finqc.research.us_equity <snapshot> --overlay                         # + us_exposure
 
 Writes the replayable TradeMaster bundle (`request.json`, `result.json`) and `summary.json`
-under `data/runs/us-momentum/`. The benchmark is SPY's adjusted close from the same cleaned data.
+under `data/runs/us-equity/`. The benchmark is SPY's adjusted close from the same cleaned data.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import subprocess
@@ -22,12 +26,17 @@ from typing import Any
 import duckdb
 
 from finqc.engine import Policy, Snapshot, backtest
-from finqc.engine.adapters import Momentum
+from finqc.engine.adapters import Momentum, MonthlySelection, MultiFactor
 from finqc.features import market, regime
+from finqc.models.combine import US_PRICE, Composite
 from finqc.strategies.momentum import MomentumParams
+from finqc.strategies.multifactor import MultiFactorParams
 from finqc.strategies.overlay import ExposureSchedule
 
-STRATEGY_VERSION = "us_momentum_12_1:v1"
+STRATEGY_VERSIONS = {
+    "momentum": "us_momentum_12_1:v1",
+    "multifactor": "us_multifactor:v1",
+}
 TRADING_DAYS = 252
 
 # Costs are an assumption, not a broker schedule: prices are adjusted, so per-share fees
@@ -74,6 +83,18 @@ def benchmark(clean: Path, start: date, end: date) -> list[tuple[date, float]]:
     return relation.fetchall()
 
 
+def parse_weights(text: str) -> Composite:
+    """`US_PRICE` with weights overridden by `factor=weight,...`; the version records them."""
+    if not text:
+        return US_PRICE
+    weights = {}
+    for item in text.split(","):
+        name, _, value = item.partition("=")
+        weights[name.strip()] = float(value)
+    tag = ",".join(f"{k}={v:g}" for k, v in sorted(weights.items()))
+    return US_PRICE.reweighted(weights, f"{US_PRICE.version}+{tag}")
+
+
 def git_commit(path: Path) -> str:
     return subprocess.run(
         ["git", "-C", str(path), "rev-parse", "HEAD"],
@@ -86,7 +107,15 @@ def git_commit(path: Path) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("snapshot", type=Path)
-    parser.add_argument("--output", type=Path, default=Path("data/runs/us-momentum"))
+    parser.add_argument(
+        "--strategy", choices=sorted(STRATEGY_VERSIONS), default="multifactor"
+    )
+    parser.add_argument(
+        "--weights",
+        default="",
+        help="multi-factor weights, e.g. momentum=2,reversal=0 (others keep 1)",
+    )
+    parser.add_argument("--output", type=Path, default=Path("data/runs/us-equity"))
     parser.add_argument("--clean", type=Path, default=Path("data/market/us/clean"))
     parser.add_argument("--initial-cash", type=int, default=1_000_000)
     parser.add_argument("--universe", type=int, default=MomentumParams.universe_size)
@@ -110,7 +139,6 @@ def main() -> None:
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     args = parser.parse_args()
 
-    params = MomentumParams(universe_size=args.universe, holdings=args.holdings)
     overlay: dict[str, Any] | None = None
     schedule = None
     if args.overlay:
@@ -128,18 +156,40 @@ def main() -> None:
             "params": {k: str(v) for k, v in exposure_params.__dict__.items()},
             "invested_share": float(exposure.mean()),
         }
+    strategy: MonthlySelection
+    params: dict[str, Any]
+    if args.strategy == "momentum":
+        momentum = MomentumParams(universe_size=args.universe, holdings=args.holdings)
+        strategy = Momentum(momentum, exposure=schedule)
+        params = {k: str(v) for k, v in momentum.__dict__.items()}
+    else:
+        multifactor = MultiFactorParams(
+            universe_size=args.universe,
+            holdings=args.holdings,
+            model=parse_weights(args.weights),
+        )
+        strategy = MultiFactor(multifactor, exposure=schedule)
+        params = {k: str(v) for k, v in multifactor.__dict__.items() if k != "model"}
+        params["model"] = multifactor.model.version
+        params["components"] = [c.__dict__ for c in multifactor.model.components]
     snapshot = Snapshot.open(args.snapshot)
     started = datetime.now(UTC)
     result = backtest(
         snapshot,
-        Momentum(params, exposure=schedule),
+        strategy,
         schedule="week_end",
         initial_cash=args.initial_cash,
         policy=POLICY,
         detail=True,
     )
     elapsed = (datetime.now(UTC) - started).total_seconds()
-    run_dir = args.output / f"{started:%Y%m%dT%H%M%SZ}-{snapshot.snapshot_id[:12]}"
+    # The config hash keeps runs started in the same second apart.
+    config = hashlib.sha256(
+        json.dumps([params, overlay], sort_keys=True, default=str).encode()
+    ).hexdigest()[:6]
+    run_dir = args.output / (
+        f"{started:%Y%m%dT%H%M%SZ}-{args.strategy}-{config}-{snapshot.snapshot_id[:12]}"
+    )
     result.save(run_dir)
 
     equity = [
@@ -159,8 +209,8 @@ def main() -> None:
     avg_equity = sum(v for _, v in window) / len(window)
     years = (window[-1][0] - window[0][0]).days / 365.25
     summary: dict[str, Any] = {
-        "strategy_version": STRATEGY_VERSION,
-        "params": {k: str(v) for k, v in params.__dict__.items()},
+        "strategy_version": STRATEGY_VERSIONS[args.strategy],
+        "params": params,
         "overlay": overlay,
         "policy": {k: str(v) for k, v in POLICY.__dict__.items()},
         "snapshot_id": snapshot.snapshot_id,

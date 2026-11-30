@@ -7,35 +7,37 @@ from decimal import Decimal
 
 from trademaster.backtest import BacktestDay
 
-from finqc.strategies.momentum import (
-    MomentumParams,
-    drop_untraded,
-    is_rebalance,
-    momentum_weights,
-    select_universe,
-)
+from finqc.strategies.momentum import MomentumParams, momentum_weights
+from finqc.strategies.multifactor import MultiFactorParams, multifactor_weights
 from finqc.strategies.overlay import ExposureSchedule, scale
+from finqc.strategies.portfolio import drop_untraded, is_rebalance, select_universe
 
 MARKET_CAP = "market_cap"  # Snapshot feature: eligible stocks' market cap, else None.
 
 
-class Momentum:
+class MonthlySelection:
     """`on_close` callback for `trademaster.backtest.backtest(..., schedule="week_end")`.
 
-    With an `exposure` schedule (a market-level factor in [0, 1]), the momentum selection is
-    scaled by the exposure at each decision; a change in exposure alone re-targets the book.
+    At the first decision of each month, the largest `universe_size` stocks by market cap are
+    handed with their trailing `window` adjusted closes to `weights`; between rebalances, holdings
+    that stop trading are dropped. With an `exposure` schedule (a market-level factor in [0, 1]),
+    the selection is scaled by the exposure at each decision; a change in exposure alone
+    re-targets the book.
     """
 
-    def __init__(
-        self,
-        params: MomentumParams | None = None,
-        exposure: ExposureSchedule | None = None,
-    ) -> None:
-        self.params = params or MomentumParams()
+    universe_size: int
+    window: int
+
+    def __init__(self, exposure: ExposureSchedule | None = None) -> None:
         self.exposure = exposure
         self.last_rebalance: date | None = None
         self.targets: dict[str, Decimal] = {}  # The selection before the overlay.
         self.applied: float | None = None
+
+    def weights(
+        self, closes: dict[str, tuple[float | None, ...]]
+    ) -> dict[str, Decimal]:
+        raise NotImplementedError
 
     def on_close(self, day: BacktestDay) -> dict[str, Decimal] | None:
         selection = self._select(day)
@@ -61,11 +63,49 @@ class Momentum:
                 return None  # Keep the active targets.
             self.targets = reduced
             return reduced
-        universe = select_universe(day.scores(MARKET_CAP), self.params.universe_size)
+        universe = select_universe(day.scores(MARKET_CAP), self.universe_size)
         closes = {
-            symbol: day.closes(symbol, adjusted=True, limit=self.params.window)
+            symbol: day.closes(symbol, adjusted=True, limit=self.window)
             for symbol in universe
         }
         self.last_rebalance = day.session
-        self.targets = momentum_weights(closes, self.params)
+        self.targets = self.weights(closes)
         return self.targets
+
+
+class Momentum(MonthlySelection):
+    """12-1 momentum (`finqc.strategies.momentum`)."""
+
+    def __init__(
+        self,
+        params: MomentumParams | None = None,
+        exposure: ExposureSchedule | None = None,
+    ) -> None:
+        super().__init__(exposure)
+        self.params = params or MomentumParams()
+        self.universe_size = self.params.universe_size
+        self.window = self.params.window
+
+    def weights(
+        self, closes: dict[str, tuple[float | None, ...]]
+    ) -> dict[str, Decimal]:
+        return momentum_weights(closes, self.params)
+
+
+class MultiFactor(MonthlySelection):
+    """Composite of stock factors (`finqc.strategies.multifactor`)."""
+
+    def __init__(
+        self,
+        params: MultiFactorParams | None = None,
+        exposure: ExposureSchedule | None = None,
+    ) -> None:
+        super().__init__(exposure)
+        self.params = params or MultiFactorParams()
+        self.universe_size = self.params.universe_size
+        self.window = self.params.window
+
+    def weights(
+        self, closes: dict[str, tuple[float | None, ...]]
+    ) -> dict[str, Decimal]:
+        return multifactor_weights(closes, self.params)

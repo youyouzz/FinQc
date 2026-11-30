@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from datetime import date
 from decimal import ROUND_DOWN, Decimal
 
-from finqc.strategies.momentum import WEIGHT_STEP
+from finqc.strategies.portfolio import WEIGHT_STEP
 
 
 class ExposureSchedule:

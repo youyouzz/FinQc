@@ -36,7 +36,7 @@
 | **美股仓位因子** `us_exposure@1`：每个交易日一个 0–1 的值 | `finqc/features/regime.py` 的 `exposure` + `finqc/features/market.py` 的 `us_exposure` |
 | 沪深300 / 中证红利估值分档（A 股仓位因子，尚未接入策略） | `finqc/features/valuation_bands.py`（`csi300_valuation@2`） |
 | 仓位叠加：选股权重 × 仓位因子 | `finqc/strategies/overlay.py`；`finqc/engine/adapters.py` 的 `Momentum(exposure=...)` |
-| 回测入口 | `python -m finqc.research.us_momentum <snapshot> --overlay [--risk-off 0.5] [--no-opportunity-override]` |
+| 回测入口 | `python -m finqc.research.us_equity <snapshot> --strategy momentum --overlay [--risk-off 0.5] [--no-opportunity-override]` |
 
 `us_exposure@1` 的规则：默认满仓；跌破 200 日均线（±1% 滞回）或高收益债利差预警时降到 `risk_off`（默认 0）；回撤 ≥20% 或 VIX ≥30（朋友的"买入机会"）时恢复满仓，可用 `opportunity_overrides=False` 关掉这条。滞回在完整历史上逐日重放，结果只取决于数据。
 

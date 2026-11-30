@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from finqc.features import macro, market, price
+from finqc.features import macro, market, price, stock
 
 
 @dataclass(frozen=True)
@@ -93,6 +93,41 @@ _SPECS = (
         "market",
         market.us_exposure,
         "US equity exposure in [0, 1] from the SPY / VIX / credit regime",
+    ),
+    FeatureSpec(
+        "momentum",
+        "1",
+        "instrument",
+        stock.momentum,
+        "return from 252 to 21 sessions ago",
+    ),
+    FeatureSpec(
+        "reversal",
+        "1",
+        "instrument",
+        stock.reversal,
+        "return over the last 21 sessions",
+    ),
+    FeatureSpec(
+        "volatility",
+        "1",
+        "instrument",
+        stock.volatility,
+        "annualized std of daily returns over 252 sessions",
+    ),
+    FeatureSpec(
+        "high_proximity",
+        "1",
+        "instrument",
+        stock.high_proximity,
+        "close / highest close of 252 sessions",
+    ),
+    FeatureSpec(
+        "max_return",
+        "1",
+        "instrument",
+        stock.max_return,
+        "largest daily return over 21 sessions",
     ),
 )
 
