@@ -4,6 +4,7 @@
     python -m finqc.research.us_equity <snapshot> --strategy momentum               # 12-1 only
     python -m finqc.research.us_equity <snapshot> --weights reversal=0,momentum=2   # reweighted
     python -m finqc.research.us_equity <snapshot> --overlay                         # + us_exposure
+    python -m finqc.research.us_equity <snapshot> --model combined                  # + fundamentals
 
 Writes the replayable TradeMaster bundle (`request.json`, `result.json`) and `summary.json`
 under `data/runs/us-equity/`. The benchmark is SPY's adjusted close from the same cleaned data.
@@ -27,8 +28,9 @@ import duckdb
 
 from finqc.engine import Policy, Snapshot, backtest
 from finqc.engine.adapters import Momentum, MonthlySelection, MultiFactor
-from finqc.features import market, regime
-from finqc.models.combine import US_PRICE, Composite
+from finqc.features import fundamentals as fundamental_data
+from finqc.features import market, pit, regime
+from finqc.models.combine import MODELS, Composite
 from finqc.strategies.momentum import MomentumParams
 from finqc.strategies.multifactor import MultiFactorParams
 from finqc.strategies.overlay import ExposureSchedule
@@ -83,16 +85,16 @@ def benchmark(clean: Path, start: date, end: date) -> list[tuple[date, float]]:
     return relation.fetchall()
 
 
-def parse_weights(text: str) -> Composite:
-    """`US_PRICE` with weights overridden by `factor=weight,...`; the version records them."""
+def parse_weights(base: Composite, text: str) -> Composite:
+    """`base` with weights overridden by `factor=weight,...`; the version records them."""
     if not text:
-        return US_PRICE
+        return base
     weights = {}
     for item in text.split(","):
         name, _, value = item.partition("=")
         weights[name.strip()] = float(value)
     tag = ",".join(f"{k}={v:g}" for k, v in sorted(weights.items()))
-    return US_PRICE.reweighted(weights, f"{US_PRICE.version}+{tag}")
+    return base.reweighted(weights, f"{base.version}+{tag}")
 
 
 def git_commit(path: Path) -> str:
@@ -110,6 +112,7 @@ def main() -> None:
     parser.add_argument(
         "--strategy", choices=sorted(STRATEGY_VERSIONS), default="multifactor"
     )
+    parser.add_argument("--model", choices=sorted(MODELS), default="price")
     parser.add_argument(
         "--weights",
         default="",
@@ -166,12 +169,19 @@ def main() -> None:
         multifactor = MultiFactorParams(
             universe_size=args.universe,
             holdings=args.holdings,
-            model=parse_weights(args.weights),
+            model=parse_weights(MODELS[args.model], args.weights),
         )
-        strategy = MultiFactor(multifactor, exposure=schedule)
+        table = None
+        if multifactor.fundamental_factors:
+            table = fundamental_data.FundamentalTable(
+                pit.fundamentals("us", root=args.data_root)
+            )
+        strategy = MultiFactor(multifactor, exposure=schedule, fundamentals=table)
         params = {k: str(v) for k, v in multifactor.__dict__.items() if k != "model"}
         params["model"] = multifactor.model.version
         params["components"] = [c.__dict__ for c in multifactor.model.components]
+        params["min_coverage"] = multifactor.model.min_coverage
+        params["fundamentals_vintage"] = table.vintage if table else None
     snapshot = Snapshot.open(args.snapshot)
     started = datetime.now(UTC)
     result = backtest(

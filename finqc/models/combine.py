@@ -2,7 +2,8 @@
 
 Each factor is turned into a percentile rank within the day's universe (robust to outliers and
 to factors on different scales), flipped where low values are good, centered on zero, and
-averaged with fixed weights. A stock needs every factor with nonzero weight to get a score.
+averaged with fixed weights. A stock is scored when the factors it has carry at least
+`min_coverage` of the total weight; its score averages over those factors only.
 """
 
 from __future__ import annotations
@@ -29,8 +30,13 @@ class Component:
 class Composite:
     version: str
     components: tuple[Component, ...]
+    min_coverage: float = (
+        1.0  # Share of total weight a stock's available factors must carry.
+    )
 
     def __post_init__(self) -> None:
+        if not 0 < self.min_coverage <= 1:
+            raise ValueError("min_coverage must be in (0, 1]")
         names = [c.factor for c in self.components]
         if len(set(names)) != len(names):
             raise ValueError("each factor may appear once")
@@ -52,6 +58,7 @@ class Composite:
                 Component(c.factor, weights.get(c.factor, c.weight), c.direction)
                 for c in self.components
             ),
+            self.min_coverage,
         )
 
 
@@ -71,17 +78,50 @@ US_PRICE = Composite(
 def rank_scores(values: pd.DataFrame, model: Composite) -> pd.Series:
     """Composite score per stock from one cross-section (rows stocks, columns factors).
 
-    Each factor times its direction is ranked to a percentile in (0, 1] with ties averaged and
-    centered to (-0.5, 0.5], so 0.5 is always the best stock. Stocks missing any weighted factor
-    are dropped before ranking.
+    Stocks whose available factors carry less than `model.min_coverage` of the weight are
+    dropped first. Each factor times its direction is then ranked among the remaining stocks to
+    a percentile in (0, 1] with ties averaged and centered to (-0.5, 0.5], so 0.5 is always the
+    best stock. A stock's score is the weighted mean over the factors it has.
     """
     used = [c for c in model.components if c.weight > 0]
-    complete = values[[c.factor for c in used]].dropna()
-    if complete.empty:
+    weights = pd.Series({c.factor: c.weight for c in used})
+    frame = values[list(weights.index)]
+    present = frame.notna().mul(weights).sum(axis=1)
+    frame = frame[present >= model.min_coverage * weights.sum() - 1e-12]
+    if frame.empty:
         return pd.Series(dtype=float, name=model.version)
-    total = sum(c.weight for c in used)
-    score = sum(
-        c.weight * ((c.direction * complete[c.factor]).rank(pct=True) - 0.5)
-        for c in used
+    ranks = pd.DataFrame(
+        {c.factor: (c.direction * frame[c.factor]).rank(pct=True) - 0.5 for c in used}
     )
-    return pd.Series(score / total, index=complete.index, name=model.version)
+    carried = ranks.notna().mul(weights).sum(axis=1)
+    score = ranks.fillna(0).mul(weights).sum(axis=1) / carried
+    return pd.Series(score, index=frame.index, name=model.version)
+
+
+def _family(weight: float, *factors: tuple[str, int]) -> tuple[Component, ...]:
+    """Split one family's weight equally among its factors."""
+    return tuple(Component(f, weight / len(factors), d) for f, d in factors)
+
+
+# Price and fundamentals: five families with equal weight. Reversal is left out (weak IC and
+# the main source of turnover in `us_price_composite@1`). A stock needs 60% of the weight.
+US_COMBINED = Composite(
+    "us_combined@1",
+    (
+        *_family(
+            1.0,
+            ("book_to_price", +1),
+            ("earnings_yield", +1),
+            ("sales_to_price", +1),
+            ("cash_flow_yield", +1),
+            ("ebit_to_ev", +1),
+        ),
+        *_family(1.0, ("gross_profitability", +1), ("roe", +1), ("accruals", -1)),
+        *_family(1.0, ("asset_growth", -1), ("share_growth", -1)),
+        *_family(1.0, ("momentum", +1), ("high_proximity", +1)),
+        *_family(1.0, ("volatility", -1), ("max_return", -1)),
+        Component("reversal", 0.0, -1),
+    ),
+    min_coverage=0.6,
+)
+MODELS = {"price": US_PRICE, "combined": US_COMBINED}

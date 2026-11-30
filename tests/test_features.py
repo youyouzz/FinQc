@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from finqc.features import macro, pit, price, regime, stock
+from finqc.features import fundamentals, macro, pit, price, regime, stock
 from finqc.features.registry import FEATURES
 
 
@@ -117,7 +117,12 @@ CASES: dict[str, Callable[[pd.Series, pd.Series], pd.Series]] = {
 
 
 def test_every_registered_feature_has_a_causality_case() -> None:
-    assert {spec.id for spec in FEATURES.values()} == set(CASES)
+    series = {spec.id for spec in FEATURES.values() if spec.scope != "fundamental"}
+    assert series == set(CASES)
+    # Fundamental factors are tested for point-in-time use in tests/test_fundamentals.py.
+    assert {s.id for s in FEATURES.values() if s.scope == "fundamental"} == set(
+        fundamentals.FACTORS
+    )
     assert all(key.endswith("@1") for key in FEATURES)
 
 

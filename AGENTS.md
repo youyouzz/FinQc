@@ -49,9 +49,9 @@ FinQc 是私有研究系统：A 股、港股、美股日频数据下载到本地
 
 ## 数据规则
 
-- `data/market/{cn,hk,us}`：行情与财务（Tushare：A 股；IndexOne：港股、美股，Tushare 补参考数据）。`data/macro/<source>/<series>/`：宏观与指数估值，每次抓取存一个修订版本（vintage）。`data/fx`：汇率。`data/text`：新闻与政策文本及索引。
-- 每日增量：`jobs/daily.sh` 依次更新美股、港股、A 股与宏观数据，跑 `quality`、`clean`。增量写入 `market/{us,hk}/indexone-updates/`、`eod_status-updates.jsonl`、`market/cn/full-a/updates/`，每次运行在各市场根目录的 `updates.jsonl` 追加一行；同一行情以最新一次抓取为准。
-- `market/*/raw`、增量目录与 `updates.jsonl`、`macro/`、`text/` 不可重建，需备份；`market/*/clean`、`features/`、`models/`、`snapshots/`、`runs/` 可由原始数据重建，可清理。港股 / 美股的原始数据是 `indexone*/`、`tushare/` 和 `eod_status*.jsonl`。
+- `data/market/{cn,hk,us}`：行情与财务（Tushare：A 股；IndexOne：港股、美股，Tushare 补参考数据）。美股财报在 `market/us/fundamentals/<view>/`，每次抓取一个修订版本，每条报表带 `available_date`（可用日），按时点读取见 `features/fundamentals.py`。`data/macro/<source>/<series>/`：宏观与指数估值，每次抓取存一个修订版本（vintage）。`data/fx`：汇率。`data/text`：新闻与政策文本及索引。
+- 每日增量：`jobs/daily.sh` 依次更新美股、港股、A 股与宏观数据，跑 `quality`、`clean`；周六另外全量刷新美股财报。增量写入 `market/{us,hk}/indexone-updates/`、`eod_status-updates.jsonl`、`market/cn/full-a/updates/`，每次运行在各市场根目录的 `updates.jsonl` 追加一行；同一行情以最新一次抓取为准。
+- `market/*/raw`、增量目录与 `updates.jsonl`、`market/*/fundamentals/`、`macro/`、`text/` 不可重建，需备份；`market/*/clean`、`features/`、`models/`、`snapshots/`、`runs/` 可由原始数据重建，可清理。港股 / 美股的原始数据是 `indexone*/`、`tushare/` 和 `eod_status*.jsonl`。
 - 回测只用清洗后的数据：港股 / 美股读 `clean/`，A 股套用 `clean/exclusions.parquet`；`price_imprecise` / `adj_imprecise` 行不进入信号。
 - 密钥（`TUSHARE_TOKEN`、`INDEXONE_API_KEY`）只从环境变量读取，不写入代码、日志、manifest 或台账。
 

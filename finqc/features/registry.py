@@ -10,14 +10,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from finqc.features import macro, market, price, stock
+from finqc.features import fundamentals, macro, market, price, stock
 
 
 @dataclass(frozen=True)
 class FeatureSpec:
     id: str
     version: str
-    scope: Literal["market", "instrument"]
+    scope: Literal["market", "instrument", "fundamental"]
     fn: Callable[..., Any]
     description: str
 
@@ -26,7 +26,7 @@ class FeatureSpec:
         return f"{self.id}@{self.version}"
 
 
-_SPECS = (
+_SPECS: tuple[FeatureSpec, ...] = (
     FeatureSpec(
         "sma", "1", "instrument", price.sma, "simple moving average over n sessions"
     ),
@@ -129,6 +129,19 @@ _SPECS = (
         stock.max_return,
         "largest daily return over 21 sessions",
     ),
+)
+
+# Fundamental factors: statement items as known at the session (`FundamentalTable.at`) and the
+# as-of market cap, combined by `fundamentals.factors`; definitions in that module's docstring.
+_SPECS += tuple(
+    FeatureSpec(
+        name,
+        "1",
+        "fundamental",
+        fundamentals.factors,
+        f"{name} from TTM statements known at the session",
+    )
+    for name in fundamentals.FACTORS
 )
 
 FEATURES: dict[str, FeatureSpec] = {spec.key: spec for spec in _SPECS}

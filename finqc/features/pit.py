@@ -17,6 +17,11 @@ Publication rules:
   A session `d` therefore sees observations dated on or before the session `LAGS[source]`
   sessions earlier.
 
+- Company fundamentals (`data/market/<market>/fundamentals/<view>/`) carry IndexOne's
+  `available_date`, the first day a statement can be used (the day after filing). A statement
+  counts as known at the close of the first session on or after that date;
+  `finqc.features.fundamentals.FundamentalTable` applies this rule.
+
 `data/macro/<source>/<series>/<fetched_at %Y%m%dT%H%M%SZ>.parquet` files are vintages: each
 holds the full history as fetched at that time, with a non-null `date` column and float value
 columns. `macro()` reads the latest vintage, or the latest fetched on or before `vintage`.
@@ -44,6 +49,7 @@ MEMORY_LIMIT = (
 )
 
 _US_CLEAN = ("market", "us", "clean", "daily.parquet")
+_FUNDAMENTAL_MARKETS = ("us", "hk")
 _US_CALENDAR = ("market", "us", "tushare", "us_tradecal")
 _CN_ROOT = ("market", "cn", "full-a")
 # Same merge rule as `finqc.ingest.tables.tushare_scan`: TradeMaster's `raw/` objects plus the
@@ -245,3 +251,38 @@ def macro_aligned(
 def asof(series: pd.Series, when: object) -> pd.Series:
     """The part of a date-indexed series at or before `when`."""
     return series[series.index <= pd.Timestamp(when)]  # type: ignore[arg-type]
+
+
+def fundamentals(
+    market: str,
+    *,
+    view: str = "ttm",
+    vintage: datetime | None = None,
+    root: Path = DATA,
+) -> pd.DataFrame:
+    """Company statements from one vintage of `finqc.ingest.fundamentals`.
+
+    One row per (instrument_id, period_end) with `available_date` and the value columns, sorted
+    by instrument and availability. `instrument_id` comes from the market's cleaned instrument
+    list; statements of securities outside it are dropped. Publication timing is applied by
+    `finqc.features.fundamentals.FundamentalTable`, not here.
+    """
+    if market not in _FUNDAMENTAL_MARKETS:
+        raise ValueError(f"no fundamentals for market {market!r}")
+    folder = root / "market" / market / "fundamentals" / view
+    vintages = _vintages(folder) if folder.is_dir() else []
+    if vintage is not None:
+        cutoff = vintage if vintage.tzinfo else vintage.replace(tzinfo=UTC)
+        vintages = [v for v in vintages if v[0] <= cutoff]
+    if not vintages:
+        raise FileNotFoundError(f"no fundamentals vintage under {folder}")
+    statements = pd.read_parquet(vintages[-1][1])
+    instruments = root / "market" / market / "clean" / "instruments.parquet"
+    ids = pd.read_parquet(instruments, columns=["instrument_id", "source_id"])
+    out = statements.merge(ids.dropna().drop_duplicates("source_id"), on="source_id")
+    for column in ("period_end", "available_date"):
+        out[column] = pd.to_datetime(out[column])
+    out.attrs["vintage"] = vintages[-1][1].name
+    return out.sort_values(
+        ["instrument_id", "available_date", "period_end"]
+    ).reset_index(drop=True)

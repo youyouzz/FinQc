@@ -1,13 +1,14 @@
 """Evaluate stock factors on a snapshot: monthly rank IC, quintile spreads, factor correlation.
 
-    python -m finqc.research.factor_ic data/snapshots/us-top1000-<hash> [--start 2011-01-01]
+    python -m finqc.research.factor_ic data/snapshots/us-top1000-<hash> [--model combined]
 
 At every monthly rebalance the backtest would make (first week-end decision of each month), take
 the same universe the strategies use (largest `--universe` stocks by as-of market cap), compute
 each factor and the composite exactly as `finqc.strategies.multifactor` does, and measure the
-return to the next rebalance close. A stock whose listing ends in between is valued at its last
-close. Factors are direction-adjusted (`finqc.models.combine.US_PRICE`), so a positive IC means
-the factor works in the intended direction.
+return to the next rebalance close (each factor's IC uses the stocks that have it). A stock whose
+listing ends in between is valued at its last close. Factors are direction-adjusted (`--model`,
+see `finqc.models.combine.MODELS`), so a positive IC means the factor works in the intended
+direction.
 
 This is a descriptive tool with no costs or trading rules. Results are exploratory unless the
 run was preregistered; do not use it on a holdout period.
@@ -28,9 +29,11 @@ from typing import Any
 import pandas as pd
 
 from finqc.engine import Snapshot
-from finqc.engine.adapters import MARKET_CAP
-from finqc.features import stock
-from finqc.models.combine import US_PRICE, rank_scores
+from finqc.engine.adapters import MARKET_CAP, fundamental_values
+from finqc.features import pit, stock
+from finqc.features.fundamentals import FACTORS as FUNDAMENTAL_FACTORS
+from finqc.features.fundamentals import FundamentalTable
+from finqc.models.combine import MODELS, Composite, rank_scores
 from finqc.strategies.multifactor import factor_values
 from finqc.strategies.portfolio import is_rebalance, select_universe
 
@@ -64,17 +67,28 @@ def exit_close(snapshot: Snapshot, symbol: str, start: date, end: date) -> float
 
 
 def cross_section(
-    snapshot: Snapshot, session: date, following: date, universe_size: int
+    snapshot: Snapshot,
+    session: date,
+    following: date,
+    universe_size: int,
+    model: Composite,
+    table: FundamentalTable | None = None,
 ) -> pd.DataFrame:
     """Direction-adjusted factors, composite and forward return per stock at one rebalance."""
     day = snapshot.day(session)
     universe = select_universe(day.scores(MARKET_CAP), universe_size)
     closes = {s: day.closes(s, adjusted=True, limit=stock.WINDOW) for s in universe}
-    values = factor_values(closes, US_PRICE.factors)
+    caps = day.scores(MARKET_CAP)
+    fundamental = fundamental_values(table, session, {s: caps[s] for s in universe})
+    values = factor_values(closes, model.factors, fundamental)
     out = pd.DataFrame(
-        {c.factor: c.direction * values[c.factor] for c in US_PRICE.components}
+        {
+            c.factor: c.direction * values[c.factor]
+            for c in model.components
+            if c.weight > 0
+        }
     )
-    out[COMPOSITE] = rank_scores(values, US_PRICE)
+    out[COMPOSITE] = rank_scores(values, model)
     later = snapshot.day(following)
     gap = snapshot.sessions.index(following) - snapshot.sessions.index(session) + 1
     forward: dict[str, float] = {}
@@ -117,20 +131,27 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("--universe", type=int, default=500)
+    parser.add_argument("--model", choices=sorted(MODELS), default="price")
+    parser.add_argument("--data-root", type=Path, default=Path("data"))
     parser.add_argument("--start", type=date.fromisoformat)
     parser.add_argument("--end", type=date.fromisoformat)
     parser.add_argument("--output", type=Path, default=Path("data/runs/factor-ic"))
     args = parser.parse_args()
 
     snapshot = Snapshot.open(args.snapshot)
+    model = MODELS[args.model]
+    table = None
+    if any(f in FUNDAMENTAL_FACTORS for f in model.factors):
+        table = FundamentalTable(pit.fundamentals("us", root=args.data_root))
     dates = rebalance_sessions(snapshot.sessions)
-    names = [*US_PRICE.factors, COMPOSITE]
+    names = [*model.factors, COMPOSITE]
     rows: list[dict[str, Any]] = []
     correlations: list[pd.DataFrame] = []
     for session, following in pairwise(dates):
         if (args.start and session < args.start) or (args.end and following > args.end):
             continue
-        xs = cross_section(snapshot, session, following, args.universe).dropna()
+        xs = cross_section(snapshot, session, following, args.universe, model, table)
+        xs = xs[xs["forward"].notna()]
         if len(xs) < 50:
             continue
         ranks = xs.rank(pct=True)
@@ -141,14 +162,15 @@ def main() -> None:
             bottom = xs.loc[ranks[name] <= 0.2, "forward"].mean()
             row[f"spread_{name}"] = top - bottom
         rows.append(row)
-        correlations.append(ranks[list(US_PRICE.factors)].corr())
+        correlations.append(ranks[list(model.factors)].corr())
         print(f"{session} {len(xs)} stocks  composite IC {row['ic_composite']:+.3f}")
 
     monthly = pd.DataFrame(rows).set_index("session")
     summary = {
         "snapshot_id": snapshot.snapshot_id,
-        "model": US_PRICE.version,
-        "components": [c.__dict__ for c in US_PRICE.components],
+        "model": model.version,
+        "components": [c.__dict__ for c in model.components],
+        "fundamentals_vintage": table.vintage if table else None,
         "universe": args.universe,
         "months": len(monthly),
         "from": str(monthly.index[0]),
@@ -169,8 +191,8 @@ def main() -> None:
     (run_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, default=str) + "\n"
     )
-    table = pd.DataFrame(summary["factors"]).T.drop(columns="by_year")
-    print(table.to_string(float_format=lambda v: f"{v:.3f}"))
+    report = pd.DataFrame(summary["factors"]).T.drop(columns="by_year")
+    print(report.to_string(float_format=lambda v: f"{v:.3f}"))
     print(pd.DataFrame(summary["mean_rank_correlation"]).to_string())
     print(f"-> {run_dir}")
 

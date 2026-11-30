@@ -102,7 +102,7 @@ def test_composite_validation() -> None:
     with pytest.raises(ValueError):
         US_PRICE.reweighted({"value": 1}, "x@2")
     with pytest.raises(ValueError):
-        MultiFactorParams(model=Composite("x@1", (Component("book_to_price"),)))
+        MultiFactorParams(model=Composite("x@1", (Component("dividend_yield"),)))
 
 
 # --- strategy core ----------------------------------------------------------------------------

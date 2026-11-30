@@ -1,9 +1,10 @@
 """Multi-factor stock selection: as-of market caps and adjusted closes -> target weights.
 
 Pure functions with no engine dependency. At each monthly rebalance: take the largest stocks by
-market cap, compute each stock factor from the trailing year of closes
-(`finqc.features.stock`), combine them into one cross-sectional score (`finqc.models.combine`),
-and hold the top names equally weighted.
+market cap, compute the price factors from the trailing year of closes (`finqc.features.stock`),
+add the fundamental factors known at the decision (`finqc.features.fundamentals`, computed by the
+caller), combine them into one cross-sectional score (`finqc.models.combine`), and hold the top
+names equally weighted. A stock without a close today is never scored.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from decimal import Decimal
 import numpy as np
 import pandas as pd
 
-from finqc.features import stock
+from finqc.features import fundamentals, stock
 from finqc.models.combine import US_PRICE, Composite, rank_scores
 from finqc.strategies.portfolio import equal_weight_top
 
@@ -33,15 +34,31 @@ class MultiFactorParams:
             raise ValueError("holdings must be positive and at most universe_size")
         if not 0 < self.invested <= 1:
             raise ValueError("invested must be in (0, 1]")
-        unknown = set(self.model.factors) - set(stock.FACTORS)
+        unknown = (
+            set(self.model.factors) - set(stock.FACTORS) - set(fundamentals.FACTORS)
+        )
         if unknown:
             raise ValueError(f"unknown stock factors: {sorted(unknown)}")
 
+    @property
+    def price_factors(self) -> tuple[str, ...]:
+        return tuple(f for f in self.model.factors if f in stock.FACTORS)
+
+    @property
+    def fundamental_factors(self) -> tuple[str, ...]:
+        return tuple(f for f in self.model.factors if f in fundamentals.FACTORS)
+
 
 def factor_values(
-    closes: Mapping[str, Sequence[float | None]], factors: tuple[str, ...]
+    closes: Mapping[str, Sequence[float | None]],
+    factors: tuple[str, ...],
+    fundamental: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Raw factor values per stock (rows) from calendar-aligned close windows ending today."""
+    """Raw factor values per stock (rows) with a close today.
+
+    Price factors come from the calendar-aligned close windows ending today; any other factor
+    is taken from `fundamental` (rows stocks, columns factors).
+    """
     # Right-align on the last session, so a shorter window lines up with the others.
     panel = pd.DataFrame(
         {
@@ -51,23 +68,35 @@ def factor_values(
             for symbol, history in closes.items()
         }
     )
-    return stock.latest(panel, factors)
+    traded = panel.columns[panel.iloc[-1].notna()] if len(panel) else panel.columns
+    values = stock.latest(panel, tuple(f for f in factors if f in stock.FACTORS))
+    others = [f for f in factors if f not in stock.FACTORS]
+    if others:
+        if fundamental is None:
+            raise ValueError(f"factors need fundamental data: {others}")
+        values = values.join(fundamental.reindex(values.index)[others])
+    return values.loc[traded, list(factors)]
 
 
 def multifactor_scores(
-    closes: Mapping[str, Sequence[float | None]], params: MultiFactorParams
+    closes: Mapping[str, Sequence[float | None]],
+    params: MultiFactorParams,
+    fundamental: pd.DataFrame | None = None,
 ) -> pd.Series:
     """Composite score per stock. `closes` are calendar-aligned windows ending today."""
     if not closes:
         return pd.Series(dtype=float)
-    return rank_scores(factor_values(closes, params.model.factors), params.model)
+    values = factor_values(closes, params.model.factors, fundamental)
+    return rank_scores(values, params.model)
 
 
 def multifactor_weights(
-    closes: Mapping[str, Sequence[float | None]], params: MultiFactorParams
+    closes: Mapping[str, Sequence[float | None]],
+    params: MultiFactorParams,
+    fundamental: pd.DataFrame | None = None,
 ) -> dict[str, Decimal]:
     """Equal weights on the `holdings` best composite scores, ties broken by ID."""
-    scores = multifactor_scores(closes, params)
+    scores = multifactor_scores(closes, params, fundamental)
     return equal_weight_top(
         {str(k): float(v) for k, v in scores.items()}, params.holdings, params.invested
     )

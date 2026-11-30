@@ -7,13 +7,16 @@
 # update and quality checks pass; otherwise the previous clean data stays. Markets run one at a
 # time to keep DuckDB within the Mac mini's memory.
 #
+# US company fundamentals (a full refetch, ~20 minutes) run on Saturdays or with --fundamentals;
+# a new vintage is stored only when IndexOne's figures changed.
+#
 # Logs: data/runs/daily/logs/YYYY-MM-DD.log.
 #
 # Suggested schedule (Beijing time; not installed by this script):
 #   07:00 Tue-Sat after the US close:           0 7 * * 2-6   /Volumes/RC20/FinQc/jobs/daily.sh
 #   18:30 Mon-Fri after the A-share/HK close:   30 18 * * 1-5 /Volumes/RC20/FinQc/jobs/daily.sh
 #
-# Usage: jobs/daily.sh [--skip-download]
+# Usage: jobs/daily.sh [--skip-download] [--fundamentals]
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
@@ -27,9 +30,12 @@ export NO_PROXY="eastmoney.com,csindex.com.cn,localhost,127.0.0.1"
 export no_proxy="$NO_PROXY"
 
 DOWNLOAD=1
+FUNDAMENTALS=0
+[ "$(date +%u)" = 6 ] && FUNDAMENTALS=1
 for arg in "$@"; do
   case "$arg" in
     --skip-download) DOWNLOAD=0 ;;
+    --fundamentals) FUNDAMENTALS=1 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -54,6 +60,9 @@ step() {  # step <name> <command...>: run, log, remember failures
     step "$market clean" "$PY" -m finqc.ingest.clean "$market"
   done
   [ "$DOWNLOAD" = 1 ] && step "macro update" "$PY" -m finqc.ingest.macro
+  if [ "$DOWNLOAD" = 1 ] && [ "$FUNDAMENTALS" = 1 ]; then
+    step "us fundamentals" "$PY" -m finqc.ingest.fundamentals --market us
+  fi
   echo "===== done; failed: ${failed[*]:-none} ====="
 } >> "$LOG" 2>&1
 
