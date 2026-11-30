@@ -5,7 +5,7 @@ Pure functions with no engine dependency.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date
 from decimal import ROUND_DOWN, Decimal
 from math import isfinite
@@ -19,6 +19,24 @@ def is_rebalance(session: date, last_rebalance: date | None) -> bool:
         last_rebalance.year,
         last_rebalance.month,
     )
+
+
+def monthly_rebalance_sessions(
+    sessions: Sequence[date], next_session: date
+) -> list[date]:
+    """First week-end session of each month: TradeMaster's `week_end` rule plus `is_rebalance`.
+
+    A session ends its week when the following session (`next_session` after the last one)
+    falls in a different ISO week.
+    """
+    following = (*sessions[1:], next_session)
+    out: list[date] = []
+    for session, after in zip(sessions, following, strict=True):
+        if session.isocalendar()[:2] == after.isocalendar()[:2]:
+            continue
+        if is_rebalance(session, out[-1] if out else None):
+            out.append(session)
+    return out
 
 
 def select_universe(market_caps: Mapping[str, float | None], size: int) -> list[str]:

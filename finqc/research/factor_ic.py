@@ -35,23 +35,9 @@ from finqc.features.fundamentals import FACTORS as FUNDAMENTAL_FACTORS
 from finqc.features.fundamentals import FundamentalTable
 from finqc.models.combine import MODELS, Composite, rank_scores
 from finqc.strategies.multifactor import factor_values
-from finqc.strategies.portfolio import is_rebalance, select_universe
+from finqc.strategies.portfolio import monthly_rebalance_sessions, select_universe
 
 COMPOSITE = "composite"
-
-
-def rebalance_sessions(sessions: tuple[date, ...]) -> list[date]:
-    """First week-end session of each month, as the `week_end` schedule plus monthly rule."""
-    ends = [
-        d
-        for d, n in zip(sessions, (*sessions[1:], None), strict=True)
-        if n is None or d.isocalendar()[:2] != n.isocalendar()[:2]
-    ]
-    out: list[date] = []
-    for d in ends:
-        if is_rebalance(d, out[-1] if out else None):
-            out.append(d)
-    return out
 
 
 def exit_close(snapshot: Snapshot, symbol: str, start: date, end: date) -> float | None:
@@ -143,7 +129,7 @@ def main() -> None:
     table = None
     if any(f in FUNDAMENTAL_FACTORS for f in model.factors):
         table = FundamentalTable(pit.fundamentals("us", root=args.data_root))
-    dates = rebalance_sessions(snapshot.sessions)
+    dates = monthly_rebalance_sessions(snapshot.sessions, snapshot.next_session)
     names = [*model.factors, COMPOSITE]
     rows: list[dict[str, Any]] = []
     correlations: list[pd.DataFrame] = []

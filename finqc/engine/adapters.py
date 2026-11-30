@@ -11,7 +11,13 @@ from trademaster.backtest import BacktestDay
 from finqc.features.fundamentals import FundamentalTable, factors
 from finqc.strategies.momentum import MomentumParams, momentum_weights
 from finqc.strategies.multifactor import MultiFactorParams, multifactor_weights
-from finqc.strategies.overlay import ExposureSchedule, scale
+from finqc.strategies.overlay import (
+    ExposureSchedule,
+    VolTarget,
+    portfolio_vol,
+    scale,
+    vol_exposure,
+)
 from finqc.strategies.portfolio import drop_untraded, is_rebalance, select_universe
 
 MARKET_CAP = "market_cap"  # Snapshot feature: eligible stocks' market cap, else None.
@@ -23,18 +29,29 @@ Caps = dict[str, float | None]
 class MonthlySelection:
     """`on_close` callback for `trademaster.backtest.backtest(..., schedule="week_end")`.
 
-    At the first decision of each month, the largest `universe_size` stocks by market cap are
-    handed with their trailing `window` adjusted closes and as-of market caps to `weights`;
-    between rebalances, holdings that stop trading are dropped. With an `exposure` schedule (a
-    market-level factor in [0, 1]), the selection is scaled by the exposure at each decision; a
-    change in exposure alone re-targets the book.
+    At each rebalance (the sessions in `rebalance_on`, else the first decision of each month),
+    the largest `universe_size` stocks by market cap are handed with their trailing `window`
+    adjusted closes and as-of market caps to `weights`; between rebalances, holdings that stop
+    trading are dropped. With `rebalance_on`, the selection is the same under the `week_end` and
+    `daily_close` schedules; only the overlays and exits are checked more often.
+
+    Overlays multiply: an `exposure` schedule (a market-level factor in [0, 1]) and a
+    `vol_target` on the selection's own recent volatility. A change in the overlay level alone
+    re-targets the book.
     """
 
     universe_size: int
     window: int
 
-    def __init__(self, exposure: ExposureSchedule | None = None) -> None:
+    def __init__(
+        self,
+        exposure: ExposureSchedule | None = None,
+        vol_target: VolTarget | None = None,
+        rebalance_on: frozenset[date] | None = None,
+    ) -> None:
         self.exposure = exposure
+        self.vol_target = vol_target
+        self.rebalance_on = rebalance_on
         self.last_rebalance: date | None = None
         self.targets: dict[str, Decimal] = {}  # The selection before the overlay.
         self.applied: float | None = None
@@ -44,17 +61,35 @@ class MonthlySelection:
 
     def on_close(self, day: BacktestDay) -> dict[str, Decimal] | None:
         selection = self._select(day)
-        if self.exposure is None:
+        if self.exposure is None and self.vol_target is None:
             return selection
-        level = self.exposure.at(day.session)
+        level = self.level(day)
         if selection is None and level == self.applied:
             return None  # Keep the active targets.
         self.applied = level
         return scale(self.targets, level)
 
+    def level(self, day: BacktestDay) -> float:
+        """Share of the selection to invest at this decision."""
+        level = 1.0 if self.exposure is None else self.exposure.at(day.session)
+        if self.vol_target is not None:
+            closes = {
+                symbol: day.closes(symbol, adjusted=True, limit=self.vol_target.closes)
+                for symbol in self.targets
+                if symbol in day.instruments
+            }
+            vol = portfolio_vol(closes, self.targets, self.vol_target)
+            level *= vol_exposure(vol, self.vol_target)
+        return round(level, 10)
+
+    def _is_rebalance(self, session: date) -> bool:
+        if self.rebalance_on is not None:
+            return session in self.rebalance_on
+        return is_rebalance(session, self.last_rebalance)
+
     def _select(self, day: BacktestDay) -> dict[str, Decimal] | None:
         """New unscaled targets, or None to keep the current selection."""
-        if not is_rebalance(day.session, self.last_rebalance):
+        if not self._is_rebalance(day.session):
             latest = {
                 symbol: day.closes(symbol, adjusted=True, limit=1)[-1]
                 if symbol in day.instruments
@@ -84,8 +119,10 @@ class Momentum(MonthlySelection):
         self,
         params: MomentumParams | None = None,
         exposure: ExposureSchedule | None = None,
+        vol_target: VolTarget | None = None,
+        rebalance_on: frozenset[date] | None = None,
     ) -> None:
-        super().__init__(exposure)
+        super().__init__(exposure, vol_target, rebalance_on)
         self.params = params or MomentumParams()
         self.universe_size = self.params.universe_size
         self.window = self.params.window
@@ -106,8 +143,10 @@ class MultiFactor(MonthlySelection):
         params: MultiFactorParams | None = None,
         exposure: ExposureSchedule | None = None,
         fundamentals: FundamentalTable | None = None,
+        vol_target: VolTarget | None = None,
+        rebalance_on: frozenset[date] | None = None,
     ) -> None:
-        super().__init__(exposure)
+        super().__init__(exposure, vol_target, rebalance_on)
         self.params = params or MultiFactorParams()
         self.fundamentals = fundamentals
         self.universe_size = self.params.universe_size

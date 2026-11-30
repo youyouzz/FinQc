@@ -5,6 +5,7 @@
     python -m finqc.research.us_equity <snapshot> --weights reversal=0,momentum=2   # reweighted
     python -m finqc.research.us_equity <snapshot> --overlay                         # + us_exposure
     python -m finqc.research.us_equity <snapshot> --model combined                  # + fundamentals
+    python -m finqc.research.us_equity <snapshot> --vol-target 0.15 --schedule daily_close
 
 Writes the replayable TradeMaster bundle (`request.json`, `result.json`) and `summary.json`
 under `data/runs/us-equity/`. The benchmark is SPY's adjusted close from the same cleaned data.
@@ -33,7 +34,8 @@ from finqc.features import market, pit, regime
 from finqc.models.combine import MODELS, Composite
 from finqc.strategies.momentum import MomentumParams
 from finqc.strategies.multifactor import MultiFactorParams
-from finqc.strategies.overlay import ExposureSchedule
+from finqc.strategies.overlay import ExposureSchedule, VolTarget
+from finqc.strategies.portfolio import monthly_rebalance_sessions
 
 STRATEGY_VERSIONS = {
     "momentum": "us_momentum_12_1:v1",
@@ -139,6 +141,17 @@ def main() -> None:
         action="store_true",
         help="stay at the risk-off exposure through deep drawdowns and VIX panics",
     )
+    parser.add_argument(
+        "--vol-target",
+        type=float,
+        help="scale holdings so their recent volatility runs at this annual level (e.g. 0.15)",
+    )
+    parser.add_argument(
+        "--schedule",
+        choices=("week_end", "daily_close"),
+        default="week_end",
+        help="decision days; stock selection stays on the first week-end of each month",
+    )
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     args = parser.parse_args()
 
@@ -159,11 +172,25 @@ def main() -> None:
             "params": {k: str(v) for k, v in exposure_params.__dict__.items()},
             "invested_share": float(exposure.mean()),
         }
+    snapshot = Snapshot.open(args.snapshot)
+    rebalance_on = frozenset(
+        monthly_rebalance_sessions(snapshot.sessions, snapshot.next_session)
+    )
+    vol_target = None if args.vol_target is None else VolTarget(target=args.vol_target)
+    risk = {
+        "vol_target": vol_target.__dict__ if vol_target else None,
+        "schedule": args.schedule,
+    }
     strategy: MonthlySelection
     params: dict[str, Any]
     if args.strategy == "momentum":
         momentum = MomentumParams(universe_size=args.universe, holdings=args.holdings)
-        strategy = Momentum(momentum, exposure=schedule)
+        strategy = Momentum(
+            momentum,
+            exposure=schedule,
+            vol_target=vol_target,
+            rebalance_on=rebalance_on,
+        )
         params = {k: str(v) for k, v in momentum.__dict__.items()}
     else:
         multifactor = MultiFactorParams(
@@ -176,18 +203,23 @@ def main() -> None:
             table = fundamental_data.FundamentalTable(
                 pit.fundamentals("us", root=args.data_root)
             )
-        strategy = MultiFactor(multifactor, exposure=schedule, fundamentals=table)
+        strategy = MultiFactor(
+            multifactor,
+            exposure=schedule,
+            fundamentals=table,
+            vol_target=vol_target,
+            rebalance_on=rebalance_on,
+        )
         params = {k: str(v) for k, v in multifactor.__dict__.items() if k != "model"}
         params["model"] = multifactor.model.version
         params["components"] = [c.__dict__ for c in multifactor.model.components]
         params["min_coverage"] = multifactor.model.min_coverage
         params["fundamentals_vintage"] = table.vintage if table else None
-    snapshot = Snapshot.open(args.snapshot)
     started = datetime.now(UTC)
     result = backtest(
         snapshot,
         strategy,
-        schedule="week_end",
+        schedule=args.schedule,
         initial_cash=args.initial_cash,
         policy=POLICY,
         detail=True,
@@ -195,7 +227,7 @@ def main() -> None:
     elapsed = (datetime.now(UTC) - started).total_seconds()
     # The config hash keeps runs started in the same second apart.
     config = hashlib.sha256(
-        json.dumps([params, overlay], sort_keys=True, default=str).encode()
+        json.dumps([params, overlay, risk], sort_keys=True, default=str).encode()
     ).hexdigest()[:6]
     run_dir = args.output / (
         f"{started:%Y%m%dT%H%M%SZ}-{args.strategy}-{config}-{snapshot.snapshot_id[:12]}"
@@ -222,6 +254,7 @@ def main() -> None:
         "strategy_version": STRATEGY_VERSIONS[args.strategy],
         "params": params,
         "overlay": overlay,
+        "risk": risk,
         "policy": {k: str(v) for k, v in POLICY.__dict__.items()},
         "snapshot_id": snapshot.snapshot_id,
         "trademaster_commit": git_commit(Path("TradeMaster")),
