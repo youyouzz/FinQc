@@ -20,10 +20,10 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from trademaster.backtest import Policy, Snapshot, backtest
 
-from finqc.strategies.adapters.trademaster import Momentum
-from finqc.strategies.core.momentum import MomentumParams
+from finqc.engine import Policy, Snapshot, backtest
+from finqc.engine.adapters import Momentum
+from finqc.strategies.momentum import MomentumParams
 
 STRATEGY_VERSION = "us_momentum_12_1:v1"
 TRADING_DAYS = 252

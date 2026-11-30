@@ -7,7 +7,7 @@ from decimal import Decimal
 
 from trademaster.backtest import BacktestDay
 
-from finqc.strategies.core.momentum import (
+from finqc.strategies.momentum import (
     MomentumParams,
     drop_untraded,
     is_rebalance,

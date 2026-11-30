@@ -19,9 +19,9 @@ from trademaster.backtest import (
     backtest,
 )
 
-from finqc.ingest import snapshot as producer
-from finqc.strategies.adapters.trademaster import MARKET_CAP, Momentum
-from finqc.strategies.core.momentum import (
+from finqc.engine import snapshot as producer
+from finqc.engine.adapters import MARKET_CAP, Momentum
+from finqc.strategies.momentum import (
     MomentumParams,
     drop_untraded,
     is_rebalance,

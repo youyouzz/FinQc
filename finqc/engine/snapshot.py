@@ -1,6 +1,6 @@
 """Publish a TradeMaster data snapshot of large US common stocks from the cleaned IndexOne data.
 
-    python -m finqc.ingest.snapshot            # writes data/snapshots/us-top<N>-<clean hash>/
+    python -m finqc.engine.snapshot            # writes data/snapshots/us-top<N>-<clean hash>/
 
 Modeling choices (also written into the snapshot's source evidence):
 
@@ -39,8 +39,8 @@ from zoneinfo import ZoneInfo
 
 from trademaster.backtest import DailyPrice, Feature, Instrument, SnapshotWriter
 
+from finqc.engine.adapters import MARKET_CAP
 from finqc.ingest.tables import connect
-from finqc.strategies.adapters.trademaster import MARKET_CAP
 
 NEW_YORK = ZoneInfo("America/New_York")
 VENUES = {"XNYS": "nyse", "XNAS": "nasdaq"}
