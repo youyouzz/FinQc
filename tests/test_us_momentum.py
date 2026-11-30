@@ -247,3 +247,53 @@ def test_producer_marks_gaps_cashouts_and_universe_exits(tmp_path: Path) -> None
     assert in_buffer["SMALL"] == 100.0 and in_buffer["BIG"] == 300.0
     dropped = snap.day(week_ends[4]).scores(MARKET_CAP)
     assert "SMALL" in dropped and dropped["SMALL"] is None
+
+
+def test_exposure_overlay_moves_the_book_to_cash_and_back(tmp_path: Path) -> None:
+    """Exposure 0 from day 15 sells everything at the next decision; 1 from day 30 rebuys."""
+    from finqc.strategies.overlay import ExposureSchedule
+
+    days = weekdays(date(2024, 1, 1), 45)
+    paths = {"A": [100 + i for i in range(45)], "B": [100 + 2 * i for i in range(45)]}
+    rows = [
+        DailyPrice(
+            d,
+            s,
+            closes[i],
+            closes[i],
+            evidence="synthetic",
+            adjusted_close=float(closes[i]),
+        )
+        for i, d in enumerate(days)
+        for s, closes in paths.items()
+    ]
+    features = [
+        Feature(s, MARKET_CAP, 1e9, producer._close_time(d))
+        for d in days
+        for s in paths
+    ]
+    snap = Snapshot.create(
+        tmp_path / "snap",
+        sessions=days,
+        next_session=days[-1] + timedelta(days=3),
+        instruments=[
+            Instrument(s, venue="nyse", buy_lot_size=1, settlement="t0", currency="USD")
+            for s in paths
+        ],
+        daily=rows,
+        features=features,
+        close_times={d: producer._close_time(d) for d in days},
+    )
+    schedule = ExposureSchedule({days[0]: 1.0, days[15]: 0.0, days[30]: 1.0})
+    zero = Policy(commission_ppm=0, minimum_commission=0, sell_stamp_duty_ppm=0,
+                  sse_transfer_fee_ppm=0, buy_cap_ppm=100_000, enforce_price_limits=False)  # fmt: skip
+    result = backtest(snap, Momentum(SMALL, exposure=schedule), schedule="week_end",
+                      initial_cash=100_000, policy=zero, detail=True)  # fmt: skip
+
+    assert result.summary["status"] == "completed"
+    fills = [(date.fromisoformat(f["session"]), f["side"]) for f in result.fills]
+    sells = [d for d, side in fills if side == "sell"]
+    buys = [d for d, side in fills if side == "buy"]
+    assert sells and all(days[15] < d <= days[21] for d in sells)
+    assert any(d < days[15] for d in buys) and any(d > days[30] for d in buys)
+    assert not [d for d in buys if days[15] < d <= days[30]]

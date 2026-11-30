@@ -1,9 +1,9 @@
-"""US market regime: alert states with hysteresis and a daily buy / wait advice.
+"""US market regime: alert states with hysteresis, a buy / wait advice, and an exposure factor.
 
 Rules follow the friend's `market_signals` daily report (`signals.py`, README "各项信号" and
-"每日建议"), re-expressed as pure functions over numbers so the same code drives backtests,
-research and the daily monitor. Only rule semantics are reused; none of that project's personal
-allocation, holdings or goals.
+"每日建议"), re-expressed as pure functions over numbers. Only rule semantics are reused; none of
+that project's personal allocation, holdings or goals. `exposure` turns the regime into a
+market-level factor in [0, 1] that a strategy multiplies into its stock weights.
 
 Units follow `finqc.features`: `ma200_gap`, `drawdown` and `breadth_3m` are fractions
 (`-0.2` = -20%, `drawdown` is `close / running max - 1`, so it is <= 0); `vix` is the index level;
@@ -204,3 +204,40 @@ def alert_series(
             {**{name: name in previous for name in ALERTS}, "advice": advice(x, th)}
         )
     return pd.DataFrame(rows, index=df.index, columns=[*ALERTS, "advice"])
+
+
+@dataclass(frozen=True)
+class ExposureParams:
+    """How the regime scales equity exposure.
+
+    Any alert in `risk_off_alerts` cuts exposure to `risk_off`; the friend's "buy opportunity"
+    (a deep drawdown or VIX panic) restores full exposure when `opportunity_overrides` is set,
+    mirroring the advice order (opportunity first, then wait, then buy).
+    """
+
+    version: str = "us_exposure@1"
+    risk_off: float = 0.0
+    risk_off_alerts: tuple[str, ...] = (BELOW_MA200, HY_STRESS)
+    opportunity_overrides: bool = True
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.risk_off <= 1:
+            raise ValueError("risk_off must be within [0, 1]")
+        unknown = set(self.risk_off_alerts) - set(ALERTS)
+        if unknown:
+            raise ValueError(f"unknown alerts: {sorted(unknown)}")
+
+
+DEFAULT_EXPOSURE = ExposureParams()
+
+
+def exposure(
+    states: pd.DataFrame, params: ExposureParams = DEFAULT_EXPOSURE
+) -> pd.Series:
+    """Target equity exposure in [0, 1] per session from an `alert_series` table."""
+    risk_off = states[list(params.risk_off_alerts)].any(axis=1)
+    out = pd.Series(1.0, index=states.index, name=params.version)
+    out[risk_off] = params.risk_off
+    if params.opportunity_overrides:
+        out[states["advice"] == "buy_opportunity"] = 1.0
+    return out

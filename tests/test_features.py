@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from finqc.features import macro, pit, price
+from finqc.features import macro, pit, price, regime
 from finqc.features.registry import FEATURES
 
 
@@ -96,6 +96,18 @@ CASES: dict[str, Callable[[pd.Series, pd.Series], pd.Series]] = {
     "erp": lambda s, b: macro.erp(s / 5, b / 40),
     "eps_from_pe": lambda s, b: macro.eps_from_pe(b, s / 5),
     "ratio_to_rolling_max": lambda s, _: macro.ratio_to_rolling_max(s, 40),
+    # The exposure factor's computation: hysteresis replayed over price and VIX-like inputs.
+    "us_exposure": lambda s, b: regime.exposure(
+        regime.alert_series(
+            pd.DataFrame(
+                {
+                    "ma200_gap": price.ma_gap(s, 20),
+                    "drawdown": price.drawdown(s),
+                    "vix": b.reindex(s.index) / 3,
+                }
+            )
+        )
+    ),
 }
 
 

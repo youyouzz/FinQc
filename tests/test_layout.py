@@ -2,8 +2,7 @@
 
 1. Only `finqc.engine` and `finqc.ingest` import `trademaster`.
 2. Layers import only from their own layer or a lower one:
-   ingest < features < models < strategies < engine < research < ai < monitor.
-   Nothing imports `finqc.monitor` from outside it.
+   ingest < features < models < strategies < engine < research < ai.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ LAYERS = [
     "engine",
     "research",
     "ai",
-    "monitor",
 ]
 ENGINE_GATEWAYS = {"engine", "ingest"}
 

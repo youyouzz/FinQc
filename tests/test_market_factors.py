@@ -5,9 +5,9 @@ import math
 import pandas as pd
 import pytest
 
-from finqc.strategies import regime, valuation_bands
-from finqc.strategies.regime import RegimeInputs, RegimeThresholds
-from finqc.strategies.valuation_bands import (
+from finqc.features import regime, valuation_bands
+from finqc.features.regime import RegimeInputs, RegimeThresholds
+from finqc.features.valuation_bands import (
     CSI300_V2,
     CSI_DIVIDEND,
     band_of,
@@ -205,3 +205,45 @@ def test_params_require_zero_band() -> None:
     with pytest.raises(ValueError):
         valuation_bands.ValuationBandsParams(bands=((50, 100), (20, 50)))
     assert not math.isnan(CSI300_V2.eps_cut.threshold if CSI300_V2.eps_cut else 0.0)
+
+
+# ---------- exposure factor and overlay ----------
+
+
+def test_exposure_cuts_on_risk_off_and_restores_on_opportunity() -> None:
+    from finqc.features.regime import ExposureParams, exposure
+
+    states = pd.DataFrame(
+        {
+            **{a: [False] * 4 for a in regime.ALERTS},
+            "advice": ["buy", "wait", "buy_opportunity", "buy"],
+        }
+    )
+    states.loc[1, regime.BELOW_MA200] = True
+    states.loc[2, regime.BELOW_MA200] = True
+    states.loc[3, regime.HY_STRESS] = True
+    assert exposure(states).tolist() == [1.0, 0.0, 1.0, 0.0]
+    half = ExposureParams(risk_off=0.5, opportunity_overrides=False)
+    assert exposure(states, half).tolist() == [1.0, 0.5, 0.5, 0.5]
+    with pytest.raises(ValueError):
+        ExposureParams(risk_off=1.5)
+
+
+def test_overlay_scales_weights_and_schedule_carries_forward() -> None:
+    from datetime import date
+    from decimal import Decimal
+
+    from finqc.strategies.overlay import ExposureSchedule, scale
+
+    weights = {"A": Decimal("0.49000000"), "B": Decimal("0.49000000")}
+    assert scale(weights, 0.5) == {
+        "A": Decimal("0.24500000"),
+        "B": Decimal("0.24500000"),
+    }
+    assert scale(weights, 0.0) == {"A": Decimal("0E-8"), "B": Decimal("0E-8")}
+    schedule = ExposureSchedule({date(2026, 1, 5): 0.0, date(2026, 1, 7): 1.0})
+    assert schedule.at(date(2026, 1, 2)) == 1.0
+    assert schedule.at(date(2026, 1, 6)) == 0.0
+    assert schedule.at(date(2026, 1, 9)) == 1.0
+    with pytest.raises(ValueError):
+        ExposureSchedule({date(2026, 1, 5): 1.2})

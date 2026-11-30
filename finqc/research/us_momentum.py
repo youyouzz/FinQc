@@ -23,7 +23,9 @@ import duckdb
 
 from finqc.engine import Policy, Snapshot, backtest
 from finqc.engine.adapters import Momentum
+from finqc.features import market, regime
 from finqc.strategies.momentum import MomentumParams
+from finqc.strategies.overlay import ExposureSchedule
 
 STRATEGY_VERSION = "us_momentum_12_1:v1"
 TRADING_DAYS = 252
@@ -89,14 +91,48 @@ def main() -> None:
     parser.add_argument("--initial-cash", type=int, default=1_000_000)
     parser.add_argument("--universe", type=int, default=MomentumParams.universe_size)
     parser.add_argument("--holdings", type=int, default=MomentumParams.holdings)
+    parser.add_argument(
+        "--overlay",
+        action="store_true",
+        help="scale holdings by the us_exposure market factor",
+    )
+    parser.add_argument(
+        "--risk-off",
+        type=float,
+        default=regime.DEFAULT_EXPOSURE.risk_off,
+        help="exposure while a risk-off alert is active (with --overlay)",
+    )
+    parser.add_argument(
+        "--no-opportunity-override",
+        action="store_true",
+        help="stay at the risk-off exposure through deep drawdowns and VIX panics",
+    )
+    parser.add_argument("--data-root", type=Path, default=Path("data"))
     args = parser.parse_args()
 
     params = MomentumParams(universe_size=args.universe, holdings=args.holdings)
+    overlay: dict[str, Any] | None = None
+    schedule = None
+    if args.overlay:
+        exposure_params = regime.ExposureParams(
+            risk_off=args.risk_off,
+            opportunity_overrides=not args.no_opportunity_override,
+        )
+        exposure = market.us_exposure(root=args.data_root, params=exposure_params)
+        schedule = ExposureSchedule(
+            {d.date(): float(v) for d, v in zip(exposure.index, exposure, strict=True)}
+        )
+        overlay = {
+            "factor": exposure_params.version,
+            "thresholds": regime.DEFAULT_THRESHOLDS.version,
+            "params": {k: str(v) for k, v in exposure_params.__dict__.items()},
+            "invested_share": float(exposure.mean()),
+        }
     snapshot = Snapshot.open(args.snapshot)
     started = datetime.now(UTC)
     result = backtest(
         snapshot,
-        Momentum(params),
+        Momentum(params, exposure=schedule),
         schedule="week_end",
         initial_cash=args.initial_cash,
         policy=POLICY,
@@ -125,6 +161,7 @@ def main() -> None:
     summary: dict[str, Any] = {
         "strategy_version": STRATEGY_VERSION,
         "params": {k: str(v) for k, v in params.__dict__.items()},
+        "overlay": overlay,
         "policy": {k: str(v) for k, v in POLICY.__dict__.items()},
         "snapshot_id": snapshot.snapshot_id,
         "trademaster_commit": git_commit(Path("TradeMaster")),

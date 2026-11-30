@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from finqc.features import macro, price
+from finqc.features import macro, market, price
 
 
 @dataclass(frozen=True)
@@ -86,6 +86,13 @@ _SPECS = (
         "market",
         macro.ratio_to_rolling_max,
         "current value / max of the trailing window",
+    ),
+    FeatureSpec(
+        "us_exposure",
+        "1",
+        "market",
+        market.us_exposure,
+        "US equity exposure in [0, 1] from the SPY / VIX / credit regime",
     ),
 )
 
