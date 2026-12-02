@@ -13,6 +13,8 @@
 
 本文接续 [global-macro.md](global-macro.md)。调研与实证笔记在 [`macro-modules/`](macro-modules/)，探针脚本是 `notebooks/` 下的 `equity_us_module_probe.py`、`equity_cn_hk_module_probe.py`（外部数据用 `equity_cn_hk_fetch.py` 取）、`rates_fx_module_probe.py`、`gold_module_probe.py`、`risk_forecast_probe.py`，每份运行结束会打印该模块的当前状态。研究日期 2026-12-02。
 
+报告里建议的跨模块预注册已经登记：`ledger/experiments/20261202-macro-modules-pre1993-holdout.md`，运行脚本是 `notebooks/macro_holdout_runner.py`。结果见同名的 `-result` 文件。
+
 ## 现成产品只覆盖三到四成：分块很常见，三分法加透明规则没人做
 
 国际消费级产品的默认做法是**按资产类别分区、不打分**。Koyfin 免费版提供全球收益率、曲线、汇率、商品、股票等现成面板，但没有任何状态或评分（[Koyfin](https://www.koyfin.com/pricing/)）。Longtermtrends 是少数给黄金单独一个标签页的网站，页面里有黄金对实际利率、金银比、铜金比、矿业股对金价等比值图，但也只是图（[Longtermtrends](https://www.longtermtrends.com/)）。MacroFinance.ai 把"利率与汇率"放在同一个区块，并给每个资产标注动量和趋势箭头（[MacroFinance.ai](https://macrofinance.ai/)）。
