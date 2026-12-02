@@ -1023,9 +1023,11 @@ def t5(px: pd.DataFrame, cot_d: pd.DataFrame, cot_l: pd.DataFrame, wb: pd.DataFr
 # ---------------------------------------------------------------- T6 conditioning
 
 
-def module_states(cache: Path) -> pd.DataFrame:
-    """Imported states, built with the rates/FX module's proposed definitions (month end)."""
-    m = pd.DataFrame(index=pd.date_range("1990-01-31", pd.Timestamp.today(), freq="ME"))
+def module_states(cache: Path, start: str = "1990-01-31") -> pd.DataFrame:
+    """Imported states, built with the rates/FX module's proposed definitions (month end).
+    `start` only sets the first month of the output index (the holdout runner passes an
+    earlier one); every state is computed from the full input series either way."""
+    m = pd.DataFrame(index=pd.date_range(start, pd.Timestamp.today(), freq="ME"))
     # Audit 2026-12-02: re-dated to publication (H.10 dollar +7 days, other FRED daily +1
     # business day), as in the rates/FX module; month-end values were used unlagged before.
     usd = known(broad_dollar(cache), bdays=0, days=7).resample("ME").last()
