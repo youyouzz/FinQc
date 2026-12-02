@@ -1,0 +1,1217 @@
+{
+ "meta": {
+  "mode": "holdout",
+  "run_utc": "2026-12-02T06:22:35Z",
+  "python": "3.12.16",
+  "pandas": "3.1.1",
+  "numpy": "2.5.5",
+  "head": "241e4a72229f2778c99f593b550260893474de3e",
+  "bootstrap": {
+   "A": "circular blocks of 63 sessions, 2,000 draws, 95%, seed 7 (EQ.boot_sharpe_diff)",
+   "B": "stationary, mean block 12 months, 2,000 draws, 95%, seed 20261202 (RF)",
+   "C": "stationary, mean block 12 months, 2,000 draws, 90%, seed 20261202 (GD)"
+  },
+  "registered": "ledger/experiments/20261202-macro-modules-pre1993-holdout.md",
+  "registered_sha256": "fc8bde220d41852fb002380adc80598ff74fe553dbebf6c1bdf9ec08a73fa0c3",
+  "blobs": {
+   "notebooks/macro_holdout_runner.py": "68e721512ebd88e97bfa5922ca2ad4d5678dd72a",
+   "notebooks/equity_us_module_probe.py": "6d1bc4e7262f939c8c3b39b4c793b286d7ad0fb7",
+   "notebooks/rates_fx_module_probe.py": "1e799df9b96cc17b06abcce94ac2903a3a7bba51",
+   "notebooks/gold_module_probe.py": "a2c8e549e06faf86b347e9fbb343250b2d5fa360",
+   "notebooks/global_macro_probe.py": "892035031d61c41e20c886fb253dc024b6b53d36"
+  },
+  "inputs_sha256": {
+   "equity_us/ff/F-F_Research_Data_Factors_daily.csv": "3f7910502dd6f188748210e5145d95642de1d8cff56c2cf0fa85985299610ff0",
+   "rates_fx/ff/F-F_Research_Data_Factors.csv": "a3894d74d553cab812eabbe706bdbf443c97eb20b24b05e3e5f3ce47e46b90bb",
+   "rates_fx/ff/F-F_Research_Data_Factors_daily.csv": "3f7910502dd6f188748210e5145d95642de1d8cff56c2cf0fa85985299610ff0",
+   "rates_fx/fred/BAA.csv": "0d7a21abcb6af2a2d7ac83fb6a8941a5e3ad8ddcec913dcff1b7d9d50eed6404",
+   "rates_fx/fred/CPIAUCSL.csv": "c9be2d4909ffd28d91f07df5d113151b0fe7ba602144ee6fd453d3bc8426efde",
+   "rates_fx/fred/CPILFESL.csv": "b9f2504703e841cc721242ffab7c638f2e26a97baec9783502c8b606e352f58c",
+   "rates_fx/fred/DEXCHUS.csv": "494a8f72a16e0b4f2febb4839d23185e9ff0ade07dda7b8367510d34902ff1fb",
+   "rates_fx/fred/DFF.csv": "17ce1c346c2b8e3c4fc9a28ed6055fe994c832ce4ac5a8ed315b700644b2b8d7",
+   "rates_fx/fred/DGS10.csv": "681e41feda6cadac0ac5f7bcb4897fc8387efd9bf0cb5b411dae30bdc4a4a42d",
+   "rates_fx/fred/DGS2.csv": "028a088b57fe5da24a6f6aae392aab41411038049cc3d3c5199b0e72cf966588",
+   "rates_fx/fred/DTWEXBGS.csv": "429e12b4f6b27214324945245225d2bcb877ee31fddc03a33ad6026b9c72c5bf",
+   "rates_fx/fred/DTWEXM.csv": "e08d00d921ed00460ec9cc7b4c9ee027d9a9ed4c7b7376d23dacccce727b332c",
+   "rates_fx/fred/ICSA.csv": "0de31121f29da6baa5378877086cdc450447fdbd2d6186059f586bf79543f25b",
+   "rates_fx/fred/INDPRO.csv": "a21151ab655b27472b4f1d0a0ff5d6f72d85f99334ca2b9527cc4d6629465554",
+   "rates_fx/fred/IR3TIB01CAM156N.csv": "fcbb70c4153d87812a3f00768ac8757c931fb38328211858e94a12f457a28949",
+   "rates_fx/fred/IR3TIB01DEM156N.csv": "b172a5523c7ce2063bda3094151b24ebb4f8ea66f2f0025c79b2647b4286411d",
+   "rates_fx/fred/IR3TIB01GBM156N.csv": "40c23cc654a1380ed278a2b0be691f368d5cc1648493cadbbf1a2a2f654d33d4",
+   "rates_fx/fred/IR3TIB01JPM156N.csv": "687106db0889512117a2c9431beb42f4e15e7538405b3c27e99d03aa7f96b5ee",
+   "rates_fx/fred/IR3TIB01USM156N.csv": "241a25b49d8d2d3e14624bcf73a2b3ac7882397c1f49b35ceca467375a000e37",
+   "rates_fx/fred/M2SL.csv": "76f38c370c4d9d14d59a6b1190501d8af5abc073549791b6f3dda424634cfd09",
+   "rates_fx/fred/NFCI.csv": "6608634228be15924a4324df8fc7cad4e1ad79c23415e393f29679ea287a7c8a",
+   "rates_fx/fred/PCOPPUSDM.csv": "610ad70849171236939b1a66a48c0bb26d80c9049c65b963f1ffda33f43ca543",
+   "rates_fx/fred/PFOODINDEXM.csv": "1ad2d022221cbfd68ee08c97855def5bcf712f2a72def16737790a7394021a1d",
+   "rates_fx/fred/RRPONTSYD.csv": "111b683ed685ac792e249ac3161029bb18966f2f83b2d20f0d4ca401c9d9df75",
+   "rates_fx/fred/TB3MS.csv": "33fae406051a658c316580f8e8b5e461157e6663bc03b35648cc7cd3e89ee26b",
+   "rates_fx/fred/UNRATE.csv": "fb669461abc34e00324b940be6bad1c7f89117652f28587196a7b8bf4a9f56a1",
+   "rates_fx/fred/VIXCLS.csv": "3315f610221db198310847071c6f8c58b5c7cab2362bb39e92400da6373606d2",
+   "rates_fx/fred/WALCL.csv": "a2884e696d232e801570e8d48f75a5b1e2967fb41c1055ad2c15c0d3e236715a",
+   "rates_fx/fred/WTISPLC.csv": "bf35bc9619a878c98b62da44969b99aff961d6406d2944257e4cea0d0a6af58b",
+   "rates_fx/fred/WTREGEN.csv": "9c820c9c21f494a2bfa26816420933d2ae85ed31c91439f1dd5c034a59528cc7",
+   "gold/fred/DFF.csv": "65bffaeafa0de1aa426ec8247654084f3d228eeb3660a639127be9661d17837f",
+   "gold/fred/DFII10.csv": "8214b393cc6ed3981925343f23bd1408c43540c663e2066c9b071697adc5b082",
+   "gold/fred/DGS10.csv": "dde947abf55f09aa523175847d839741b4f79fa32368e453f4b5b00450465899",
+   "gold/fred/DGS2.csv": "1cbe908334b8e639decae942e34f4aa7772a7744215dc46f20740f8daeee443e",
+   "gold/fred/DTWEXBGS.csv": "429e12b4f6b27214324945245225d2bcb877ee31fddc03a33ad6026b9c72c5bf",
+   "gold/fred/DTWEXM.csv": "e08d00d921ed00460ec9cc7b4c9ee027d9a9ed4c7b7376d23dacccce727b332c",
+   "gold/fred/TB3MS.csv": "33fae406051a658c316580f8e8b5e461157e6663bc03b35648cc7cd3e89ee26b",
+   "gold/wb/CMO-Historical-Data-Monthly.xlsx": "3c8d9d8dbb48342fdbf24777c39a8ce8964cc2fd0958f72f6779e6e4ad99cde2",
+   "gold/gpr/data_gpr_export.dta": "c16956f67aa98b1fc1a244eac311721c8e3640e57a4fc80cbe90099bbabb635b",
+   "gold/cftc/legacy_gold.csv": "2fe34da1d84aa57608579ba926811775c2cac28dd6dcf4640ed425ca3b5a9478"
+  }
+ },
+ "windows": {
+  "A": {
+   "data_start": "1926-07-01",
+   "stat_start": "1927-07-01",
+   "end": "1984-12-31",
+   "subperiods": [
+    [
+     "1927-1945",
+     "1927-07-01",
+     "1945-12-31"
+    ],
+    [
+     "1946-1965",
+     "1946-01-01",
+     "1965-12-31"
+    ],
+    [
+     "1966-1984",
+     "1966-01-01",
+     "1984-12-31"
+    ]
+   ]
+  },
+  "B": {
+   "start": "1973-01-31",
+   "end": "1992-12-31",
+   "subperiods": [
+    [
+     "1973-1982",
+     "1973-01-31",
+     "1982-12-31"
+    ],
+    [
+     "1983-1992",
+     "1983-01-31",
+     "1992-12-31"
+    ]
+   ],
+   "split": [
+    [
+     "1973-1984 clean",
+     "1973-01-31",
+     "1984-12-31"
+    ],
+    [
+     "1985-1992 light",
+     "1985-01-31",
+     "1992-12-31"
+    ]
+   ]
+  },
+  "R3": [
+   "1973-01-31",
+   "1992-12-31"
+  ],
+  "R4_periods": [
+   [
+    "1973-1992",
+    "1973-01-31",
+    "1992-12-31"
+   ],
+   [
+    "1973-1982",
+    "1973-01-31",
+    "1982-12-31"
+   ],
+   [
+    "1983-1992",
+    "1983-01-31",
+    "1992-12-31"
+   ]
+  ],
+  "C": {
+   "start": "1975-01-31",
+   "end": "1992-12-31",
+   "periods": [
+    [
+     "1975-01",
+     "1980-12"
+    ],
+    [
+     "1981-01",
+     "1992-12"
+    ]
+   ],
+   "sigma_start": "1972-01-31"
+  },
+  "S8a": [
+   "1976-06",
+   "1992-12"
+  ],
+  "S8b": [
+   "1985-01",
+   "1992-12"
+  ],
+  "S8c": [
+   "1986-01-31",
+   "1992-12-31"
+  ],
+  "states_start": "1972-01-31",
+  "mask_same6_until": null,
+  "mask_same_until": null
+ },
+ "A": {
+  "perf": [
+   {
+    "id": "U0",
+    "rule": "buy & hold",
+    "from": "1927-07-01",
+    "to": "1984-12-31",
+    "days": 15522,
+    "ann_ret_%": 8.319195054097307,
+    "vol_%": 16.67973951323131,
+    "sharpe": 0.38640676625306886,
+    "sharpe_m": 0.3680020190751175,
+    "maxdd_%": -84.0739947686021,
+    "avg_expo": 1.0,
+    "turnover/yr": 0.0,
+    "trades": 0,
+    "whipsaws": 0,
+    "cost_%/yr": 0.0
+   },
+   {
+    "id": "U1",
+    "rule": "us_trend_sma10m@1 (10-month SMA, monthly)",
+    "from": "1927-07-01",
+    "to": "1984-12-31",
+    "days": 15522,
+    "ann_ret_%": 8.494064888275577,
+    "vol_%": 11.611910424837843,
+    "sharpe": 0.5075549912608565,
+    "sharpe_m": 0.49595078738221166,
+    "maxdd_%": -47.58841796542694,
+    "avg_expo": 0.6799381522999614,
+    "turnover/yr": 1.428681870892926,
+    "trades": 88,
+    "whipsaws": 7,
+    "cost_%/yr": 0.1428681870892926
+   },
+   {
+    "id": "U2",
+    "rule": "200d +-1% band, month-end check",
+    "from": "1927-07-01",
+    "to": "1984-12-31",
+    "days": 15522,
+    "ann_ret_%": 7.900179612328495,
+    "vol_%": 11.668910272201359,
+    "sharpe": 0.45861436010382006,
+    "sharpe_m": 0.4493843849118915,
+    "maxdd_%": -56.318142074153755,
+    "avg_expo": 0.67961602886226,
+    "turnover/yr": 1.2338616157711635,
+    "trades": 76,
+    "whipsaws": 2,
+    "cost_%/yr": 0.12338616157711635
+   },
+   {
+    "id": "U3",
+    "rule": "U1 x min(1, 12% / 60d vol), band 0.10",
+    "from": "1927-07-01",
+    "to": "1984-12-31",
+    "days": 15522,
+    "ann_ret_%": 8.0617679470393,
+    "vol_%": 8.586514222966189,
+    "sharpe": 0.6040522919509989,
+    "sharpe_m": 0.5334264239154345,
+    "maxdd_%": -39.27521280409852,
+    "avg_expo": 0.6096135795424451,
+    "turnover/yr": 1.4703634694091219,
+    "trades": 196,
+    "whipsaws": 19,
+    "cost_%/yr": 0.1470363469409122
+   },
+   {
+    "id": "U4",
+    "rule": "U1 + override (drawdown >= 20% [or VIX >= 30 in-sample])",
+    "from": "1927-07-01",
+    "to": "1984-12-31",
+    "days": 15522,
+    "ann_ret_%": 8.474892038772763,
+    "vol_%": 15.976947212366957,
+    "sharpe": 0.40520679898419976,
+    "sharpe_m": 0.38342667680350506,
+    "maxdd_%": -84.10365661777732,
+    "avg_expo": 0.8551733024094833,
+    "turnover/yr": 1.9806725937379204,
+    "trades": 122,
+    "whipsaws": 58,
+    "cost_%/yr": 0.19806725937379205
+   }
+  ],
+  "comp": [
+   {
+    "id": "U1",
+    "vs": "U0",
+    "sharpe": 0.5075549912608565,
+    "comp_sharpe": 0.38640676625306886,
+    "dSharpe": 0.1211482250077876,
+    "ci_lo": -0.1159006592081105,
+    "ci_hi": 0.3880916895077729,
+    "P(d<=0)": 0.166,
+    "maxdd_%": -47.58841796542694,
+    "comp_maxdd_%": -84.0739947686021,
+    "dSharpe_50bp": 0.07153439926383348
+   },
+   {
+    "id": "U2",
+    "vs": "U1",
+    "sharpe": 0.45861436010382006,
+    "comp_sharpe": 0.5075549912608565,
+    "dSharpe": -0.048940631157036396,
+    "ci_lo": -0.1334149393254292,
+    "ci_hi": 0.017880431069085028,
+    "P(d<=0)": 0.911,
+    "maxdd_%": -56.318142074153755,
+    "comp_maxdd_%": -47.58841796542694,
+    "dSharpe_50bp": -0.04188631183522917
+   },
+   {
+    "id": "U3",
+    "vs": "U1",
+    "sharpe": 0.6040522919509989,
+    "comp_sharpe": 0.5075549912608565,
+    "dSharpe": 0.0964973006901424,
+    "ci_lo": -0.0143341586092089,
+    "ci_hi": 0.20209651270760368,
+    "P(d<=0)": 0.0475,
+    "maxdd_%": -39.27521280409852,
+    "comp_maxdd_%": -47.58841796542694,
+    "dSharpe_50bp": 0.07692131291202764
+   },
+   {
+    "id": "U4",
+    "vs": "U1",
+    "sharpe": 0.40520679898419976,
+    "comp_sharpe": 0.5075549912608565,
+    "dSharpe": -0.1023481922766567,
+    "ci_lo": -0.35665617904224256,
+    "ci_hi": 0.12946406899989998,
+    "P(d<=0)": 0.793,
+    "maxdd_%": -84.10365661777732,
+    "comp_maxdd_%": -47.58841796542694,
+    "dSharpe_50bp": -0.10254552941607187
+   }
+  ],
+  "sub": [
+   {
+    "id": "U1",
+    "vs": "U0",
+    "period": "1927-1945",
+    "span": "1927-07..1945-12",
+    "sharpe": 0.4354176674349971,
+    "comp": 0.2948300542140464,
+    "d": 0.1405876132209507,
+    "lo": -0.2787963603629439,
+    "hi": 0.58192204456493,
+    "maxdd_%": -47.58841796542694,
+    "comp_maxdd_%": -84.0739947686021
+   },
+   {
+    "id": "U1",
+    "vs": "U0",
+    "period": "1946-1965",
+    "span": "1946-01..1965-12",
+    "sharpe": 0.9695634414417481,
+    "comp": 0.9783070131869622,
+    "d": -0.008743571745214118,
+    "lo": -0.3012047342304152,
+    "hi": 0.3095038442572158,
+    "maxdd_%": -24.953229352413974,
+    "comp_maxdd_%": -28.27168121900684
+   },
+   {
+    "id": "U1",
+    "vs": "U0",
+    "period": "1966-1984",
+    "span": "1966-01..1984-12",
+    "sharpe": 0.24990257557083156,
+    "comp": 0.11430796720501965,
+    "d": 0.13559460836581191,
+    "lo": -0.26810457383958264,
+    "hi": 0.5519991645625321,
+    "maxdd_%": -18.98088497904301,
+    "comp_maxdd_%": -48.159482400007924
+   },
+   {
+    "id": "U2",
+    "vs": "U1",
+    "period": "1927-1945",
+    "span": "1927-07..1945-12",
+    "sharpe": 0.33588386025076955,
+    "comp": 0.4354176674349971,
+    "d": -0.09953380718422755,
+    "lo": -0.2564615176472256,
+    "hi": 0.016245149886274613,
+    "maxdd_%": -56.318142074153755,
+    "comp_maxdd_%": -47.58841796542694
+   },
+   {
+    "id": "U2",
+    "vs": "U1",
+    "period": "1946-1965",
+    "span": "1946-01..1965-12",
+    "sharpe": 1.0240548184186584,
+    "comp": 0.9695634414417481,
+    "d": 0.05449137697691031,
+    "lo": -0.056402797872880425,
+    "hi": 0.1890418858500738,
+    "maxdd_%": -23.573393111811402,
+    "comp_maxdd_%": -24.953229352413974
+   },
+   {
+    "id": "U2",
+    "vs": "U1",
+    "period": "1966-1984",
+    "span": "1966-01..1984-12",
+    "sharpe": 0.18238543668714638,
+    "comp": 0.24990257557083156,
+    "d": -0.06751713888368518,
+    "lo": -0.18597306148576384,
+    "hi": 0.02849247045262413,
+    "maxdd_%": -18.661378337182523,
+    "comp_maxdd_%": -18.98088497904301
+   },
+   {
+    "id": "U3",
+    "vs": "U1",
+    "period": "1927-1945",
+    "span": "1927-07..1945-12",
+    "sharpe": 0.667018980921007,
+    "comp": 0.4354176674349971,
+    "d": 0.23160131348600987,
+    "lo": 0.030470748188643322,
+    "hi": 0.4457771644473384,
+    "maxdd_%": -39.27521280409852,
+    "comp_maxdd_%": -47.58841796542694
+   },
+   {
+    "id": "U3",
+    "vs": "U1",
+    "period": "1946-1965",
+    "span": "1946-01..1965-12",
+    "sharpe": 0.9556621974876875,
+    "comp": 0.9695634414417481,
+    "d": -0.01390124395406056,
+    "lo": -0.06326025709661587,
+    "hi": 0.0315604073792626,
+    "maxdd_%": -22.833267674232815,
+    "comp_maxdd_%": -24.953229352413974
+   },
+   {
+    "id": "U3",
+    "vs": "U1",
+    "period": "1966-1984",
+    "span": "1966-01..1984-12",
+    "sharpe": 0.1446506779821845,
+    "comp": 0.24990257557083156,
+    "d": -0.10525189758864706,
+    "lo": -0.1771108816295102,
+    "hi": -0.030741857072208476,
+    "maxdd_%": -17.95694696722756,
+    "comp_maxdd_%": -18.98088497904301
+   },
+   {
+    "id": "U4",
+    "vs": "U1",
+    "period": "1927-1945",
+    "span": "1927-07..1945-12",
+    "sharpe": 0.29446673697808834,
+    "comp": 0.4354176674349971,
+    "d": -0.14095093045690876,
+    "lo": -0.5819579540512638,
+    "hi": 0.27758488805090836,
+    "maxdd_%": -84.10365661777732,
+    "comp_maxdd_%": -47.58841796542694
+   },
+   {
+    "id": "U4",
+    "vs": "U1",
+    "period": "1946-1965",
+    "span": "1946-01..1965-12",
+    "sharpe": 1.1007001279203634,
+    "comp": 0.9695634414417481,
+    "d": 0.13113668647861532,
+    "lo": -0.021199126712349102,
+    "hi": 0.3004965611996053,
+    "maxdd_%": -18.66904196202831,
+    "comp_maxdd_%": -24.953229352413974
+   },
+   {
+    "id": "U4",
+    "vs": "U1",
+    "period": "1966-1984",
+    "span": "1966-01..1984-12",
+    "sharpe": 0.1583751748081744,
+    "comp": 0.24990257557083156,
+    "d": -0.09152740076265717,
+    "lo": -0.4515848286504056,
+    "hi": 0.22667365568205966,
+    "maxdd_%": -38.88221455542246,
+    "comp_maxdd_%": -18.98088497904301
+   }
+  ],
+  "cost50": [
+   {
+    "id": "U0",
+    "ann_ret_%": 8.319195054097307,
+    "sharpe": 0.38640676625306886,
+    "maxdd_%": -84.0739947686021
+   },
+   {
+    "id": "U1",
+    "ann_ret_%": 7.874692361207369,
+    "sharpe": 0.45794116551690234,
+    "maxdd_%": -47.99816231670159
+   },
+   {
+    "id": "U2",
+    "ann_ret_%": 7.36814926983369,
+    "sharpe": 0.41605485368167316,
+    "maxdd_%": -57.00739211031781
+   },
+   {
+    "id": "U3",
+    "ann_ret_%": 7.427177946780028,
+    "sharpe": 0.53486247842893,
+    "maxdd_%": -42.472938014539054
+   },
+   {
+    "id": "U4",
+    "ann_ret_%": 7.617338545122565,
+    "sharpe": 0.35539563610083047,
+    "maxdd_%": -84.35762951007901
+   }
+  ],
+  "rf_note": {
+   "days": 15522,
+   "distinct_values": 7,
+   "smallest_step_%_per_day": 0.01
+  }
+ },
+ "B": {
+  "duration": {
+   "full": [
+    {
+     "id": "R1",
+     "rule": "S1_trend",
+     "from": "1973-01",
+     "months": 240,
+     "ann_ex_%": 4.561576495932504,
+     "vol_%": 9.515432633172443,
+     "sharpe": 0.4793871883481219,
+     "sharpe_bench": 0.2149724609424194,
+     "d_sharpe": 0.2644147274057025,
+     "maxdd_%": -24.304661006544492,
+     "maxdd_bench_%": -39.76016627497781,
+     "avg_mult": 0.9666666666666667,
+     "turnover/yr": 0.8535564853556485,
+     "overlay_t": 2.5651227325034527,
+     "d_sharpe_lo95": 0.06278226055107011,
+     "d_sharpe_hi95": 0.41896844204529665,
+     "p(d<=0)": 0.003
+    },
+    {
+     "id": "R2",
+     "rule": "S5_vote",
+     "from": "1973-01",
+     "months": 240,
+     "ann_ex_%": 3.7510452946505333,
+     "vol_%": 9.562015508428459,
+     "sharpe": 0.39228605008475104,
+     "sharpe_bench": 0.2149724609424194,
+     "d_sharpe": 0.17731358914233164,
+     "maxdd_%": -30.972110837554624,
+     "maxdd_bench_%": -39.76016627497781,
+     "avg_mult": 1.03125,
+     "turnover/yr": 0.8410041841004184,
+     "overlay_t": 3.0010778656389965,
+     "d_sharpe_lo95": 0.030986469816750233,
+     "d_sharpe_hi95": 0.29096129809649823,
+     "p(d<=0)": 0.0035
+    }
+   ],
+   "sub": [
+    {
+     "id": "R1",
+     "period": "1973-1982",
+     "months": 120,
+     "sharpe": 0.2660754902835522,
+     "sharpe_bench": -0.11487081622096867,
+     "d_sharpe": 0.3809463065045209,
+     "overlay_t": 2.0949549956042857,
+     "maxdd_%": -24.304661006544492
+    },
+    {
+     "id": "R1",
+     "period": "1983-1992",
+     "months": 120,
+     "sharpe": 0.6407177793045269,
+     "sharpe_bench": 0.5873181416145852,
+     "d_sharpe": 0.053399637689941715,
+     "overlay_t": 1.5036013764118599,
+     "maxdd_%": -15.240535900876296
+    },
+    {
+     "id": "R2",
+     "period": "1973-1982",
+     "months": 120,
+     "sharpe": 0.1704403119874584,
+     "sharpe_bench": -0.11487081622096867,
+     "d_sharpe": 0.2853111282084271,
+     "overlay_t": 2.74694063629275,
+     "maxdd_%": -30.972110837554624
+    },
+    {
+     "id": "R2",
+     "period": "1983-1992",
+     "months": 120,
+     "sharpe": 0.6219711803462,
+     "sharpe_bench": 0.5873181416145852,
+     "d_sharpe": 0.03465303873161485,
+     "overlay_t": 1.2855167185192515,
+     "maxdd_%": -20.264178229890504
+    },
+    {
+     "id": "R2",
+     "period": "1973-1984 clean",
+     "months": 144,
+     "sharpe": 0.1311600894366118,
+     "sharpe_bench": -0.10323939125607515,
+     "d_sharpe": 0.23439948069268696,
+     "overlay_t": 2.60015140974513,
+     "maxdd_%": -30.972110837554624
+    },
+    {
+     "id": "R2",
+     "period": "1985-1992 light",
+     "months": 96,
+     "sharpe": 0.8472891585448076,
+     "sharpe_bench": 0.7634582567984453,
+     "d_sharpe": 0.08383090174636232,
+     "overlay_t": 1.5157994934171959,
+     "maxdd_%": -11.052037237867474
+    }
+   ]
+  },
+  "R3": {
+   "window": "1973-01..1992-12",
+   "full": [
+    {
+     "rule": "I1_core>3",
+     "months": 240,
+     "hit_rate": 0.9416666666666667,
+     "pred_pos": 237,
+     "true_pos": 224,
+     "false_pos": 13,
+     "missed_pos": 1,
+     "rule_switches": 4
+    },
+    {
+     "rule": "I5_persistence",
+     "months": 240,
+     "hit_rate": 0.8791666666666667,
+     "pred_pos": 226,
+     "true_pos": 211,
+     "false_pos": 15,
+     "missed_pos": 14,
+     "rule_switches": 4
+    },
+    {
+     "rule": "always_negative",
+     "months": 240,
+     "hit_rate": 0.0625,
+     "pred_pos": 0,
+     "true_pos": 0,
+     "false_pos": 0,
+     "missed_pos": 225,
+     "rule_switches": 0
+    }
+   ],
+   "sub": [
+    {
+     "period": "1973-1982",
+     "rule": "I1_core>3",
+     "months": 120,
+     "hit_rate": 0.9916666666666667,
+     "pred_pos": 117,
+     "true_pos": 117,
+     "false_pos": 0,
+     "missed_pos": 1,
+     "rule_switches": 4
+    },
+    {
+     "period": "1973-1982",
+     "rule": "I5_persistence",
+     "months": 120,
+     "hit_rate": 0.9666666666666667,
+     "pred_pos": 118,
+     "true_pos": 116,
+     "false_pos": 2,
+     "missed_pos": 2,
+     "rule_switches": 2
+    },
+    {
+     "period": "1973-1982",
+     "rule": "always_negative",
+     "months": 120,
+     "hit_rate": 0.016666666666666666,
+     "pred_pos": 0,
+     "true_pos": 0,
+     "false_pos": 0,
+     "missed_pos": 118,
+     "rule_switches": 0
+    },
+    {
+     "period": "1983-1992",
+     "rule": "I1_core>3",
+     "months": 120,
+     "hit_rate": 0.8916666666666667,
+     "pred_pos": 120,
+     "true_pos": 107,
+     "false_pos": 13,
+     "missed_pos": 0,
+     "rule_switches": 0
+    },
+    {
+     "period": "1983-1992",
+     "rule": "I5_persistence",
+     "months": 120,
+     "hit_rate": 0.7916666666666666,
+     "pred_pos": 108,
+     "true_pos": 95,
+     "false_pos": 13,
+     "missed_pos": 12,
+     "rule_switches": 2
+    },
+    {
+     "period": "1983-1992",
+     "rule": "always_negative",
+     "months": 120,
+     "hit_rate": 0.10833333333333334,
+     "pred_pos": 0,
+     "true_pos": 0,
+     "false_pos": 0,
+     "missed_pos": 107,
+     "rule_switches": 0
+    },
+    {
+     "period": "1973-1984 clean",
+     "rule": "I1_core>3",
+     "months": 144,
+     "hit_rate": 0.9930555555555556,
+     "pred_pos": 141,
+     "true_pos": 141,
+     "false_pos": 0,
+     "missed_pos": 1,
+     "rule_switches": 4
+    },
+    {
+     "period": "1973-1984 clean",
+     "rule": "I5_persistence",
+     "months": 144,
+     "hit_rate": 0.9722222222222222,
+     "pred_pos": 142,
+     "true_pos": 140,
+     "false_pos": 2,
+     "missed_pos": 2,
+     "rule_switches": 2
+    },
+    {
+     "period": "1973-1984 clean",
+     "rule": "always_negative",
+     "months": 144,
+     "hit_rate": 0.013888888888888888,
+     "pred_pos": 0,
+     "true_pos": 0,
+     "false_pos": 0,
+     "missed_pos": 142,
+     "rule_switches": 0
+    },
+    {
+     "period": "1985-1992 light",
+     "rule": "I1_core>3",
+     "months": 96,
+     "hit_rate": 0.8645833333333334,
+     "pred_pos": 96,
+     "true_pos": 83,
+     "false_pos": 13,
+     "missed_pos": 0,
+     "rule_switches": 0
+    },
+    {
+     "period": "1985-1992 light",
+     "rule": "I5_persistence",
+     "months": 96,
+     "hit_rate": 0.7395833333333334,
+     "pred_pos": 84,
+     "true_pos": 71,
+     "false_pos": 13,
+     "missed_pos": 12,
+     "rule_switches": 2
+    },
+    {
+     "period": "1985-1992 light",
+     "rule": "always_negative",
+     "months": 96,
+     "hit_rate": 0.13541666666666666,
+     "pred_pos": 0,
+     "true_pos": 0,
+     "false_pos": 0,
+     "missed_pos": 83,
+     "rule_switches": 0
+    }
+   ]
+  },
+  "R4": {
+   "ic": [
+    {
+     "period": "1973-1992",
+     "h": 1,
+     "n": 240,
+     "IC": 0.08479706349005031,
+     "t_n/h": 1.3129141790025491
+    },
+    {
+     "period": "1973-1992",
+     "h": 3,
+     "n": 240,
+     "IC": 0.13925765622182487,
+     "t_n/h": 1.2419920636876718
+    },
+    {
+     "period": "1973-1982",
+     "h": 1,
+     "n": 120,
+     "IC": -0.013323865066804347,
+     "t_n/h": -0.14474707022468045
+    },
+    {
+     "period": "1973-1982",
+     "h": 3,
+     "n": 120,
+     "IC": 0.015358732131997822,
+     "t_n/h": 0.09468875217680425
+    },
+    {
+     "period": "1983-1992",
+     "h": 1,
+     "n": 120,
+     "IC": 0.12252934231543858,
+     "t_n/h": 1.3411147951940063
+    },
+    {
+     "period": "1983-1992",
+     "h": 3,
+     "n": 120,
+     "IC": 0.16760191679977776,
+     "t_n/h": 1.0479917024849887
+    }
+   ]
+  },
+  "E1_E2": {
+   "E1": {
+    "full": [
+     {
+      "rule": "E1 vote",
+      "months": 233,
+      "from": "1973-08",
+      "to": "1992-12",
+      "ann_ex_%": 3.270901287553648,
+      "vol_%": 10.22280667941618,
+      "sharpe": 0.31996117995067547,
+      "maxdd_%": -19.99571035780001,
+      "avg_expo": 0.6008583690987125,
+      "turnover/yr": 1.7413793103448278,
+      "sharpe_net10bp": 0.30298025086517844,
+      "maxdd_net10bp_%": -19.9957103578
+     },
+     {
+      "rule": "trend only",
+      "months": 233,
+      "from": "1973-08",
+      "to": "1992-12",
+      "ann_ex_%": 3.993476394849785,
+      "vol_%": 13.585592051169145,
+      "sharpe": 0.29394938253766534,
+      "maxdd_%": -24.32801579060898,
+      "avg_expo": 0.7296137339055794,
+      "turnover/yr": 1.603448275862069,
+      "sharpe_net10bp": 0.2822248377841524,
+      "maxdd_net10bp_%": -24.479584007969677
+     }
+    ],
+    "diff": {
+     "dSharpe": 0.02601179741301013,
+     "lo95": -0.17685744294325992,
+     "hi95": 0.21495367892940595,
+     "p(d<=0)": 0.37
+    },
+    "sub": [
+     {
+      "period": "1973-1982",
+      "months": 113,
+      "sharpe": 0.13182636415888976,
+      "comp_sharpe": 0.24025589005746226,
+      "d_sharpe": -0.10842952589857249,
+      "maxdd_%": -13.661811620542219,
+      "comp_maxdd_%": -12.378003999999997
+     },
+     {
+      "period": "1983-1992",
+      "months": 120,
+      "sharpe": 0.4898070714398303,
+      "comp_sharpe": 0.34297648074175,
+      "d_sharpe": 0.1468305906980803,
+      "maxdd_%": -19.99571035780001,
+      "comp_maxdd_%": -24.32801579060898
+     },
+     {
+      "period": "1973-1984 clean",
+      "months": 137,
+      "sharpe": 0.20461110491669873,
+      "comp_sharpe": 0.27300166571887086,
+      "d_sharpe": -0.06839056080217212,
+      "maxdd_%": -13.661811620542219,
+      "comp_maxdd_%": -12.378003999999997
+     },
+     {
+      "period": "1985-1992 light",
+      "months": 96,
+      "sharpe": 0.46155463716404116,
+      "comp_sharpe": 0.3200746762009027,
+      "d_sharpe": 0.14147996096313847,
+      "maxdd_%": -19.99571035780002,
+      "comp_maxdd_%": -24.32801579060897
+     }
+    ]
+   },
+   "E2": {
+    "full": [
+     {
+      "rule": "E2 conditional",
+      "months": 240,
+      "from": "1973-01",
+      "to": "1992-12",
+      "ann_ex_%": 6.973000000000001,
+      "vol_%": 10.848754477996515,
+      "sharpe": 0.6427465949333323,
+      "maxdd_%": -12.685302792173115,
+      "avg_expo": 0.4708333333333333,
+      "turnover/yr": 2.560669456066946,
+      "sharpe_net10bp": 0.6185731800728062,
+      "maxdd_net10bp_%": -12.868464429265213
+     },
+     {
+      "rule": "fixed sign",
+      "months": 240,
+      "from": "1973-01",
+      "to": "1992-12",
+      "ann_ex_%": 6.7055,
+      "vol_%": 10.485040029214288,
+      "sharpe": 0.6395302241399727,
+      "maxdd_%": -12.685302792173104,
+      "avg_expo": 0.4666666666666667,
+      "turnover/yr": 2.3598326359832638,
+      "sharpe_net10bp": 0.6168758545754336,
+      "maxdd_net10bp_%": -12.868464429265225
+     }
+    ],
+    "diff": {
+     "dSharpe": 0.0032163707933595687,
+     "lo95": -0.06813209784894661,
+     "hi95": 0.09173994859272411,
+     "p(d<=0)": 0.481
+    },
+    "sub": [
+     {
+      "period": "1973-1982",
+      "months": 120,
+      "sharpe": 0.6462364796348803,
+      "comp_sharpe": 0.6788204063816589,
+      "d_sharpe": -0.03258392674677857,
+      "maxdd_%": -7.66943029805125,
+      "comp_maxdd_%": -7.66943029805126
+     },
+     {
+      "period": "1983-1992",
+      "months": 120,
+      "sharpe": 0.6456850115922484,
+      "comp_sharpe": 0.6107125917285012,
+      "d_sharpe": 0.03497241986374722,
+      "maxdd_%": -12.685302792173125,
+      "comp_maxdd_%": -12.685302792173092
+     },
+     {
+      "period": "1973-1984 clean",
+      "months": 144,
+      "sharpe": 0.6574668913037465,
+      "comp_sharpe": 0.6860903841693824,
+      "d_sharpe": -0.028623492865635924,
+      "maxdd_%": -7.66943029805125,
+      "comp_maxdd_%": -7.66943029805126
+     },
+     {
+      "period": "1985-1992 light",
+      "months": 96,
+      "sharpe": 0.6452424179811199,
+      "comp_sharpe": 0.6018445426035555,
+      "d_sharpe": 0.043397875377564454,
+      "maxdd_%": -12.685302792173125,
+      "comp_maxdd_%": -12.685302792173104
+     }
+    ]
+   }
+  }
+ },
+ "C": {
+  "gold": [
+   {
+    "rule": "G0",
+    "from": "1975-01",
+    "to": "1992-12",
+    "n": 216,
+    "ann_ex_%": -2.2058480587557376,
+    "vol_%": 21.28774780105903,
+    "sharpe": -0.10362054639927669,
+    "maxdd_%": -55.703703703703724,
+    "expo": 1.0,
+    "turn/yr": 0.0,
+    "SR 1975-80": 0.4545870639712096,
+    "SR 1981-92": -0.662299349805425,
+    "dSR_5%": null,
+    "dSR_95%": null,
+    "P(dSR>0)": null
+   },
+   {
+    "rule": "G1",
+    "from": "1975-01",
+    "to": "1992-12",
+    "n": 216,
+    "ann_ex_%": 4.773896661719911,
+    "vol_%": 17.660533212450726,
+    "sharpe": 0.2703144126109567,
+    "maxdd_%": -23.851851851851848,
+    "expo": 0.4791666666666667,
+    "turn/yr": 0.8930232558139535,
+    "SR 1975-80": 0.6332958591352288,
+    "SR 1981-92": -0.19203878261950258,
+    "dSR_5%": 0.13912486327070966,
+    "dSR_95%": 0.6383357598579371,
+    "P(dSR>0)": 0.996
+   },
+   {
+    "rule": "G2",
+    "from": "1975-01",
+    "to": "1992-12",
+    "n": 216,
+    "ann_ex_%": 4.6570531806011966,
+    "vol_%": 16.784655265381527,
+    "sharpe": 0.2774589711238456,
+    "maxdd_%": -24.478971616256175,
+    "expo": 0.513359203090446,
+    "turn/yr": 1.4072810811892023,
+    "SR 1975-80": 0.7670906249575765,
+    "SR 1981-92": -0.2565591871675358,
+    "dSR_5%": 0.10657119757722698,
+    "dSR_95%": 0.6358736309081608,
+    "P(dSR>0)": 0.986
+   }
+  ],
+  "S8": {
+   "a_fed_path": [
+    {
+     "level": "easing",
+     "months": 48,
+     "next_month_%": 2.0054840104897154,
+     "NW_t(level vs rest)": 1.1081914351938278,
+     "same_6m_%": 12.796383952753429
+    },
+    {
+     "level": "neutral",
+     "months": 24,
+     "next_month_%": 0.40063448203181046,
+     "NW_t(level vs rest)": -0.28015216515969055,
+     "same_6m_%": 2.6161055627828884
+    },
+    {
+     "level": "tightening",
+     "months": 127,
+     "next_month_%": 0.2580830208706919,
+     "NW_t(level vs rest)": -1.0567160545047418,
+     "same_6m_%": 1.7553648118614416
+    }
+   ],
+   "a_window": "1976-06..1992-12",
+   "b_gpr": [
+    {
+     "spec": "no controls",
+     "months": 85,
+     "beta_easing": 0.485669306153704,
+     "t_easing": 0.9992673578507622,
+     "beta_tight_minus_easing": -1.1993809578995849,
+     "t_difference": -1.9876628098002944,
+     "beta_tightening": -0.7137116517458808
+    },
+    {
+     "spec": "controls: dUSD, d10Y",
+     "months": 85,
+     "beta_easing": 0.36747566275491045,
+     "t_easing": 1.011385721168584,
+     "beta_tight_minus_easing": -1.1238009215023328,
+     "t_difference": -2.4001864089345846,
+     "beta_tightening": -0.7563252587474223
+    }
+   ],
+   "b_window": "1985-02..1992-12",
+   "c_cot": [
+    {
+     "h_months": 3,
+     "n": 84,
+     "from": "1986-01",
+     "to": "1992-12",
+     "IC": -0.18645337653133542,
+     "t_n/h": -0.9676991614597252,
+     "partial_IC_net_tsmom12": -0.3094721204352499,
+     "partial_t_n/h": -1.6594702368312837
+    },
+    {
+     "h_months": 6,
+     "n": 84,
+     "from": "1986-01",
+     "to": "1992-12",
+     "IC": -0.017778677736154696,
+     "t_n/h": -0.06159688184396855,
+     "partial_IC_net_tsmom12": -0.15478626878709822,
+     "partial_t_n/h": -0.5427364341177437
+    },
+    {
+     "h_months": 12,
+     "n": 84,
+     "from": "1986-01",
+     "to": "1992-12",
+     "IC": -0.06670075276360027,
+     "t_n/h": -0.14948030622254843,
+     "partial_IC_net_tsmom12": -0.0878042860692622,
+     "partial_t_n/h": -0.19709759349962908
+    }
+   ]
+  }
+ },
+ "primary": {
+  "P1": {
+   "criteria": {
+    "maxdd_U1 <= 2/3 maxdd_U0": true,
+    "subperiods with smaller drawdown >= 2": true,
+    "dSharpe >= -0.05": true
+   },
+   "values": {
+    "maxdd_U1_%": -47.58841796542694,
+    "maxdd_U0_%": -84.0739947686021,
+    "ratio": 0.566030174923948,
+    "subperiods_smaller_dd": 3,
+    "subperiods": 3,
+    "dSharpe": 0.1211482250077876
+   },
+   "pass": true,
+   "psr_vs_comparator": 0.82527953429621,
+   "psr_vs_margin": 0.906889856404214,
+   "p_luck": 0.09311014359578595
+  },
+  "P2": {
+   "criteria": {
+    "sharpe_U4 < sharpe_U1": true,
+    "maxdd_U4 worse than maxdd_U1": true
+   },
+   "values": {
+    "sharpe_U4": 0.40520679898419976,
+    "sharpe_U1": 0.5075549912608565,
+    "maxdd_U4_%": -84.10365661777732,
+    "maxdd_U1_%": -47.58841796542694
+   },
+   "pass": true,
+   "psr_vs_comparator": 0.21058180233453871,
+   "psr_vs_margin": null,
+   "p_luck": 0.21058180233453871
+  },
+  "P3": {
+   "criteria": {
+    "overlay t > 1.5": true,
+    "dSharpe > 0 in every subperiod": true
+   },
+   "values": {
+    "overlay_t": 2.5651227325034527,
+    "dSharpe_full": 0.2644147274057025,
+    "dSharpe 1973-1982": 0.3809463065045209,
+    "dSharpe 1983-1992": 0.053399637689941715
+   },
+   "pass": true,
+   "psr_vs_comparator": 0.8909880316310652,
+   "psr_vs_margin": null,
+   "p_luck": 0.10901196836893479
+  },
+  "P4": {
+   "criteria": {
+    "overlay t > 1.5": true,
+    "dSharpe > 0 in every subperiod": true
+   },
+   "values": {
+    "overlay_t": 3.0010778656389965,
+    "dSharpe_full": 0.17731358914233164,
+    "dSharpe 1973-1982": 0.2853111282084271,
+    "dSharpe 1983-1992": 0.03465303873161485
+   },
+   "pass": true,
+   "psr_vs_comparator": 0.795115991692271,
+   "psr_vs_margin": null,
+   "p_luck": 0.20488400830772902
+  },
+  "P5": {
+   "criteria": {
+    "maxdd_G1 smaller than maxdd_G0": true,
+    "dSharpe >= -0.05": true
+   },
+   "values": {
+    "maxdd_G1_%": -23.851851851851848,
+    "maxdd_G0_%": -55.703703703703724,
+    "dSharpe": 0.3739349590102334
+   },
+   "pass": true,
+   "psr_vs_comparator": 0.9643951730883742,
+   "psr_vs_margin": 0.979591050727592,
+   "p_luck": 0.020408949272407995
+  },
+  "n_passed": 5,
+  "p_at_least_one_lucky_pass": 0.5031688177673543,
+  "duration_choice_if_both_pass": "R1"
+ },
+ "secondary_flags": {
+  "S1 U2 sharpe >= U1 and fewer trades": false,
+  "S2 U3 sharpe >= U1 - 0.03 and smaller drawdown": true,
+  "S3 G2 sharpe > G0": true,
+  "S4 R3 hit rate > persistence": true,
+  "S5 R4 IC > 0 (h=1)": true,
+  "S5 R4 IC > 0 (h=3)": true,
+  "S6 E1 sharpe not above trend only": false,
+  "S6 E1 drawdown not smaller than trend only": false,
+  "S7 E2 sharpe not above fixed sign": false,
+  "S8a easing-priced NW t >= 1.96": false,
+  "S8b interaction |t| >= 1.96 (no controls)": true,
+  "S8c partial IC t_n/h >= 1.96 at any horizon": false
+ }
+}
