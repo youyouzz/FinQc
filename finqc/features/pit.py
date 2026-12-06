@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -248,6 +249,122 @@ def macro_aligned(
     )
 
 
+@dataclass(frozen=True)
+class Release:
+    """When an observation of a macro series becomes known.
+
+    `period` is the span an observation covers (its date is read as the period's first day for
+    monthly and quarterly data, as FRED dates them, and as the observation day otherwise);
+    `lag_days` is the number of calendar days from the period's last day to publication. An
+    observation is known on `period_end + lag_days` (inclusive). Daily market series posted the
+    next morning use `Release("D", 1)`; a monthly CPI print about two weeks after the month ends
+    uses `Release("M", 15)`.
+    """
+
+    period: Literal["D", "W", "M", "Q"]
+    lag_days: int
+
+    def __post_init__(self) -> None:
+        if self.lag_days < 0:
+            raise ValueError("lag_days must be non-negative")
+
+
+def period_end(index: pd.DatetimeIndex, period: str) -> pd.DatetimeIndex:
+    """Last day of the period each observation date stands for."""
+    if period in ("D", "W"):
+        return index
+    if period == "M":
+        return index + pd.offsets.MonthEnd(0)
+    if period == "Q":
+        return index + pd.offsets.QuarterEnd(0)
+    raise ValueError(f"unknown period: {period}")
+
+
+def published(index: pd.DatetimeIndex, release: Release) -> pd.DatetimeIndex:
+    """Publication day of each observation date under `release`."""
+    return period_end(index, release.period) + pd.Timedelta(days=release.lag_days)
+
+
+def macro_known(
+    source: str,
+    series: str,
+    column: str = "value",
+    *,
+    release: Release,
+    asof: object = None,
+    root: Path = DATA,
+    revised: bool = True,
+) -> pd.Series:
+    """A macro series as it could be known on `asof`, with its publication days attached.
+
+    `revised=False` declares a series whose published values never change (market prices):
+    the latest vintage is then read whatever its fetch time, still cut at `asof` by publication
+    day, because a later fetch only adds observations.
+
+    Reads the latest vintage fetched on or before `asof` (end of that day, UTC). When no vintage
+    is that old, the earliest vintage is used and `attrs["hindsight"]` is True: the values are
+    then today's revised history, not what was published at the time. Observations published
+    after `asof` are dropped. The result is indexed by observation date; `attrs["published"]`
+    holds the matching publication days and `attrs["vintage"]` the file used.
+    """
+    folder = root / "macro" / source / series
+    vintages = _vintages(folder) if folder.is_dir() else []
+    if not vintages:
+        raise FileNotFoundError(f"no vintages under {folder}")
+    hindsight = False
+    if asof is not None and revised:
+        cutoff = (pd.Timestamp(asof) + pd.Timedelta(days=1)).to_pydatetime()  # type: ignore[arg-type]
+        cutoff = cutoff.replace(tzinfo=UTC)
+        eligible = [v for v in vintages if v[0] < cutoff]
+        if eligible:
+            vintages = eligible
+        else:
+            vintages, hindsight = vintages[:1], True
+    table = pq.read_table(vintages[-1][1])
+    if column not in table.column_names:
+        raise KeyError(
+            f"{source}/{series} has no column {column!r}: {table.column_names}"
+        )
+    frame = table.select(["date", column]).to_pandas()
+    index = pd.DatetimeIndex(pd.to_datetime(frame["date"]), name="date")
+    values = pd.Series(
+        frame[column].to_numpy(dtype=float), index=index, name=f"{series}.{column}"
+    )
+    values = values.sort_index().dropna()
+    if values.index.duplicated().any():
+        raise ValueError(f"{source}/{series} repeats an observation date")
+    days = published(pd.DatetimeIndex(values.index), release)
+    if asof is not None:
+        keep = days <= pd.Timestamp(asof)  # type: ignore[arg-type]
+        values, days = values[keep], days[keep]
+    values.attrs = {
+        "published": days,
+        "vintage": vintages[-1][1].name,
+        "hindsight": hindsight,
+    }
+    return values
+
+
+def known_at(values: pd.Series, published_days: pd.DatetimeIndex, times: pd.DatetimeIndex) -> pd.Series:
+    """For each time, the latest observation already published by then (NaN before the first).
+
+    "Latest" means the most recent observation date among those published, so a late revision
+    of an old observation never replaces a newer one.
+    """
+    order = pd.Series(range(len(values)), index=published_days).sort_index()
+    out = pd.Series(float("nan"), index=times, name=values.name)
+    if values.empty:
+        return out
+    # Running maximum of the observation position over publication order: the newest observation
+    # known at each publication day.
+    newest = order.cummax()
+    positions = newest.index.searchsorted(times, side="right") - 1
+    valid = positions >= 0
+    picked = newest.to_numpy()[positions[valid]]
+    out[valid] = values.to_numpy()[picked]
+    return out
+
+
 def asof(series: pd.Series, when: object) -> pd.Series:
     """The part of a date-indexed series at or before `when`."""
     return series[series.index <= pd.Timestamp(when)]  # type: ignore[arg-type]
@@ -286,3 +403,164 @@ def fundamentals(
     return out.sort_values(
         ["instrument_id", "available_date", "period_end"]
     ).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# Market-wide daily aggregates (macro position map, China / Hong Kong pillars)
+#
+# Each aggregate of session `d` uses closes up to `d` only and is known at that session's close
+# (lag 0), like `close()`. The full history is computed inside DuckDB, so pandas only ever sees
+# one row per session; callers cut it at their as-of day.
+
+_CN_PARTITIONS.update(
+    {
+        "daily": "ts_code, trade_date",
+        "adj_factor": "ts_code, trade_date",
+        "daily_basic": "ts_code, trade_date",
+    }
+)
+_CN_EXCLUSIONS = (*_CN_ROOT, "clean", "exclusions.parquet")
+_HK_CLEAN = ("market", "hk", "clean", "daily.parquet")
+_CN_DROP_RULES = ("not_in_stock_basic", "bj_pre_bse")  # rows excluded from every aggregate
+
+
+@contextmanager
+def _duckdb_spill(root: Path) -> Iterator[duckdb.DuckDBPyConnection]:
+    """A small DuckDB connection with a private spill directory under `<root>/runs/tmp/`."""
+    import os
+    import shutil
+
+    spill = root / "runs" / "tmp" / f"pit-{os.getpid()}"
+    spill.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect()
+    try:
+        con.execute(f"SET memory_limit='{MEMORY_LIMIT}'")
+        con.execute("SET threads=2")
+        con.execute("SET preserve_insertion_order=false")
+        con.execute(f"SET temp_directory='{spill}'")
+        yield con
+    finally:
+        con.close()
+        shutil.rmtree(spill, ignore_errors=True)
+
+
+def cn_market_daily(*, root: Path = DATA) -> pd.DataFrame:
+    """Daily A-share aggregates indexed by session (Tushare full-A store, raw merged with updates).
+
+    Columns: `breadth200` (share of traded stocks whose adjusted close is above its own 200-day
+    simple average, stocks with fewer than 200 trading days left out), `turnover` (traded value
+    over free-float market value, both summed over the stocks traded that day; a fraction per
+    day), `circ_mv` (free-float market value of the traded stocks, CNY) and `n_traded`.
+    `clean/exclusions.parquet` is applied: rows under the drop rules leave every aggregate, and
+    rows under any exclusion (adjustment problems) also leave the breadth.
+    """
+    exclusions = root.joinpath(*_CN_EXCLUSIONS)
+    if not exclusions.exists():
+        raise FileNotFoundError(exclusions)
+    drop_rules = ", ".join(f"'{r}'" for r in _CN_DROP_RULES)
+    with _duckdb_spill(root) as con:
+        con.execute(
+            f"""CREATE TEMP TABLE x AS
+            SELECT ts_code, start_date, end_date, rule IN ({drop_rules}) AS drop_all
+            FROM read_parquet('{exclusions}')"""
+        )
+        con.execute(
+            f"""CREATE TEMP TABLE d AS
+            SELECT ts_code, trade_date, strptime(trade_date, '%Y%m%d')::DATE AS dt, close, amount
+            FROM {_cn_table(root, "daily")} WHERE vol > 0 AND close > 0"""
+        )
+        con.execute(
+            """DELETE FROM d WHERE EXISTS (SELECT 1 FROM x WHERE x.drop_all
+               AND x.ts_code = d.ts_code AND d.dt BETWEEN x.start_date AND x.end_date)"""
+        )
+        flows = con.execute(
+            f"""SELECT d.dt,
+                   sum(CASE WHEN b.circ_mv > 0 THEN d.amount END) * 1e3
+                       / (sum(CASE WHEN b.circ_mv > 0 THEN b.circ_mv END) * 1e4) AS turnover,
+                   sum(CASE WHEN b.circ_mv > 0 THEN b.circ_mv END) * 1e4 AS circ_mv,
+                   count(*) AS n_traded
+            FROM d LEFT JOIN (SELECT ts_code, trade_date, circ_mv
+                              FROM {_cn_table(root, "daily_basic")}) b
+              USING (ts_code, trade_date)
+            GROUP BY d.dt"""
+        ).df()
+        breadth = con.execute(
+            f"""WITH p AS (
+                SELECT d.ts_code, d.dt, d.close * f.adj_factor AS px
+                FROM d JOIN (SELECT ts_code, trade_date, adj_factor
+                             FROM {_cn_table(root, "adj_factor")}) f
+                  USING (ts_code, trade_date)
+                WHERE f.adj_factor > 0 AND NOT EXISTS (SELECT 1 FROM x
+                    WHERE x.ts_code = d.ts_code AND d.dt BETWEEN x.start_date AND x.end_date)
+            ), w AS (
+                SELECT dt, px, avg(px) OVER win AS sma, count(*) OVER win AS n
+                FROM p WINDOW win AS (PARTITION BY ts_code ORDER BY dt
+                                      ROWS BETWEEN 199 PRECEDING AND CURRENT ROW)
+            )
+            SELECT dt, avg(CASE WHEN px > sma THEN 1.0 ELSE 0.0 END) AS breadth200
+            FROM w WHERE n = 200 GROUP BY dt"""
+        ).df()
+    out = flows.merge(breadth, on="dt", how="left")
+    out.index = pd.DatetimeIndex(pd.to_datetime(out.pop("dt")), name="session")
+    return out.sort_index()[["breadth200", "turnover", "circ_mv", "n_traded"]]
+
+
+def hk_market_daily(*, root: Path = DATA, top: int = 200) -> pd.DataFrame:
+    """Daily Hong Kong aggregates indexed by session (cleaned IndexOne data).
+
+    Columns: `breadth200` (share of the `top` largest stocks by market value at the previous
+    month end whose adjusted close is above its own 200-day simple average), `market_cap` (total
+    market value of tradable securities, HKD) and `turnover` (traded value, volume times close,
+    over market value of the same securities; a fraction per day). Rows flagged imprecise are
+    left out of the breadth.
+    """
+    path = root.joinpath(*_HK_CLEAN)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    src = f"read_parquet('{path}')"
+    with _duckdb_spill(root) as con:
+        con.execute(
+            f"""CREATE TEMP TABLE b AS
+            SELECT instrument_id AS iid, session, adj_close, market_cap FROM {src}
+            WHERE tradable AND NOT coalesce(price_imprecise, false)
+              AND NOT coalesce(adj_imprecise, false) AND adj_close > 0"""
+        )
+        con.execute(
+            f"""CREATE TEMP TABLE me AS SELECT max(session) AS me
+            FROM (SELECT DISTINCT session FROM {src}) GROUP BY year(session), month(session)"""
+        )
+        con.execute(
+            """CREATE TEMP TABLE rk AS
+            SELECT b.session AS me, iid,
+                   rank() OVER (PARTITION BY b.session ORDER BY market_cap DESC) AS rk
+            FROM b JOIN me ON b.session = me.me WHERE market_cap > 0"""
+        )
+        con.execute(
+            f"""CREATE TEMP TABLE s AS
+            SELECT s.session, m.me AS prev_me
+            FROM (SELECT DISTINCT session FROM {src}) s ASOF LEFT JOIN me m ON s.session > m.me"""
+        )
+        breadth = con.execute(
+            f"""WITH u AS (SELECT DISTINCT iid FROM rk WHERE rk <= {top}),
+            w AS (
+                SELECT b.iid, b.session, b.adj_close,
+                       avg(adj_close) OVER win AS sma, count(*) OVER win AS n
+                FROM b JOIN u USING (iid)
+                WINDOW win AS (PARTITION BY b.iid ORDER BY b.session
+                               ROWS BETWEEN 199 PRECEDING AND CURRENT ROW)
+            )
+            SELECT w.session, avg(CASE WHEN adj_close > sma THEN 1.0 ELSE 0.0 END) AS breadth200
+            FROM w JOIN s USING (session)
+            JOIN rk ON rk.iid = w.iid AND rk.me = s.prev_me AND rk.rk <= {top}
+            WHERE n = 200 GROUP BY w.session"""
+        ).df()
+        totals = con.execute(
+            f"""SELECT session, sum(market_cap) AS market_cap,
+                   sum(CASE WHEN volume >= 0 AND close > 0 THEN volume * close END)
+                       / sum(CASE WHEN volume >= 0 AND close > 0 THEN market_cap END)
+                       AS turnover
+            FROM {src} WHERE tradable AND market_cap > 0 GROUP BY session"""
+        ).df()
+    out = totals.merge(breadth, on="session", how="left")
+    out.index = pd.DatetimeIndex(pd.to_datetime(out.pop("session")), name="session")
+    return out.sort_index()[["breadth200", "market_cap", "turnover"]]

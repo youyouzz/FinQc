@@ -1,0 +1,521 @@
+"""US, dollar, commodity and gold factors of the macro position map.
+
+Pillars follow docs/macro-position/audit_design.md §A.2: five summarisable US pillars (`pol`,
+`inf`, `gro`, `cred`, `val`) and two checklist panels (`liq`, `cmd`). `ev` holds the readings
+that passed a preregistered holdout (trend states); reports keep them apart from description.
+
+Publication rules (calendar days after the period ends; conservative where the schedule varies):
+daily FRED market series next day; weekly claims Thursday after the week (5 days); H.4.1
+balance sheet the next day; CPI ~15 days; PCE ~30 days; payrolls / unemployment / Sahm the
+first Friday (7 days); Michigan final at month end; Cleveland Fed model series at month end;
+World Bank Pink Sheet ~5 days; HLW ~150 days after the quarter (2026Q2 came out 11-27); DKW
+updated monthly about five weeks late; Kim–Wright ~1 week late.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from finqc.features import pit
+from finqc.features.macro_position import (
+    AlertRule,
+    Anchor,
+    Check,
+    Context,
+    Decomposition,
+    Factor,
+    FactorSet,
+    Input,
+    Known,
+    MissingInput,
+    Obs,
+    Pillar,
+    combine,
+    kchange,
+    kcoalesce,
+    kmean,
+    midrank_percentile,
+)
+
+R = pit.Release
+
+
+def _fred(
+    key: str, series: str, release: pit.Release, grade: str, note: str = "", max_age: int | None = None
+) -> Input:
+    return Input(key, "fred", series, release, grade, note=note, max_age_days=max_age)  # type: ignore[arg-type]
+
+
+D1 = R("D", 1)
+INPUTS: tuple[Input, ...] = (
+    # policy and rates
+    _fred("tar_u", "DFEDTARU", D1, "A"),
+    _fred("tar_l", "DFEDTARL", D1, "A"),
+    Input("tar", "fred", "DFEDTAR", D1, "A", note="point target, discontinued 2008-12",
+          history_only=True),
+    _fred("ff_m", "FEDFUNDS", R("M", 1), "A"),
+    _fred("effr", "DFF", D1, "A"),
+    _fred("dgs2", "DGS2", D1, "A"),
+    _fred("dgs10", "DGS10", D1, "A"),
+    _fred("gs10", "GS10", R("M", 1), "A"),
+    _fred("tips10", "DFII10", D1, "A"),
+    _fred("curve", "T10Y3M", D1, "A"),
+    _fred("be5y5y", "T5YIFR", D1, "A"),
+    _fred("kw_tp", "THREEFYTP10", R("D", 7), "C", "Kim–Wright model, re-estimated"),
+    _fred("sep_lr", "FEDTARMDLR", D1, "B", "SEP longer-run median (quarterly meetings)",
+          max_age=100),
+    _fred("exp10", "EXPINF10YR", R("M", 0), "B", "Cleveland Fed model; ALFRED shows few revisions"),
+    _fred("exp1", "EXPINF1YR", R("M", 0), "B"),
+    _fred("clev_real10", "REAINTRATREARAT10Y", R("M", 0), "B"),
+    Input("hlw", "hlw", "estimates", R("Q", 150), "C", column="rstar", max_age_days=330,
+          note="NY Fed HLW r*, one-sided but re-estimated each release"),
+    Input("lm", "lm", "estimates", R("Q", 90), "C", column="rstar", max_age_days=330,
+          note="Richmond Fed Lubik–Matthes r* (median)"),
+    Input("dkw_rshort", "dkw", "updates", R("D", 40), "C", column="rshort10", max_age_days=75),
+    Input("dkw_rtp", "dkw", "updates", R("D", 40), "C", column="rtp10", max_age_days=75),
+    Input("dkw_liq", "dkw", "updates", R("D", 40), "C", column="liq10", max_age_days=75),
+    Input("dkw_expinf", "dkw", "updates", R("D", 40), "C", column="expinf10", max_age_days=75),
+    Input("dkw_irp", "dkw", "updates", R("D", 40), "C", column="irp10", max_age_days=75),
+    Input("dkw_nom", "dkw", "updates", R("D", 40), "C", column="nominal10", max_age_days=75),
+    Input("dkw_ic", "dkw", "updates", R("D", 40), "C", column="ic10", max_age_days=75),
+    Input("gsw_tips10", "gsw", "tips", R("D", 7), "B", column="tips10",
+          note="Fed Board GSW fitted TIPS par yield, 1999+"),
+    # inflation
+    _fred("cpi", "CPIAUCSL", R("M", 15), "B"),
+    _fred("core_cpi", "CPILFESL", R("M", 15), "B"),
+    _fred("core_pce", "PCEPILFE", R("M", 30), "B"),
+    _fred("mich", "MICH", R("M", 1), "B"),
+    # growth and labour
+    _fred("sahm", "SAHMREALTIME", R("M", 7), "B", "built from real-time unemployment"),
+    _fred("claims", "ICSA", R("W", 5), "B"),
+    _fred("payems", "PAYEMS", R("M", 7), "B", "history is revised data"),
+    _fred("cfnai", "CFNAIMA3", R("M", 25), "B", "history is revised data"),
+    _fred("indpro", "INDPRO", R("M", 16), "B", "history is revised data"),
+    # credit and stress
+    _fred("baa10y", "BAA10Y", D1, "A"),
+    _fred("baa", "BAA", R("M", 1), "A"),
+    _fred("vix", "VIXCLS", D1, "A"),
+    _fred("vix3m", "VXVCLS", D1, "A"),
+    _fred("nfci", "NFCI", R("W", 5), "B", "Chicago Fed NFCI, revised weekly"),
+    # dollar, liquidity, funding
+    _fred("usd", "DTWEXBGS", R("D", 7), "B", "H.10 broad dollar, weekly; revised with trade weights",
+          max_age=17),
+    _fred("usdjpy", "DEXJPUS", R("D", 7), "A", "H.10 noon rate, released weekly", max_age=17),
+    _fred("sofr", "SOFR", D1, "A"),
+    _fred("iorb", "IORB", D1, "A"),
+    _fred("walcl", "WALCL", D1, "A"),
+    _fred("tga", "WTREGEN", D1, "A"),
+    _fred("rrp", "RRPONTSYD", R("D", 0), "A"),
+    # commodities and gold
+    _fred("brent", "DCOILBRENTEU", R("D", 8), "A", "EIA spot, released weekly"),
+    _fred("gvz", "GVZCLS", D1, "A"),
+    Input("wb_gold", "worldbank", "cmo", R("M", 5), "A", column="gold",
+          note="World Bank Pink Sheet monthly average (LBMA)"),
+    Input("cape", "shiller", "ie_data", R("M", 5), "B", column="cape",
+          note="Shiller CAPE; last rows revise (earnings lag, CPI estimate)"),
+)
+
+
+def _local_close(symbol: str):
+    def load(asof: pd.Timestamp) -> Obs:
+        values = pit.asof(pit.close("us", symbol), asof).dropna()
+        return Obs(values, pd.Series(values.index, index=values.index), "D")
+
+    return load
+
+
+LOADERS = {"spy": _local_close("SPY.US"), "gld": _local_close("GLD.US")}
+
+
+# ---------------------------------------------------------------------------------------------
+# Building blocks
+
+
+def ff_mid(ctx: Context, months_back: int = 0) -> Known:
+    """Fed funds target midpoint: range midpoint from 2008-12, point target 1982–2008, monthly
+    effective rate before that."""
+    mid = (ctx.known("tar_u", months_back) + ctx.known("tar_l", months_back)) / 2.0
+    return kcoalesce(mid, ctx.known("tar", months_back), ctx.known("ff_m", months_back))
+
+
+def real10_proxy(ctx: Context) -> Known:
+    """10Y nominal minus Cleveland Fed 10Y expected inflation (one definition since 1982)."""
+    return ctx.known("dgs10") - ctx.known("exp10")
+
+
+def real10(ctx: Context) -> Known:
+    """10Y real yield: TIPS from 2003, nominal minus Cleveland 10Y expected inflation before."""
+    proxy = ctx.known("dgs10") - ctx.known("exp10")
+    return kcoalesce(ctx.known("tips10"), proxy)
+
+
+def rstar(ctx: Context) -> Known:
+    return kmean(ctx.known("hlw"), ctx.known("lm"))
+
+
+def baa_spread(ctx: Context) -> Known:
+    monthly = ctx.known("baa") - ctx.known("gs10")
+    return kcoalesce(ctx.known("baa10y"), monthly)
+
+
+def _rrp_daily(ctx: Context) -> Obs:
+    """Overnight reverse repos on every business day: FRED leaves days without operations
+    empty (common before 2013-09), and those are zero, not unknown."""
+    obs = ctx.obs("rrp")
+    days = pd.bdate_range(obs.values.index[0], max(obs.values.index[-1], ctx.asof))
+    values = obs.values.reindex(days).fillna(0.0)
+    return Obs(values, pd.Series(days, index=days), "D")  # RRP release lag is 0 days
+
+
+def net_liquidity(ctx: Context, months_back: int = 0) -> Known:
+    """Fed balance sheet minus Treasury General Account minus reverse repos, $bn."""
+    walcl = ctx.known("walcl", months_back)
+    tga = ctx.known("tga", months_back)
+    rrp = ctx.known(_rrp_daily(ctx), months_back)
+    return (walcl - tga) / 1000.0 - rrp
+
+
+def _log_returns(obs: Obs) -> pd.Series:
+    return np.log(obs.values).diff()
+
+
+def gold_ry_beta(ctx: Context, window: int = 126) -> Obs:
+    """Rolling beta of daily GLD log returns (%) on daily changes of the 10Y TIPS yield (pp)."""
+    gld, tips = ctx.obs("gld"), ctx.obs("tips10")
+    frame = pd.concat([_log_returns(gld) * 100.0, tips.values.diff()], axis=1, join="inner").dropna()
+    frame.columns = ["g", "r"]
+    cov = frame["g"].rolling(window, min_periods=window).cov(frame["r"])
+    var = frame["r"].rolling(window, min_periods=window).var()
+    beta = (cov / var).dropna()
+    pub = pd.concat([gld.pub, tips.pub], axis=1).max(axis=1).reindex(beta.index)
+    return Obs(beta, pub, "D")
+
+
+def gold_spy_corr(ctx: Context, window: int = 63) -> Obs:
+    gld, spy = ctx.obs("gld"), ctx.obs("spy")
+    frame = pd.concat([_log_returns(gld), _log_returns(spy)], axis=1, join="inner").dropna()
+    corr = frame.iloc[:, 0].rolling(window, min_periods=window).corr(frame.iloc[:, 1]).dropna()
+    pub = pd.concat([gld.pub, spy.pub], axis=1).max(axis=1).reindex(corr.index)
+    return Obs(corr, pub, "D")
+
+
+def _ratio(a: Obs, b: Obs, scale: float = 1.0) -> Obs:
+    return combine(a, b, lambda x, y: x / y * scale)
+
+
+# ---------------------------------------------------------------------------------------------
+# Factors
+
+
+def F(fid: str, pillar: str, label: str, unit: str, inputs: tuple[str, ...], compute, *,
+      version: str = "1", **kw) -> Factor:
+    return Factor(fid, version, pillar, label, unit, inputs, compute, **kw)
+
+
+FACTORS: tuple[Factor, ...] = (
+    # -- policy and real rates (high = tighter)
+    F("mp_pol_ff_mid", "pol", "联邦基金目标中值", "%", ("tar_u", "tar_l", "tar", "ff_m"),
+      ff_mid, direction=0, decimals=3, note="水平本身不代表松紧；只展示"),
+    F("mp_pol_ff_chg6m", "pol", "目标利率 6 个月变化", "pp", ("tar_u", "tar_l", "tar", "ff_m"),
+      lambda c: kchange(ff_mid(c), ff_mid(c, 6)), direction=0, note="政策阶段：>0 加息、<0 降息"),
+    F("mp_pol_real_ff", "pol", "实际联邦基金（−核心 PCE 同比）", "pp",
+      ("tar_u", "tar_l", "tar", "ff_m", "core_pce"),
+      lambda c: ff_mid(c) - c.known(c.obs("core_pce").pct(12)),
+      note="平减口径不同会差 ±0.6pp（核心 CPI、1 年预期）"),
+    F("mp_pol_path_2y", "pol", "2Y − EFFR（市场定价的路径）", "pp", ("dgs2", "effr"),
+      lambda c: c.known(combine(c.obs("dgs2"), c.obs("effr"), lambda a, b: a - b)),
+      anchor=Anchor(0.0, "0 = 不加不减"), note="policy_path_label@1 的连续版"),
+    F("mp_pol_real10", "pol", "10Y TIPS 实际利率（2003 起）", "%", ("tips10",),
+      lambda c: c.known("tips10"), version="2", direction=0, headline=False,
+      note="只展示：2003 起的样本是低利率时代，分位有窗口效应（见分解表）；投票用 1982 起的代理"),
+    F("mp_pol_real10_proxy", "pol", "10Y 名义 − 克利夫兰预期通胀（1982 起）", "%",
+      ("dgs10", "exp10"), real10_proxy,
+      note="长样本的实际利率口径；比 TIPS 低一个流动性溢价（见 mp_pol_tips_liq_gap）"),
+    F("mp_pol_curve", "pol", "10Y − 3M 曲线", "pp", ("curve",), lambda c: c.known("curve"),
+      direction=-1, anchor=Anchor(0.0, "0 = 倒挂线")),
+    F("mp_pol_real10_rstar", "pol", "10Y 实际利率 − r*（HLW/LM 均值）", "pp",
+      ("tips10", "dgs10", "exp10", "hlw", "lm"), lambda c: real10(c) - rstar(c),
+      note="C 级：r* 是事后重估值；跨模型区间见分解表"),
+    F("mp_pol_tp_kw", "pol", "10Y 期限溢价（Kim–Wright）", "pp", ("kw_tp",),
+      lambda c: c.known("kw_tp")),
+    F("mp_pol_tips_liq_gap", "pol", "TIPS − 克利夫兰实际利率（流动性异常）", "pp",
+      ("tips10", "clev_real10"),
+      lambda c: c.known(combine(c.obs("tips10").monthly("mean"), c.obs("clev_real10"),
+                                lambda a, b: a - b)),
+      direction=0, anchor=Anchor(1.0, ">1pp ≈ 2008 型流动性"), note="月均 DFII10 − REAINTRATREARAT10Y"),
+    # -- inflation (high = hotter)
+    F("mp_inf_core_cpi_yoy", "inf", "核心 CPI 同比", "%", ("core_cpi",),
+      lambda c: c.known(c.obs("core_cpi").pct(12)), anchor=Anchor(2.0, "2% 目标"),
+      note="基期缺失时为空（2025-10 停摆），不插值"),
+    F("mp_inf_core_cpi_3m", "inf", "核心 CPI 3 个月年化", "%", ("core_cpi",),
+      lambda c: c.known(c.obs("core_cpi").ann(3)), anchor=Anchor(2.0, "2% 目标")),
+    F("mp_inf_core_pce_yoy", "inf", "核心 PCE 同比", "%", ("core_pce",),
+      lambda c: c.known(c.obs("core_pce").pct(12)), anchor=Anchor(2.0, "2% 目标")),
+    F("mp_inf_be5y5y", "inf", "5y5y 盈亏平衡通胀", "%", ("be5y5y",),
+      lambda c: c.known("be5y5y"), note="含 TIPS 流动性溢价，低估预期约 0.4–0.7pp"),
+    F("mp_inf_mich1y", "inf", "密歇根 1 年通胀预期", "%", ("mich",), lambda c: c.known("mich")),
+    F("mp_inf_cpi_yoy", "inf", "CPI 同比（整体）", "%", ("cpi",),
+      lambda c: c.known(c.obs("cpi").pct(12)), direction=0, note="只展示；打分用核心"),
+    # -- growth and labour (high = stronger)
+    F("mp_gro_sahm", "gro", "实时 Sahm 指标", "pp", ("sahm",), lambda c: c.known("sahm"),
+      direction=-1, anchor=Anchor(0.5, "0.5 = 衰退规则")),
+    F("mp_gro_claims", "gro", "初请 13 周 / 52 周均值", "%", ("claims",),
+      lambda c: c.known(c.obs("claims").map(
+          lambda v: (v.rolling(13).mean() / v.rolling(52).mean() - 1.0) * 100.0)),
+      direction=-1),
+    F("mp_gro_payrolls", "gro", "非农 3 个月平均新增", "千人", ("payems",),
+      lambda c: c.known(c.obs("payems").map(lambda v: v.diff().rolling(3).mean())),
+      decimals=0, note="当前值为首发 / 二次估计，历史为修订值"),
+    F("mp_gro_cfnai", "gro", "CFNAI 3 个月均值", "σ", ("cfnai",), lambda c: c.known("cfnai"),
+      anchor=Anchor(-0.7, "−0.7 ≈ 衰退阈值")),
+    F("mp_gro_indpro", "gro", "工业产出同比", "%", ("indpro",),
+      lambda c: c.known(c.obs("indpro").pct(12))),
+    # -- credit and financial stress (high = more stress)
+    F("mp_cred_baa10y", "cred", "BAA − 10Y 信用利差", "pp", ("baa10y", "baa", "gs10"),
+      baa_spread, note="1986 前用月度 BAA − GS10"),
+    F("mp_cred_vix", "cred", "VIX", "", ("vix",), lambda c: c.known("vix"), decimals=1),
+    F("mp_cred_vix_ts", "cred", "VIX / VIX3M（期限结构）", "x", ("vix", "vix3m"),
+      lambda c: c.known(_ratio(c.obs("vix"), c.obs("vix3m"))),
+      anchor=Anchor(1.0, ">1 = 倒挂"), note="us_vix_ts@1"),
+    F("mp_cred_spy_dd", "cred", "SPY 距 252 日高点", "%", ("spy",),
+      lambda c: c.known(c.obs("spy").map(lambda v: (v / v.rolling(252, min_periods=60).max() - 1) * 100)),
+      direction=-1, decimals=1, note="本地 IndexOne，2010 年起"),
+    F("mp_cred_nfci", "cred", "芝加哥联储 NFCI（外部对照）", "σ", ("nfci",),
+      lambda c: c.known("nfci"), direction=0, note="≈ BAA 利差 + VIX，不计入汇总"),
+    # -- valuation (high = dearer)
+    F("mp_val_cape", "val", "Shiller CAPE", "x", ("cape",), lambda c: c.known("cape"), decimals=1),
+    F("mp_val_ecy", "val", "超额 CAPE 收益率（1/CAPE − 10Y 实际利率）", "pp",
+      ("cape", "dgs10", "exp10"),
+      lambda c: c.known("cape").map(lambda v: 100.0 / v) - real10_proxy(c), direction=-1,
+      note="实际利率用 1982 起的代理口径"),
+    # -- dollar and liquidity (checklist; high = tighter)
+    F("mp_liq_usd_6m", "liq", "广义美元 6 个月变化", "%", ("usd",),
+      lambda c: c.known(c.obs("usd").pct(6)), note="dollar_state@1"),
+    F("mp_liq_usd_3m", "liq", "广义美元 3 个月变化", "%", ("usd",),
+      lambda c: c.known(c.obs("usd").pct(3)), note="fx_pressure：>+4% 报警"),
+    F("mp_liq_usdjpy_3m", "liq", "USD/JPY 3 个月变化", "%", ("usdjpy",),
+      lambda c: c.known(c.obs("usdjpy").pct(3)), direction=-1, note="日元急升 = 去杠杆压力"),
+    F("mp_liq_sofr_iorb", "liq", "SOFR − IORB", "pp", ("sofr", "iorb"),
+      lambda c: c.known(combine(c.obs("sofr"), c.obs("iorb"), lambda a, b: a - b)),
+      decimals=3, anchor=Anchor(0.10, ">10bp = 资金紧"), note="2021-07 起"),
+    F("mp_liq_netliq_yoy", "liq", "净流动性同比（资产负债表−TGA−RRP）", "%",
+      ("walcl", "tga", "rrp"),
+      lambda c: kchange(net_liquidity(c), net_liquidity(c, 12), lambda a, b: (a / b - 1.0) * 100.0),
+      direction=-1),
+    # -- commodities and gold (checklist; high = hotter / dearer)
+    F("mp_cmd_real_gold", "cmd", "实际金价（金价 ÷ CPI）", "$/指数", ("wb_gold", "cpi"),
+      lambda c: c.known(_ratio(c.obs("wb_gold"), c.obs("cpi"))), decimals=2),
+    F("mp_cmd_gold_6m", "cmd", "金价 6 个月变化", "%", ("wb_gold",),
+      lambda c: c.known(c.obs("wb_gold").pct(6)), decimals=1),
+    F("mp_cmd_brent_yoy", "cmd", "Brent 同比", "%", ("brent",),
+      lambda c: c.known(c.obs("brent").pct(12)), decimals=1),
+    F("mp_cmd_gvz", "cmd", "黄金波动率 GVZ", "", ("gvz",), lambda c: c.known("gvz"), decimals=1),
+    F("mp_cmd_gold_ry_beta", "cmd", "金价对实际利率 β（126 日）", "%/pp", ("gld", "tips10"),
+      lambda c: c.known(gold_ry_beta(c)), direction=0, decimals=1,
+      anchor=Anchor(0.0, "≥0 = 与实际利率脱钩"), note="2016–21 年约 −10%/pp"),
+    F("mp_cmd_gold_spy_corr", "cmd", "GLD–SPY 相关（63 日）", "", ("gld", "spy"),
+      lambda c: c.known(gold_spy_corr(c)), direction=0,
+      anchor=Anchor(0.3, ">0.3 = 流动性抛售"), note="2016–21 年约 0"),
+    # -- readings with preregistered evidence (kept apart from the description)
+    F("mp_ev_us_trend", "ev", "美股 vs 10 个月均线（us_trend_sma10m@1）", "%", ("spy",),
+      lambda c: c.known(c.obs("spy").monthly("last").map(
+          lambda v: (v / v.rolling(10).mean() - 1.0) * 100.0)),
+      direction=0, anchor=Anchor(0.0, ">0 持有 / <0 现金"), period="M",
+      note="1926–1992 holdout 通过（回撤更小，夏普差不显著）；当月未完结时读上月末"),
+    F("mp_ev_gold_trend", "ev", "黄金趋势（gold_trend@1：12 月动量与 10 月均线平均）", "",
+      ("wb_gold",),
+      lambda c: c.known(c.obs("wb_gold").map(
+          lambda v: ((v > v.shift(12)).astype(float) + (v > v.rolling(10).mean()).astype(float))
+          .where(v.shift(12).notna()) / 2.0)),
+      direction=0, anchor=Anchor(0.5, "1 持有 / 0.5 半仓 / 0 现金"),
+      note="1975–1992 holdout 通过"),
+)
+
+PILLARS = {
+    "pol": Pillar("pol", "政策与实际利率", "pillar", "偏紧", "偏松"),
+    "inf": Pillar("inf", "通胀", "pillar", "偏热", "偏冷"),
+    "gro": Pillar("gro", "增长与就业", "pillar", "偏强", "偏弱"),
+    "cred": Pillar("cred", "信用与金融压力", "pillar", "压力高", "压力低"),
+    "val": Pillar("val", "估值", "pillar", "偏贵", "偏便宜"),
+    "liq": Pillar("liq", "美元与流动性", "checklist", "偏紧", "偏松"),
+    "cmd": Pillar("cmd", "商品与黄金", "checklist", "偏热", "偏冷"),
+    "ev": Pillar("ev", "有预注册证据的读数", "evidence", "", ""),
+}
+
+CHECKS: tuple[Check, ...] = (
+    Check("mp_chk_hiking", "近 6 个月目标利率净上调 ≥ 25bp", "mp_pol_ff_chg6m", ">=", 0.25),
+    Check("mp_chk_cutting", "近 6 个月目标利率净下调 ≥ 25bp", "mp_pol_ff_chg6m", "<=", -0.25),
+    Check("mp_chk_curve_inverted", "10Y−3M 倒挂", "mp_pol_curve", "<=", 0.0),
+    Check("mp_chk_sahm", "实时 Sahm ≥ 0.3", "mp_gro_sahm", ">=", 0.3),
+    Check("mp_chk_claims", "初请趋势上行 ≥ 10%", "mp_gro_claims", ">=", 10.0),
+    Check("mp_chk_credit_tight", "信用利差在历史低 10%（周期后段特征）", "mp_cred_baa10y", "<=",
+          10.0, on="pct"),
+    Check("mp_chk_credit_stress", "信用利差在历史高 10%（压力）", "mp_cred_baa10y", ">=", 90.0,
+          on="pct"),
+    Check("mp_chk_val_rich", "CAPE 在历史高 10%", "mp_val_cape", ">=", 90.0, on="pct"),
+    Check("mp_chk_core_infl", "核心 PCE ≥ 3%（infl_regime@1）", "mp_inf_core_pce_yoy", ">=", 3.0),
+)
+
+ALERTS: tuple[AlertRule, ...] = (
+    AlertRule("mp_alert_sahm", "Sahm 衰退规则", "mp_gro_sahm", (">=", 0.5), (">=", 0.3)),
+    AlertRule("mp_alert_curve", "曲线倒挂", "mp_pol_curve", ("<=", -0.25), ("<=", 0.0)),
+    AlertRule("mp_alert_vix", "VIX ≥ 30", "mp_cred_vix", (">=", 30.0), (">=", 25.0)),
+    AlertRule("mp_alert_vix_ts", "VIX 期限结构倒挂", "mp_cred_vix_ts", (">=", 1.05), (">=", 1.0)),
+    AlertRule("mp_alert_dollar", "美元 3 个月 > +4%", "mp_liq_usd_3m", (">=", 4.0), (">=", 2.5)),
+    AlertRule("mp_alert_funding", "SOFR − IORB > 10bp", "mp_liq_sofr_iorb", (">=", 0.10), (">=", 0.05)),
+    AlertRule("mp_alert_tips_liq", "TIPS 流动性异常（2008 型）", "mp_pol_tips_liq_gap",
+              (">=", 1.0), (">=", 0.7)),
+    AlertRule("mp_alert_gold_decouple", "金价与实际利率脱钩（β ≥ 0）", "mp_cmd_gold_ry_beta",
+              (">=", 0.0), (">=", -3.0)),
+    AlertRule("mp_alert_gold_liquidation", "GLD–SPY 正相关 > 0.3（流动性抛售时常见）", "mp_cmd_gold_spy_corr",
+              (">=", 0.3), (">=", 0.2)),
+)
+
+
+# ---------------------------------------------------------------------------------------------
+# Decompositions
+
+
+def _last_on_or_before(series: pd.Series, when: pd.Timestamp) -> tuple[pd.Timestamp | None, float]:
+    part = series[series.index <= when].dropna()
+    return (part.index[-1], float(part.iloc[-1])) if len(part) else (None, float("nan"))
+
+
+def dkw_decomposition(ctx: Context) -> Decomposition:
+    """10Y TIPS yield = expected real short rate + real term premium + TIPS liquidity premium."""
+    names = [("dkw_rshort", "预期实际短端利率"), ("dkw_rtp", "实际期限溢价"),
+             ("dkw_liq", "TIPS 流动性溢价"), ("dkw_expinf", "预期通胀"),
+             ("dkw_irp", "通胀风险溢价")]
+    series = {k: ctx.obs(k).values for k, _ in names}
+    tips = combine(ctx.obs("dkw_nom"), ctx.obs("dkw_ic"), lambda a, b: a - b).values
+    last = tips.index[-1]
+    year_start = pd.Timestamp(year=last.year, month=1, day=1) - pd.Timedelta(days=1)
+    anchors: list[tuple[str, pd.Timestamp]] = []
+    spike, _ = _last_on_or_before(tips, pd.Timestamp("2008-11-21"))
+    if spike is not None and spike >= pd.Timestamp("2008-10-01") and spike < last:
+        anchors.append((f"{spike.date()}（2008 流动性尖峰）", spike))
+    start, _ = _last_on_or_before(tips, year_start)
+    if start is None:
+        raise MissingInput("DKW history too short")
+    anchors += [(f"{start.date()}（年初）", start), (f"{last.date()}（最新）", last)]
+    rows: list[list[object]] = []
+    for label, when in anchors:
+        row: list[object] = [label]
+        for k, _ in names:
+            row.append(round(_last_on_or_before(series[k], when)[1], 2))
+        row.append(round(_last_on_or_before(tips, when)[1], 2))
+        rows.append(row)
+    change: list[object] = ["年初以来变化"] + [
+        round(float(a) - float(b), 2)  # type: ignore[arg-type]
+        for a, b in zip(rows[-1][1:], rows[-2][1:], strict=True)
+    ]
+    rows.append(change)
+    return Decomposition(
+        "dkw_10y", "10Y 实际利率分解（Fed 理事会 DKW 模型）",
+        ["时点", *[n for _, n in names], "TIPS 零息（原始）"], rows,
+        note=f"DKW 每月更新、约晚 5 周，参数会重估（C 级）。最新一期 {last.date()}，"
+        "之后的变化没有分解。TIPS = 预期实际短端 + 实际期限溢价 + 流动性溢价（+ 拟合误差）。",
+    )
+
+
+def rstar_range(ctx: Context) -> Decomposition:
+    """Real rate minus r* across three real-rate measures and three r* estimates."""
+    reals = {
+        "10Y TIPS": ctx.obs("tips10").values,
+        "10Y 名义 − 克利夫兰预期": combine(ctx.obs("dgs10").monthly("mean"), ctx.obs("exp10"),
+                                    lambda a, b: a - b).values,
+        "实际联邦基金（−核心 PCE）": None,
+    }
+    ffm = ff_mid(ctx).v.iloc[-1]
+    core = ctx.known(ctx.obs("core_pce").pct(12)).v.iloc[-1]
+    stars: dict[str, float] = {}
+    for key, label in (("hlw", "HLW"), ("lm", "LM")):
+        try:
+            stars[label] = float(ctx.obs(key).values.iloc[-1])
+        except MissingInput:
+            pass
+    try:
+        stars["SEP 长期点 − 2"] = float(ctx.obs("sep_lr").values.iloc[-1]) - 2.0
+    except MissingInput:
+        pass
+    rows: list[list[object]] = []
+    for label, s in reals.items():
+        value = float(ffm - core) if s is None else float(s.iloc[-1])
+        rows.append([label, round(value, 2), *[round(value - r, 2) for r in stars.values()]])
+    return Decomposition(
+        "rstar_range", "实际利率 − r*（跨口径区间）", ["实际利率口径", "当前", *stars], rows,
+        note=(f"r* 各估计相差约 {max(stars.values()) - min(stars.values()):.2f}pp，" if stars else "")
+        + "所以只报区间，不报分位（C 级）。"
+        + "；".join(f"{k} = {v:.2f}" for k, v in stars.items()),
+    )
+
+
+def tips_windows(ctx: Context) -> Decomposition:
+    """The window effect behind the chart's 'P99.75': same real yield, different histories."""
+    rows: list[list[object]] = []
+    now = float(ctx.obs("tips10").values.iloc[-1])
+    for label, key, monthly in (
+        ("DFII10（2003 起）", "tips10", True),
+        ("GSW TIPS 曲线（1999 起）", "gsw_tips10", True),
+    ):
+        try:
+            s = ctx.obs(key).monthly("mean").values if monthly else ctx.obs(key).values
+        except MissingInput:
+            continue
+        hist = s.iloc[:-1]
+        cur = float(s.iloc[-1])
+        rows.append([label, round(cur, 2), hist.index[0].date().isoformat(),
+                     round(midrank_percentile(hist.to_numpy(), cur))])
+    proxy = combine(ctx.obs("dgs10").monthly("mean"), ctx.obs("exp10"), lambda a, b: a - b).values
+    rows.append(["10Y 名义 − 克利夫兰预期（1982 起）", round(float(proxy.iloc[-1]), 2),
+                 proxy.index[0].date().isoformat(),
+                 round(midrank_percentile(proxy.iloc[:-1].to_numpy(), float(proxy.iloc[-1])))])
+    return Decomposition(
+        "tips_windows", "10Y 实际利率：同一水平在不同历史里的分位（窗口效应）",
+        ["口径", "当前（月均）", "样本起点", "分位"], rows,
+        note=f"最新日度 DFII10 = {now:.2f}%。2003 年以来的样本恰好是低利率时代，"
+        "所以 TIPS 的高分位主要是窗口造成的；相对 r* 的缺口另见 rstar_range。",
+    )
+
+
+def gold_attribution(ctx: Context) -> Decomposition:
+    """Weekly gold move split into real-yield, dollar and residual parts with betas frozen on
+    2016–2021 (the last stable regime), year to date and from the 52-week high."""
+    gld, tips, usd = ctx.obs("gld"), ctx.obs("tips10"), ctx.obs("usd")
+    weekly = pd.concat(
+        [np.log(gld.values).resample("W-FRI").last(),
+         tips.values.resample("W-FRI").last(),
+         np.log(usd.values).resample("W-FRI").last()], axis=1).dropna()
+    weekly.columns = ["g", "r", "d"]
+    ch = weekly.diff().dropna()
+    fit = ch[(ch.index >= "2016-01-01") & (ch.index <= "2021-12-31")]
+    x = np.column_stack([np.ones(len(fit)), fit["r"], fit["d"]])
+    beta = np.linalg.lstsq(x, fit["g"].to_numpy(), rcond=None)[0]
+    rows: list[list[object]] = []
+    year_start = weekly[weekly.index < pd.Timestamp(year=ctx.asof.year, month=1, day=1)].index[-1]
+    last_year = weekly[weekly.index > weekly.index[-1] - pd.Timedelta(days=365)]
+    peak = last_year["g"].idxmax()
+    for label, start in (("年初以来", year_start), ("52 周高点以来", peak)):
+        a, b = weekly.loc[start], weekly.iloc[-1]
+        dg, dr, dd = (b - a)["g"] * 100, (b - a)["r"], (b - a)["d"]
+        ry, dol = beta[1] * dr * 100, beta[2] * dd * 100
+        rows.append([f"{label}（{start.date()} → {weekly.index[-1].date()}）",
+                     *(round(float(x), n) for x, n in ((dg, 1), (dr, 2), (ry, 1), (dol, 1), (dg - ry - dol, 1)))])
+    return Decomposition(
+        "gold_attrib", "金价变动归因（冻结 2016–21 年周度 β）",
+        ["区间", "GLD（对数点）", "ΔTIPS（pp）", "实际利率部分", "美元部分", "残差"], rows,
+        note=f"β：实际利率 {beta[1]:.3f}（每 1pp 的对数收益），美元弹性 {beta[2]:.2f}。"
+        "β 取哪段样本是归因差异的最大来源；2022 年后的滚动 β 会给出小得多的利率部分。",
+    )
+
+
+FACTOR_SET = FactorSet(
+    inputs=INPUTS,
+    factors=FACTORS,
+    checks=CHECKS,
+    alerts=ALERTS,
+    decompositions=(tips_windows, rstar_range, dkw_decomposition, gold_attribution),
+    pillars=PILLARS,
+    loaders=LOADERS,
+)

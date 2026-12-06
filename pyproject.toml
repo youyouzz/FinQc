@@ -8,6 +8,7 @@ dependencies = [
   "requests>=2.32",
   "six>=1.16",  # tushare imports six without declaring it
   "trademaster",
+  "xlrd>=2.0.2",
 ]
 
 [tool.uv.sources]
@@ -33,5 +34,5 @@ extend-exclude = ["skills"]
 exclude = ["^skills/"]
 
 [[tool.mypy.overrides]]
-module = ["pyarrow", "pyarrow.*", "tushare", "tushare.*"]
+module = ["pyarrow", "pyarrow.*", "tushare", "tushare.*", "lxml", "lxml.*"]
 ignore_missing_imports = true

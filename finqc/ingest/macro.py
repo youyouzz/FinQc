@@ -17,6 +17,14 @@ Sources and series:
   H00300 (CSI 300 total return), 000922, H00922 (CSI Dividend total return). Total-return
   indices carry no PE, so ``pe`` stays null for them.
 - ``eastmoney``: ``treasury_yields`` with columns ``cn2y``, ``cn10y``, ``us10y`` (percent).
+- Macro position map (``finqc.features.macro_position_us``): more FRED series, plus
+  ``dkw`` (Fed Board D'Amico–Kim–Wei TIPS decomposition, ``updates``), ``gsw`` (Fed Board
+  Gürkaynak–Sack–Wright TIPS curve, ``tips``), ``hlw`` (NY Fed Holston–Laubach–Williams r*,
+  ``estimates``), ``lm`` (Richmond Fed Lubik–Matthes r*, ``estimates``), ``shiller`` (Shiller
+  ``ie_data``: price, earnings, CPI, CAPE; read with ``xlrd``) and ``worldbank``
+  (Pink Sheet monthly averages, ``cmo``: gold, Brent, copper). Model outputs (DKW, HLW, LM) are
+  re-estimated without official archives, so storing every fetch is the only record of what
+  they said at the time. China / Hong Kong sources live in ``finqc.ingest.macro_cnhk``.
 
 Network: domestic hosts are reliable only on a direct connection and FRED needs the system
 proxy, so run with ``NO_PROXY=eastmoney.com,csindex.com.cn,localhost,127.0.0.1`` (the jobs
@@ -37,8 +45,10 @@ import hashlib
 import io
 import json
 import math
+import re
 import sys
 import time
+import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -51,6 +61,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
+from lxml import etree
 
 ROOT = Path("data/macro")
 STAMP = "%Y%m%dT%H%M%SZ"
@@ -73,6 +84,37 @@ EASTMONEY_PAGE_SIZE = 500
 EASTMONEY_PAUSE = (
     0.5  # seconds between pages: Eastmoney blocks rapid consecutive requests
 )
+DKW_URL = "https://www.federalreserve.gov/econres/notes/feds-notes/DKW_updates.csv"
+GSW_URL = "https://www.federalreserve.gov/data/yield-curve-tables/feds200805.csv"
+HLW_URL = (
+    "https://www.newyorkfed.org/medialibrary/media/research/economists/williams/data/"
+    "Holston_Laubach_Williams_current_estimates.xlsx"
+)
+LM_URL = (
+    "https://www.richmondfed.org/-/media/RichmondFedOrg/research/economists/bios/data/"
+    "lubik_matthes_natural_rate_interest.xlsx"
+)
+SHILLER_PAGE = "https://shillerdata.com/"
+WORLDBANK_PAGE = "https://www.worldbank.org/en/research/commodity-markets"
+#: DKW columns kept (10-year horizon and the 5y5y forward): file name -> stored name.
+DKW_COLUMNS = {
+    "exp.real.short.rate.10": "rshort10",
+    "real.term.prem.10": "rtp10",
+    "tips.liq.prem.10": "liq10",
+    "exp.inflation.10": "expinf10",
+    "inflation.risk.prem.10": "irp10",
+    "nominal.yield.raw.10": "nominal10",
+    "ic.raw.10": "ic10",
+    "exp.real.short.rate.5f5": "rshort5f5",
+    "real.term.prem.5f5": "rtp5f5",
+    "tips.liq.prem.5f5": "liq5f5",
+}
+#: GSW TIPS curve columns: par real yield and par breakeven at 10 years, 5y5y forward real.
+GSW_COLUMNS = {"TIPSPY10": "tips10", "BKEVENPY10": "bkeven10", "TIPS5F5": "tips5f5"}
+WORLDBANK_LABELS = {"gold": "Gold", "brent": "Crude oil, Brent", "copper": "Copper"}
+XLSX_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+XLSX_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+EXCEL_EPOCH = pd.Timestamp("1899-12-30")
 
 
 class MacroError(RuntimeError):
@@ -222,6 +264,226 @@ def fetch_eastmoney(series: str) -> Fetched:
     return f"{EASTMONEY_URL}?{urlencode(base)}", eastmoney_frame(rows)
 
 
+def xlsx_grid(content: bytes, sheet: str) -> dict[int, dict[str, str]]:
+    """Cell text of one worksheet of an .xlsx file: {row number: {column letters: text}}.
+
+    A small reader on the standard library and lxml, so the project needs no Excel package."""
+    with zipfile.ZipFile(io.BytesIO(content)) as z:
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            root = etree.fromstring(z.read("xl/sharedStrings.xml"))
+            shared = ["".join(si.itertext()) for si in root.findall("m:si", XLSX_NS)]
+        book = etree.fromstring(z.read("xl/workbook.xml"))
+        rels = etree.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        sheets = book.find("m:sheets", XLSX_NS)
+        rid = next(
+            (s.get(XLSX_REL) for s in (sheets if sheets is not None else []) if s.get("name") == sheet),
+            None,
+        )
+        if rid is None:
+            raise MacroError(f"no worksheet named {sheet!r}")
+        target = next(r.get("Target") for r in rels if r.get("Id") == rid)
+        path = "xl/" + str(target).removeprefix("/xl/").removeprefix("/")
+        grid: dict[int, dict[str, str]] = {}
+        for row in etree.fromstring(z.read(path)).iter(f"{{{XLSX_NS['m']}}}row"):
+            for cell in row.findall("m:c", XLSX_NS):
+                value = cell.find("m:v", XLSX_NS)
+                if value is None or value.text is None:
+                    continue
+                ref = str(cell.get("r"))
+                letters = ref.rstrip("0123456789")
+                text = shared[int(value.text)] if cell.get("t") == "s" else value.text
+                grid.setdefault(int(ref[len(letters):]), {})[letters] = text
+    return grid
+
+
+def _number(text: str | None) -> float:
+    try:
+        return float(text) if text not in (None, "", "NA", "ND") else math.nan
+    except ValueError:
+        return math.nan
+
+
+def _excel_date(text: str) -> date:
+    return (EXCEL_EPOCH + pd.Timedelta(days=float(text))).date()
+
+
+def _finish(frame: pd.DataFrame) -> pd.DataFrame:
+    value_columns = [c for c in frame.columns if c != "date"]
+    frame = frame.dropna(subset=value_columns, how="all")
+    frame = frame.drop_duplicates("date", keep="last").sort_values("date")
+    return frame.reset_index(drop=True)
+
+
+def parse_fedboard_csv(text: str, columns: dict[str, str]) -> pd.DataFrame:
+    """Fed Board staff CSVs (DKW, GSW): preamble lines, then a header row starting with date."""
+    lines = text.splitlines()
+    start = next(
+        (i for i, line in enumerate(lines) if line.strip('"').lower().startswith("date,")
+         or line.lower().startswith('"date",')),
+        None,
+    )
+    if start is None:
+        raise MacroError("no date header in the Fed Board file")
+    frame = pd.read_csv(io.StringIO("\n".join(lines[start:])), na_values=["NA", "", "."])
+    frame.columns = [str(c).strip().strip('"') for c in frame.columns]
+    first = frame.columns[0]
+    missing = [c for c in columns if c not in frame.columns]
+    if missing:
+        raise MacroError(f"Fed Board file lacks columns {missing}")
+    out = pd.DataFrame({"date": pd.to_datetime(frame[first], errors="coerce").dt.date})
+    for raw, name in columns.items():
+        out[name] = pd.to_numeric(frame[raw], errors="coerce")
+    out = out.dropna(subset=["date"])
+    return _finish(out)
+
+
+def parse_hlw(content: bytes) -> pd.DataFrame:
+    """HLW workbook, sheet 'HLW Estimates': quarter start (Excel serial) and US r* (column K)."""
+    grid = xlsx_grid(content, "HLW Estimates")
+    rows = [
+        (_excel_date(cells["A"]), _number(cells.get("K")))
+        for cells in grid.values()
+        if re.fullmatch(r"\d+(\.0+)?", cells.get("A", ""))
+    ]
+    return _finish(pd.DataFrame(rows, columns=["date", "rstar"]))
+
+
+def parse_lm(content: bytes) -> pd.DataFrame:
+    """Lubik–Matthes workbook: quarter END date (Excel serial), lower bound, median, upper bound.
+
+    Dates are moved to the quarter's first day to match FRED and HLW quarterly dating."""
+    grid = xlsx_grid(content, "LM_RealRate")
+    rows = []
+    for cells in grid.values():
+        if not re.fullmatch(r"\d+(\.0+)?", cells.get("A", "")):
+            continue
+        end = pd.Timestamp(_excel_date(cells["A"]))
+        start = (end - pd.offsets.QuarterBegin(startingMonth=1)).date() if end.day != 1 else end.date()
+        rows.append((start, _number(cells.get("C")), _number(cells.get("B")), _number(cells.get("D"))))
+    return _finish(pd.DataFrame(rows, columns=["date", "rstar", "lower", "upper"]))
+
+
+def parse_worldbank(content: bytes) -> pd.DataFrame:
+    """World Bank Pink Sheet 'Monthly Prices': rows '1960M01' etc.; nominal US$ averages."""
+    grid = xlsx_grid(content, "Monthly Prices")
+    header = next(
+        (r for r, cells in sorted(grid.items())
+         if any(v.strip() == WORLDBANK_LABELS["gold"] for v in cells.values())),
+        None,
+    )
+    if header is None:
+        raise MacroError("no Gold column in the Pink Sheet")
+    where = {
+        name: next(k for k, v in grid[header].items() if v.strip() == label)
+        for name, label in WORLDBANK_LABELS.items()
+    }
+    rows = []
+    for cells in grid.values():
+        key = cells.get("A", "")
+        if re.fullmatch(r"\d{4}M\d{2}", key):
+            day = date(int(key[:4]), int(key[5:]), 1)
+            rows.append([day] + [_number(cells.get(col)) for col in where.values()])
+    return _finish(pd.DataFrame(rows, columns=["date", *where]))
+
+
+def parse_shiller_rows(rows: Sequence[Sequence[object]]) -> pd.DataFrame:
+    """Rows of Shiller's 'Data' sheet: fractional date (1871.01), price, dividend, earnings,
+    CPI, ..., CAPE in column M (index 12)."""
+    out = []
+    for row in rows:
+        try:
+            stamp = float(row[0])  # type: ignore[arg-type]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if math.isnan(stamp):
+            continue
+        year = int(stamp)
+        month = round((stamp - year) * 100)
+        if not 1 <= month <= 12:
+            continue
+        values = [_number(str(row[i])) if i < len(row) else math.nan for i in (1, 3, 4, 12)]
+        out.append([date(year, month, 1), *values])
+    return _finish(pd.DataFrame(out, columns=["date", "price", "earnings", "cpi", "cape"]))
+
+
+def fetch_dkw(series: str) -> Fetched:
+    if series != "updates":
+        raise MacroError(f"unknown dkw series: {series}")
+    response = http_get(DKW_URL, browser=False)
+    return DKW_URL, parse_fedboard_csv(response.text, DKW_COLUMNS)
+
+
+def fetch_gsw(series: str) -> Fetched:
+    if series != "tips":
+        raise MacroError(f"unknown gsw series: {series}")
+    response = http_get(GSW_URL, browser=False)
+    return GSW_URL, parse_fedboard_csv(response.text, GSW_COLUMNS)
+
+
+def fetch_hlw(series: str) -> Fetched:
+    if series != "estimates":
+        raise MacroError(f"unknown hlw series: {series}")
+    return HLW_URL, parse_hlw(http_get(HLW_URL).content)
+
+
+def fetch_lm(series: str) -> Fetched:
+    if series != "estimates":
+        raise MacroError(f"unknown lm series: {series}")
+    return LM_URL, parse_lm(http_get(LM_URL).content)
+
+
+def fetch_worldbank(series: str) -> Fetched:
+    if series != "cmo":
+        raise MacroError(f"unknown worldbank series: {series}")
+    page = http_get(WORLDBANK_PAGE).text
+    match = re.search(r"https://[^\"']*CMO-Historical-Data-Monthly\.xlsx", page)
+    if match is None:
+        raise MacroError("no Pink Sheet link on the World Bank page")
+    return match.group(0), parse_worldbank(http_get(match.group(0)).content)
+
+
+def fetch_shiller(series: str) -> Fetched:
+    """Shiller's ie_data.xls; its URL changes with every update, so read it from the home page."""
+    if series != "ie_data":
+        raise MacroError(f"unknown shiller series: {series}")
+    try:
+        import xlrd  # type: ignore[import-untyped]  # optional: legacy .xls reader
+    except ImportError as error:
+        raise MacroError(
+            "Shiller's file is legacy .xls; install the optional xlrd package (uv add xlrd)"
+        ) from error
+    page = http_get(SHILLER_PAGE).text
+    match = re.search(r"//img1\.wsimg\.com/[^\"' >]*ie_data\.xls[^\"' >]*", page)
+    if match is None:
+        raise MacroError("no ie_data.xls link on shillerdata.com")
+    url = "https:" + match.group(0)
+    book = xlrd.open_workbook(file_contents=http_get(url).content)
+    sheet = book.sheet_by_name("Data")
+    rows = [sheet.row_values(r) for r in range(sheet.nrows)]
+    return url, parse_shiller_rows(rows)
+
+
+#: FRED series of the macro position map (finqc.features.macro_position_us); see that module
+#: for what each is used for and its publication rule.
+POSITION_FRED = (
+    # rates, policy, curve
+    "DGS10", "DGS2", "DGS3MO", "DGS1MO", "DFII10", "T5YIFR",
+    "DFF", "DFEDTARU", "DFEDTARL", "DFEDTAR", "FEDFUNDS", "GS10", "THREEFYTP10",
+    "FEDTARMDLR", "EXPINF1YR", "EXPINF10YR", "REAINTRATREARAT10Y",
+    # inflation
+    "CPIAUCSL", "CPILFESL", "PCEPILFE", "MICH",
+    # growth and labour
+    "PAYEMS", "SAHMREALTIME", "ICSA", "CFNAIMA3", "INDPRO",
+    # credit, stress, volatility
+    "BAA10Y", "BAA", "VXVCLS", "GVZCLS", "NFCI",
+    # dollar, liquidity, funding
+    "DTWEXBGS", "DEXJPUS", "SOFR", "IORB", "WALCL", "WTREGEN", "RRPONTSYD",
+    # commodities
+    "DCOILBRENTEU",
+)
+
+
 @dataclass(frozen=True)
 class Source:
     columns: tuple[str, ...]
@@ -230,7 +492,18 @@ class Source:
 
 
 SOURCES: dict[str, Source] = {
-    "fred": Source(("value",), ("VIXCLS", "BAMLH0A0HYM2", "T10Y3M"), fetch_fred),
+    "fred": Source(
+        ("value",),
+        ("VIXCLS", "BAMLH0A0HYM2", "T10Y3M")
+        + tuple(s for s in POSITION_FRED if s not in ("VIXCLS", "BAMLH0A0HYM2", "T10Y3M")),
+        fetch_fred,
+    ),
+    "dkw": Source(tuple(DKW_COLUMNS.values()), ("updates",), fetch_dkw),
+    "gsw": Source(tuple(GSW_COLUMNS.values()), ("tips",), fetch_gsw),
+    "hlw": Source(("rstar",), ("estimates",), fetch_hlw),
+    "lm": Source(("rstar", "lower", "upper"), ("estimates",), fetch_lm),
+    "shiller": Source(("price", "earnings", "cpi", "cape"), ("ie_data",), fetch_shiller),
+    "worldbank": Source(tuple(WORLDBANK_LABELS), ("cmo",), fetch_worldbank),
     "csindex": Source(
         ("close", "pe"), ("000300", "H00300", "000922", "H00922"), fetch_csindex
     ),
@@ -238,6 +511,35 @@ SOURCES: dict[str, Source] = {
         ("cn2y", "cn10y", "us10y"), ("treasury_yields",), fetch_eastmoney
     ),
 }
+
+
+
+#: What a plain `python -m finqc.ingest.macro` (the daily job) fetches: the original sources and
+#: series only. The macro position map's inputs are fetched on demand by
+#: `python -m finqc.research.macro_position --fetch`, or here with explicit `--source`.
+DAILY: dict[str, tuple[str, ...] | None] = {
+    "fred": ("VIXCLS", "BAMLH0A0HYM2", "T10Y3M"),
+    "csindex": None,
+    "eastmoney": None,
+}
+
+
+def _register_cnhk() -> None:
+    """Add the China / Hong Kong sources of the macro position map (kept in their own module).
+
+    A broken optional module must not take the daily download down with it."""
+    try:
+        from finqc.ingest import macro_cnhk
+    except Exception as error:  # noqa: BLE001
+        print(f"macro: China/HK sources unavailable: {error}", file=sys.stderr)
+        return
+    for name, (columns, series, fetch) in macro_cnhk.SOURCES.items():
+        if name in SOURCES:
+            raise MacroError(f"duplicate macro source {name!r}")
+        SOURCES[name] = Source(columns, series, fetch)
+
+
+_register_cnhk()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -370,17 +672,27 @@ def run(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--source", nargs="+", choices=sorted(SOURCES), default=list(SOURCES)
+        "--source", nargs="+", choices=sorted(SOURCES),
+        help="default: the daily set " + ", ".join(DAILY),
     )
     parser.add_argument("--series", nargs="+", help="only these series names")
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
+    if not args.source:
+        results = [
+            r for source, names in DAILY.items()
+            for r in run(args.root, [source], names)
+        ]
+        return _report(results)
     if args.series:
         known = {name for s in args.source for name in SOURCES[s].series}
         unknown = sorted(set(args.series) - known)
         if unknown:
             parser.error(f"unknown series for the selected sources: {unknown}")
-    results = run(args.root, args.source, args.series)
+    return _report(run(args.root, args.source, args.series))
+
+
+def _report(results: list[dict[str, Any]]) -> int:
     for result in results:
         print(json.dumps(result, ensure_ascii=False))
     failed = [r for r in results if not r["ok"]]
