@@ -1,6 +1,6 @@
 # QuantConnect MCP：Cursor 云端用法
 
-这份说明按「只在 QuantConnect 云端回测、用浏览器看图、在 Cursor 里跟 Agent 说话」来写。官方原文副本在 `official/`，下载自 2026-11-14。
+这份说明按「只在 QuantConnect 云端回测、用浏览器看图、在 Cursor 里跟 Agent 说话」来写。官方原文见文末「来源」，核对日期 2026-11-14。
 
 调研来自三路检索：[官方文档](5b2ad0fd-b474-4548-a208-8b7c7d997296)、[GitHub 仓库](2be3f3cc-814c-4e3a-9c87-d2a9db4b7e83)、[社区用法](b378b666-0a0b-4553-a7c6-b73333afff36)。
 
@@ -90,7 +90,7 @@ Docker 只在 Deployment Target 设成本地时才要用。这条路径不装 Do
 
 ## 官方工具（48 个）
 
-全文在 `official/documentation/08 MCP Server/01 Key Concepts/04 Tools.html`。下面是分组，描述以该文件为准。
+全文在官方文档仓库 [QuantConnect/Documentation](https://github.com/QuantConnect/Documentation) 的 `08 MCP Server/01 Key Concepts/04 Tools.html`（核对时为 `22c9609c`，2026-11-13）。下面是分组，描述以该文件为准。
 
 | 分组 | 工具 |
 | --- | --- |
@@ -110,7 +110,7 @@ Claude Code 文档的示例 `CLAUDE.md` 提到 `read_compile`。Key Concepts 的
 
 ## 开源仓库：哪一个还能用
 
-官方仓库 https://github.com/QuantConnect/mcp-server 在 2026-10-26 被换成只有 README 和 LICENSE 的仓库。README 写明远程端点是首选，没有可安装的服务器。检索时约 80 star、32 fork，Apache-2.0，文档站指向 Key Concepts。副本在 `official/mcp-server/README.md`。
+官方仓库 https://github.com/QuantConnect/mcp-server 在 2026-10-26 被换成只有 README 和 LICENSE 的仓库。README 写明远程端点是首选，没有可安装的服务器。检索时约 80 star、32 fork，Apache-2.0，文档站指向 Key Concepts。
 
 不要再按 2025 年的文章去 `docker pull quantconnect/mcp-server`。Docker Hub 上的旧镜像还在，那是本地 stdio 进程，要用 User Id 和 API Token，工具集和现在的远程服务器不是同一份。Cursor 上那些 output schema 报错（[#47](https://github.com/QuantConnect/mcp-server/issues/47) 等）大多是这个旧服务器留下的。
 
@@ -132,14 +132,14 @@ Claude Code 文档的示例 `CLAUDE.md` 提到 `read_compile`。Key Concepts 的
 - [#49](https://github.com/QuantConnect/mcp-server/issues/49) 希望回测结果变成 MCP resource，避免整份 JSON 灌进上下文。仍开放。远程工具列表里仍然没有图表工具。
 - [#58](https://github.com/QuantConnect/mcp-server/issues/58) 是插件自带的 MCP 把 `extraData` 塞进响应，严格客户端校验失败。和远程 URL 不是同一个服务器。有人用未写入文档的设置 `quantConnect.mcp.mcpOnly: true` 绕过。不装插件就碰不到。
 
-## 本地副本
+## 来源
 
-| 路径 | 来源 |
+| 内容 | 来源 |
 | --- | --- |
-| `official/mcp-server/README.md` | https://github.com/QuantConnect/mcp-server `master` |
-| `official/documentation/08 MCP Server/` | https://github.com/QuantConnect/Documentation `22c9609c`（2026-11-13） |
+| 官方 MCP 仓库 README | https://github.com/QuantConnect/mcp-server `master` |
+| 官方文档 MCP 章节源文件 | https://github.com/QuantConnect/Documentation `22c9609c`（2026-11-13），目录 `08 MCP Server/` |
 
-Documentation 仓库该目录是 Apache-2.0。网页渲染版仍以 quantconnect.com 为准；这份副本是同一天的 `master` 源文件。Cursor 入门源文件里的端点已经是 `https://www.quantconnect.com/api/v2/mcp`，不是旧的 `localhost:3001`。
+网页渲染版以 quantconnect.com 为准。核对时 Cursor 入门源文件里的端点已经是 `https://www.quantconnect.com/api/v2/mcp`，不是旧的 `localhost:3001`。
 
 在线文档：
 

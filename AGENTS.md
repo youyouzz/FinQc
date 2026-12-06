@@ -1,6 +1,6 @@
 # FinQc Agent Guide
 
-FinQc 是私有研究系统：A 股、港股、美股日频数据下载到本地，在其上构建指标、因子、模型、策略、风控、研究评估与 AI。TradeMaster 只作为执行引擎。QuantConnect 预留，暂不启用。
+FinQc 是私有研究系统：A 股、港股、美股日频数据下载到本地，在其上构建指标、因子、模型、策略、风控、研究评估与 AI。TradeMaster 只作为执行引擎。QuantConnect 暂不使用，调研见 `docs/quantconnect-mcp/README.md`。
 
 ## 总原则
 
@@ -26,7 +26,6 @@ FinQc 是私有研究系统：A 股、港股、美股日频数据下载到本地
 | `jobs/` | 定时任务：`daily.sh`（增量下载 → 质量检查 → 清洗）。 |
 | `notebooks/` | 临时探索，不被任何代码 import。 |
 | `ledger/` | 实验、预测、简报记录，只追加，见 `ledger/README.md`。 |
-| `qc/` | QuantConnect（预留），见 `qc/README.md`。 |
 | `docs/` | 调研与设计文档。 |
 | `data/` | 本地数据（不进 git），见下方数据规则。 |
 | `TradeMaster/` | 引擎 submodule（fork 的 `finqc` 分支）。进入该目录工作时遵守 `TradeMaster/AGENTS.md`。 |
