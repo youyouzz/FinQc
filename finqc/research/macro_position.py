@@ -1,12 +1,12 @@
 """Macro position report: where each part of the macro picture stands, on demand.
 
-    python -m finqc.research.macro_position                          # as of today, US + CN/HK
+    python -m finqc.research.macro_position                          # as of today, all regions
     python -m finqc.research.macro_position --asof 2026-12-05 --fetch
     python -m finqc.research.macro_position --regions us --out /tmp/mp
 
-Reads the factor sets in `finqc.features.macro_position_us` and `..._cnhk`, ranks every factor
-against its own month-end history in three windows (full / since 1990 / last 10 years), and
-writes `<out>/<asof>.md` and `<asof>.json` (default `data/reports/macro_position/`).
+Reads the factor sets in `finqc.features.macro_position_us`, `..._cnhk` and `..._intl`, ranks
+every factor against its own month-end history in three windows (full / since 1990 / last 10
+years), and writes `<out>/<asof>.md` and `<asof>.json` (default `data/reports/macro_position/`).
 
 The report is descriptive. It has no total score and no cross-pillar number, by design: the
 research behind it (docs/macro-position.md) found that composites and analogs do not predict.
@@ -15,7 +15,8 @@ Rules (docs/macro-position/audit_design.md §A.2):
 - pillar label: per window, the median of members' signed scores (percentile − 50) × direction;
   all windows ≥ +20 → high word, all ≤ −20 → low word; extreme members (E ≥ 40) on both sides →
   "分歧"; otherwise "中性". Grade-C (model, no vintages) and stale members never vote.
-- checklist panels only count extreme members; nothing is summed across them.
+- checklist panels only count extreme members (headline factors, as in the extremes list);
+  nothing is summed across them.
 - the extremes list holds A/B readings extreme in every window (E ≥ 40), with "since" and the
   number of earlier episodes at least as extreme.
 - `--fetch` downloads the inputs first (`finqc.ingest.macro`), archiving a new vintage only when
@@ -50,11 +51,14 @@ from finqc.features.macro_position import (
     read_factor,
 )
 
-VERSION = "macro_position_report@1"
+#: @2 (2026-12-10): the US `pol` block is a checklist panel, no longer a pillar; panels leave out
+#: non-headline factors as the extremes list does; intl region.
+VERSION = "macro_position_report@2"
 #: Region -> module holding its FACTOR_SET (imported only when the region is asked for).
 REGION_MODULES = {
     "us": "finqc.features.macro_position_us",
     "cnhk": "finqc.features.macro_position_cnhk",
+    "intl": "finqc.features.macro_position_intl",
 }
 REGIONS: dict[str, FactorSet] = {}
 
@@ -65,7 +69,10 @@ def region(name: str) -> FactorSet:
             raise KeyError(f"unknown region {name!r}; choose from {sorted(REGION_MODULES)}")
         REGIONS[name] = importlib.import_module(REGION_MODULES[name]).FACTOR_SET
     return REGIONS[name]
-REGION_NAMES = {"us": "美国", "cn": "中国", "hk": "香港", "cnhk": "中国 / 香港"}
+REGION_NAMES = {
+    "us": "美国", "cn": "中国", "hk": "香港", "cnhk": "中国 / 香港",
+    "intl": "欧元区 / 日本 / 英国", "ea": "欧元区", "jp": "日本", "uk": "英国", "xc": "跨国",
+}
 OUT = pit.DATA / "reports" / "macro_position"
 
 LABEL_THRESHOLD = 20.0  # median signed score for a pillar label
@@ -223,7 +230,10 @@ def freshness(ctx: Context) -> dict[str, Any]:
     }
 
 
-def build(asof: object, regions: Sequence[str] = ("us", "cnhk"), root: Path = pit.DATA) -> Report:
+DEFAULT_REGIONS = ("us", "cnhk", "intl")
+
+
+def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = pit.DATA) -> Report:
     """Compute every factor and assemble the report as of `asof`."""
     fs = merge([region(r) for r in regions])
     ctx = Context(fs.inputs, asof, root=root, loaders=fs.loaders)
@@ -246,7 +256,8 @@ def build(asof: object, regions: Sequence[str] = ("us", "cnhk"), root: Path = pi
         elif p.kind == "checklist":
             usable = [r for r in members if not r.missing and r.grade != "C" and not r.short
                       and r.factor.id not in hindsight]
-            ext = [f"{r.factor.label}（{tier(r)}）" for r in usable if r.extremity >= EXTREME]
+            ext = [f"{r.factor.label}（{tier(r)}）" for r in usable
+                   if r.extremity >= EXTREME and r.factor.headline]
             panels.append(Panel(code, p.name, p.region, len(usable), ext))
         else:
             for r in members:
@@ -542,7 +553,7 @@ def fetch(regions: Sequence[str], root: Path = pit.DATA) -> list[dict[str, Any]]
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--asof", default=date.today().isoformat(), help="YYYY-MM-DD")
-    parser.add_argument("--regions", default="us,cnhk",
+    parser.add_argument("--regions", default=",".join(DEFAULT_REGIONS),
                         help="comma list of: " + ",".join(REGION_MODULES))
     parser.add_argument("--fetch", action="store_true", help="download inputs first")
     parser.add_argument("--root", type=Path, default=pit.DATA)

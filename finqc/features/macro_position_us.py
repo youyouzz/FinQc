@@ -1,8 +1,17 @@
 """US, dollar, commodity and gold factors of the macro position map.
 
-Pillars follow docs/macro-position/audit_design.md §A.2: five summarisable US pillars (`pol`,
-`inf`, `gro`, `cred`, `val`) and two checklist panels (`liq`, `cmd`). `ev` holds the readings
+Pillars follow docs/macro-position/audit_design.md §A.2: four summarisable US pillars (`inf`,
+`gro`, `cred`, `val`) and three checklist panels (`pol`, `liq`, `cmd`). `ev` holds the readings
 that passed a preregistered holdout (trend states); reports keep them apart from description.
+
+`pol` (policy and real rates) was a pillar until 2026-12-10. Its scored members do not move
+together: on month ends since 1990 the oriented 3-month changes average a Spearman correlation
+of −0.06 (−0.12 since 2012), because the market-priced path (2Y − EFFR) and the inverted curve
+(10Y − 3M) share the short rate with opposite signs (correlation of levels −0.66), and the path
+also runs against the real funds rate (−0.51). The first eigenvalue beats its null only through
+that opposition (members load with mixed signs), so by the co-movement rule
+(docs/macro-position/cnhk_probe.md D1, sign check in notebooks/macro_position_coherence.py) it
+is a checklist. Members, directions and versions are unchanged.
 
 Publication rules (calendar days after the period ends; conservative where the schedule varies):
 daily FRED market series next day; weekly claims Thursday after the week (5 days); H.4.1
@@ -333,7 +342,7 @@ FACTORS: tuple[Factor, ...] = (
 )
 
 PILLARS = {
-    "pol": Pillar("pol", "政策与实际利率", "pillar", "偏紧", "偏松"),
+    "pol": Pillar("pol", "政策与实际利率", "checklist", "偏紧", "偏松"),  # see module docstring
     "inf": Pillar("inf", "通胀", "pillar", "偏热", "偏冷"),
     "gro": Pillar("gro", "增长与就业", "pillar", "偏强", "偏弱"),
     "cred": Pillar("cred", "信用与金融压力", "pillar", "压力高", "压力低"),

@@ -31,11 +31,11 @@
 
 ### 1.1 结构
 
-**5 个可汇总支柱（美国）**：
+**5 个可汇总支柱（美国）**（2026-12-10 起 `pol` 降为清单，实际为 4 个，见 §6）：
 
 | 代码 | 支柱 | 主要成员 | 锚 |
 |---|---|---|---|
-| `pol` | 政策与实际利率 | 目标利率、实际联邦基金、2Y−EFFR、10Y TIPS 及其代理、DKW/ACM/KW 分解 | r*（HLW / LM / SEP 长期点）**只报跨模型区间** |
+| `pol` | 政策与实际利率（**现为清单**） | 目标利率、实际联邦基金、2Y−EFFR、10Y TIPS 及其代理、DKW/ACM/KW 分解 | r*（HLW / LM / SEP 长期点）**只报跨模型区间** |
 | `inf` | 通胀 | 核心 CPI/PCE（3 个月年化和同比）、5y5y、密歇根 / 克利夫兰预期 | 2% 目标 |
 | `gro` | 增长与就业 | 实时 Sahm、初请 13 周对 52 周、非农首发值、CFNAI | Sahm 0.5 |
 | `cred` | 信用与金融压力 | BAA−10Y、VIX 及期限结构、实现波动 | — |
@@ -182,7 +182,7 @@ NFCI、STLFSI4、KCFSI、OFR FSI 只作外部对照行，不计入汇总，以�
 ## 5. 需要用户决定的事
 
 1. **台账格式**：推荐 A，每周一个"预测场合"文件，内含多条陈述，同时改 `ledger/README.md` 的一行。B 是每条陈述一个文件（约 1,500 个 / 年）；C 是只在警报触发时写，有选择偏差，不推荐。
-2. **支柱集合**：5 个美国支柱 + 中国市场 / 香港资金 / 香港市场 3 个支柱 + 美元流动性 / 商品黄金 / 中国宏观 3 个清单。是否接受？
+2. **支柱集合**：4 个美国支柱（通胀、增长、信用、估值）+ 中国市场 / 香港资金 / 香港市场 3 个支柱 + 欧元区 / 日本 / 英国各一个通胀支柱；清单为美国政策与实际利率、美元流动性、商品黄金、中国宏观，以及欧日英的政策与利率、增长与市场、跨国对比。是否接受？（美国 `pol` 已于 2026-12-10 按共动规则降为清单，见 §6。）
 3. **首屏规则**：不出任何跨支柱数字；不寻常度和类比只放附录；分位只分三档。
 4. **周期清单的成员**和模板句的措辞。冻结之后改动要升版本。
 5. **送达方式**：
@@ -195,11 +195,23 @@ NFCI、STLFSI4、KCFSI、OFR FSI 只作外部对照行，不计入汇总，以�
 
 ---
 
+## 6. 国际扩展（2026-12-10）
+
+已接入欧元区（德债）、日本、英国，加一个跨国对比清单（区域名 `intl`，已加入默认区域），详见 [macro-position/intl.md](macro-position/intl.md)。要点：
+
+- **只描述。** 这三个经济体属于 M6 的样本外集合，这次没有在它们身上算收益、拟合或调阈值。
+- **结构。** 每个经济体有一个"通胀"支柱（核心通胀投票），"政策与利率"和"增长、资金与市场"两个清单；另有跨国清单和一张四大经济体政策利率对比表。
+- **"政策与利率"降为清单。** 按美国支柱的成员搭建后，成员之间不一起动（定向 3 个月变化的两两 Spearman 均值为负，−0.12 到 −0.17）：路径（2Y − 政策利率）和反向计入的曲线（10Y − 政策利率）都含政策利率，符号相反（带方向后水平相关 −0.8 到 −0.95）。
+- **美国的"政策与实际利率"同样降为清单**（用户 2026-12-10 同意；报告升为 `macro_position_report@2`）。同一检验下，美国 `pol` 的均值为 −0.06（1990 起）/ −0.12（2012 起）。第一特征值虽然超过零分布，但各成员在第一主成分上的载荷符号不一：成员是"反向"联动，不是同向。因子定义和版本都没改，读数、清单项、极端项也都不变；只是首屏少了这一个签。面板里的极端项现在和极端列表一样，排除 `headline=False` 的因子（2003 年起的 TIPS，有窗口假象）。
+- **共动检验的复查脚本**：`notebooks/macro_position_coherence.py`，对所有区块重跑 cnhk_probe D1。它新加一列 `verdict_signed`，要求第一主成分载荷同号，特征值那一条才算数。这一条是看过数据之后才加的，所以单独列一列。它只让美国 `pol` 一个支柱改变判定；其余已有支柱的判定不变：通胀、香港市场是弱支柱，增长在 2012 年起的样本里是弱支柱。
+
+---
+
 ## 文件
 
-- 调研与原型：[survey_existing.md](macro-position/survey_existing.md)、[methodology.md](macro-position/methodology.md)、[factor_inventory.md](macro-position/factor_inventory.md)、[prototype_probe.md](macro-position/prototype_probe.md)、[cnhk_probe.md](macro-position/cnhk_probe.md)
+- 调研与原型：[survey_existing.md](macro-position/survey_existing.md)、[methodology.md](macro-position/methodology.md)、[factor_inventory.md](macro-position/factor_inventory.md)、[prototype_probe.md](macro-position/prototype_probe.md)、[cnhk_probe.md](macro-position/cnhk_probe.md)、[intl.md](macro-position/intl.md)（欧元区 / 日本 / 英国）
 - 审计：[audit_probe.md](macro-position/audit_probe.md)（复现、不寻常度调和、类比与衰退结果）、[audit_design.md](macro-position/audit_design.md)（一致性、统一 v1 规格、红队、实施计划、事实抽查）
-- 脚本：`notebooks/macro_position_*.py`
+- 脚本：`notebooks/macro_position_*.py`（共动复查：`coherence`）
   - 原型：`probe`、`cnhk_probe`，以及 AKShare 辅助脚本 `cnhk_ak_fetch`（只在临时 venv 里运行）。
   - 方法论演示：`method_demo`、`neff_demo`。
   - 综述的本地检验：`alert_track`、`fci_redundancy`，参数是 FRED 下载目录。

@@ -317,10 +317,46 @@ def test_report_builds_and_serialises(tmp_path: Path, monkeypatch: pytest.Monkey
     assert rep.sentence[-1].endswith("。")
 
 
+def test_panels_leave_out_non_headline_factors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    idx = pd.bdate_range("2000-01-03", "2015-06-17")
+    rising = pd.Series(np.linspace(0.0, 10.0, len(idx)), index=idx)  # ends at its record high
+    shown = mp.Factor("t_shown", "1", "c", "shown", "", ("x",), lambda c: c.known("x"))
+    hidden = mp.Factor("t_hidden", "1", "c", "hidden", "", ("x",), lambda c: c.known("x"),
+                       headline=False)
+    fs = mp.FactorSet(
+        inputs=(), factors=(shown, hidden),
+        pillars={"c": mp.Pillar("c", "toy panel", "checklist", "high", "low", region="toy")},
+        loaders={"x": _loader(rising)},
+    )
+    monkeypatch.setitem(report.REGIONS, "toy_panel", fs)
+    rep = report.build("2015-06-17", ["toy_panel"], root=tmp_path)
+    (panel,) = rep.panels
+    assert panel.total == 2
+    assert len(panel.extreme) == 1 and panel.extreme[0].startswith("shown")
+    assert rep.extreme_ids == ["t_shown"]
+
+
 def test_merge_rejects_colliding_keys() -> None:
     fs = _toy_set(_walk(100))
     with pytest.raises(ValueError, match="duplicate factor"):
         report.merge([fs, fs])
+
+
+def test_us_factor_set_is_consistent() -> None:
+    fs = report.region("us")
+    ids = [f.id for f in fs.factors]
+    assert len(ids) == len(set(ids))
+    keys = {i.key for i in fs.inputs} | set(fs.loaders)
+    for f in fs.factors:
+        assert f.pillar in fs.pillars, f.id
+        assert set(f.inputs) <= keys, f.id
+    for item in (*fs.checks, *fs.alerts):
+        assert item.factor in ids
+    # Policy and real rates: members move against each other, so a panel, not a pillar
+    # (macro_position_report@2; notebooks/macro_position_coherence.py).
+    assert fs.pillars["pol"].kind == "checklist"
+    assert [c for c, p in fs.pillars.items() if p.kind == "pillar"] == ["inf", "gro", "cred", "val"]
+    assert report.VERSION == "macro_position_report@2"
 
 
 # ---------------------------------------------------------------------------------------------

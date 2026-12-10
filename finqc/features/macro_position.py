@@ -238,6 +238,43 @@ def kmean(*items: Known) -> Known:
     return Known(v, d)
 
 
+def drop_stale_history(
+    known: Known,
+    specs: Mapping[str, Input],
+    keys: Sequence[str],
+    period: str | None = None,
+) -> Known:
+    """Blank month-end history whose observation is older than the factor's staleness cap.
+
+    `Context.known` carries the last value forward indefinitely, which would fill gaps in the
+    history (an annual-only stretch, a discontinued series behind a newer one) with copies of
+    one old value. `specs` maps input keys to their `Input`; keys not in it are local daily
+    series. History-only inputs count too: a monthly series standing in for a daily one before
+    the daily one starts must not be blanked by the daily cap. The cap and the period-end rule
+    are those of the framework's staleness flag; the current (last) value is left for that flag
+    to judge.
+    """
+    used = [specs[k] for k in keys if k in specs]
+    local = [k for k in keys if k not in specs]
+    caps = [s.max_age for s in used] + [MAX_AGE_DAYS["D"]] * len(local)
+    periods = {s.release.period for s in used} | ({"D"} if local else set())
+    if period:
+        periods.add(period)
+        caps.append(MAX_AGE_DAYS[period])
+    end = known.d
+    if "M" in periods:
+        end = end + pd.offsets.MonthEnd(0)
+    if "Q" in periods:
+        end = end + pd.offsets.QuarterEnd(0)
+    age = (pd.Series(known.v.index, index=known.v.index) - end).dt.days
+    old = (age > max(caps, default=MAX_AGE_DAYS["D"])).to_numpy(copy=True)
+    old[-1] = False
+    v, d = known.v.copy(), known.d.copy()
+    v[old] = np.nan
+    d[old] = pd.NaT
+    return Known(v, d)
+
+
 # ---------------------------------------------------------------------------------------------
 # Observation series: transforms by observation date, before placing on the grid
 
@@ -577,7 +614,7 @@ def read_factor(factor: Factor, ctx: Context) -> Reading:
     current = float(v.iloc[-1])
     if math.isnan(current):
         return _missing(factor, ctx, "no value known at the as-of day")
-    cap, adjust = _age_rule(factor, ctx)
+    cap, adjust = _age_rule(factor, ctx, history=True)
     # History: month ends only, and only values whose observation was fresh at that time (a
     # gap in the data must not be filled by carrying one old value forward for years).
     ages = (pd.Series(v.index, index=v.index) - adjust(d)).dt.days
@@ -640,10 +677,17 @@ def _value_months_back(v: pd.Series, ctx: Context, months: int) -> float:
     return float(part.iloc[-1]) if len(part) else float("nan")
 
 
-def _age_rule(factor: Factor, ctx: Context) -> tuple[int, Callable[[pd.Series], pd.Series]]:
+def _age_rule(
+    factor: Factor, ctx: Context, history: bool = False
+) -> tuple[int, Callable[[pd.Series], pd.Series]]:
     """Staleness cap (days) for a factor's observation date, and the shift from a period's
-    first day to its end (monthly / quarterly observations are dated on their first day)."""
-    keys = [k for k in factor.inputs if not (k in ctx.inputs and ctx.inputs[k].history_only)]
+    first day to its end (monthly / quarterly observations are dated on their first day).
+
+    History-only inputs set the rule only for `history`: a monthly series standing in for a
+    daily one before the daily one starts keeps its months, while the current value is still
+    judged by the inputs in use today."""
+    keys = [k for k in factor.inputs
+            if history or not (k in ctx.inputs and ctx.inputs[k].history_only)]
     caps = [ctx.inputs[k].max_age if k in ctx.inputs else MAX_AGE_DAYS["D"] for k in keys]
     periods = {ctx.inputs[k].release.period if k in ctx.inputs else "D" for k in keys}
     if factor.period:

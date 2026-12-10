@@ -31,7 +31,6 @@ import pandas as pd
 
 from finqc.features import pit
 from finqc.features.macro_position import (
-    MAX_AGE_DAYS,
     AlertRule,
     Anchor,
     Check,
@@ -47,6 +46,7 @@ from finqc.features.macro_position import (
     Pillar,
     combine,
 )
+from finqc.features.macro_position import drop_stale_history as _drop_stale_history
 
 R = pit.Release
 D0, D1 = R("D", 0), R("D", 1)
@@ -314,32 +314,9 @@ _SPECS = {i.key: i for i in INPUTS}
 
 
 def drop_stale_history(known: Known, keys: tuple[str, ...], period: str | None = None) -> Known:
-    """Blank month-end history whose observation is older than the factor's staleness cap.
-
-    `Context.known` carries the last value forward indefinitely, which would fill gaps in the
-    history (annual-only PPI and M2 in the early 1990s, the empty 2017 of TSF growth) with
-    copies of one old value. The cap and the period-end rule are those of the framework's
-    staleness flag; the current (last) value is left for that flag to judge.
-    """
-    specs = [_SPECS[k] for k in keys if k in _SPECS and not _SPECS[k].history_only]
-    local = [k for k in keys if k not in _SPECS]
-    caps = [s.max_age for s in specs] + [MAX_AGE_DAYS["D"]] * len(local)
-    periods = {s.release.period for s in specs} | ({"D"} if local else set())
-    if period:
-        periods.add(period)
-        caps.append(MAX_AGE_DAYS[period])
-    end = known.d
-    if "M" in periods:
-        end = end + pd.offsets.MonthEnd(0)
-    if "Q" in periods:
-        end = end + pd.offsets.QuarterEnd(0)
-    age = (pd.Series(known.v.index, index=known.v.index) - end).dt.days
-    old = (age > max(caps, default=MAX_AGE_DAYS["D"])).to_numpy(copy=True)
-    old[-1] = False
-    v, d = known.v.copy(), known.d.copy()
-    v[old] = np.nan
-    d[old] = pd.NaT
-    return Known(v, d)
+    """`macro_position.drop_stale_history` with this module's inputs (gaps such as annual-only
+    PPI and M2 in the early 1990s or the empty 2017 of TSF growth stay empty)."""
+    return _drop_stale_history(known, _SPECS, keys, period)
 
 
 def F(

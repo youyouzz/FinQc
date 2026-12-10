@@ -24,7 +24,8 @@ Sources and series:
   ``ie_data``: price, earnings, CPI, CAPE; read with ``xlrd``) and ``worldbank``
   (Pink Sheet monthly averages, ``cmo``: gold, Brent, copper). Model outputs (DKW, HLW, LM) are
   re-estimated without official archives, so storing every fetch is the only record of what
-  they said at the time. China / Hong Kong sources live in ``finqc.ingest.macro_cnhk``.
+  they said at the time. China / Hong Kong sources live in ``finqc.ingest.macro_cnhk``; euro
+  area, Japan and UK sources (and the extra FRED series they read) in ``finqc.ingest.macro_intl``.
 
 Network: domestic hosts are reliable only on a direct connection and FRED needs the system
 proxy, so run with ``NO_PROXY=eastmoney.com,csindex.com.cn,localhost,127.0.0.1`` (the jobs
@@ -42,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import io
 import json
 import math
@@ -524,22 +526,28 @@ DAILY: dict[str, tuple[str, ...] | None] = {
 }
 
 
-def _register_cnhk() -> None:
-    """Add the China / Hong Kong sources of the macro position map (kept in their own module).
+def _register(module: str, label: str) -> None:
+    """Add the sources of one optional region module of the macro position map
+    (`finqc.ingest.macro_cnhk`, `..._intl`), and the FRED series it reads.
 
     A broken optional module must not take the daily download down with it."""
     try:
-        from finqc.ingest import macro_cnhk
+        mod = importlib.import_module(f"finqc.ingest.{module}")
     except Exception as error:  # noqa: BLE001
-        print(f"macro: China/HK sources unavailable: {error}", file=sys.stderr)
+        print(f"macro: {label} sources unavailable: {error}", file=sys.stderr)
         return
-    for name, (columns, series, fetch) in macro_cnhk.SOURCES.items():
+    for name, (columns, series, fetch) in mod.SOURCES.items():
         if name in SOURCES:
             raise MacroError(f"duplicate macro source {name!r}")
         SOURCES[name] = Source(columns, series, fetch)
+    extra = tuple(s for s in getattr(mod, "FRED_SERIES", ()) if s not in SOURCES["fred"].series)
+    if extra:
+        fred = SOURCES["fred"]
+        SOURCES["fred"] = Source(fred.columns, fred.series + extra, fred.fetch)
 
 
-_register_cnhk()
+_register("macro_cnhk", "China/HK")
+_register("macro_intl", "euro area / Japan / UK")
 
 
 # ---------------------------------------------------------------------------------------------
