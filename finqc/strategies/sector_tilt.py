@@ -35,7 +35,12 @@ from finqc.features.tilt_scores import (
     financial_proxy,
     gp_value_score,
 )
-from finqc.strategies.portfolio import CAP_WEIGHT, WEIGHT_STEP, cap_weights
+from finqc.strategies.portfolio import (
+    CAP_WEIGHT,
+    WEIGHT_STEP,
+    cap_weights,
+    select_universe,
+)
 
 TILT = "cap_tilt_gpv_sn50@1"
 SECTOR_LABEL = "sector_label@1"
@@ -108,16 +113,9 @@ class SectorTilt:
     fallback_groups: tuple[str, ...]
 
 
-def ranked(caps: Mapping[str, float | None]) -> list[str]:
-    """Stocks with a positive finite cap, largest first, ties by ID (`cap_weights` order)."""
-    return [
-        s
-        for _, s in sorted(
-            (-cap, s)
-            for s, cap in caps.items()
-            if cap is not None and math.isfinite(cap) and cap > 0
-        )
-    ]
+def multiplier(z: pd.Series, k: float) -> pd.Series:
+    """m = min(max(1 + k z, FLOOR), CEILING)."""
+    return (1 + k * z).clip(lower=FLOOR, upper=CEILING)
 
 
 def group_of(rank: int, sector: str | None) -> str:
@@ -185,8 +183,10 @@ def sector_tilt_table(
     sectors: Mapping[str, object],
     params: SectorTiltParams,
 ) -> pd.DataFrame:
-    """Rank, sector, group, financials flag, scores and multiplier per stock (ranked order)."""
-    order = ranked(caps)
+    """Rank, sector, group, financials flag, scores and multiplier per stock, largest cap
+    first (ties by ID, the `cap_weights` order); stocks without a positive finite cap are left
+    out."""
+    order = select_universe(caps, len(caps))
     cap = pd.Series({s: float(caps[s] or 0.0) for s in order}, dtype=float)
     rows = items.reindex(order)
     labels = {s: _label(sectors.get(s)) for s in order}
@@ -213,8 +213,7 @@ def sector_tilt_table(
         part = gp_value_score(rows.loc[members], cap.loc[members])
         score.loc[members, list(part.columns)] = part
     z = score["z"].astype(float)
-    m = (1 + params.k * z).clip(lower=FLOOR, upper=CEILING)
-    m = m.where(group.str.startswith(SCORED), 1.0)
+    m = multiplier(z, params.k).where(group.str.startswith(SCORED), 1.0)
     return pd.DataFrame(
         {
             "rank": rank,
@@ -249,44 +248,38 @@ def sector_tilted_weights(
     sector label per stock (`pit.us_sector_labels`); `equity` and `prices` (account equity and
     unadjusted closes at the decision) feed the whole-share rule, which is off without them.
     """
-    order = ranked(caps)
+    table = sector_tilt_table(caps, items, sectors, params)
+    order = list(table.index)
     reference = cap_weights({s: caps[s] for s in order}, invested)
     w0 = {s: reference.get(s, Decimal(0)) for s in order}
-    table = sector_tilt_table(caps, items, sectors, params)
     pinned = unaffordable(reference, equity, prices)
     table["pinned"] = [s in pinned for s in order]
-    groups: dict[str, str] = {
-        s: str(g) for s, g in zip(order, table["group"], strict=True)
-    }
-    mult: dict[str, float] = {
-        s: float(m) for s, m in zip(order, table["m"], strict=True)
-    }
-    size_of = {s: float(caps[s] or 0.0) for s in order}
+    table["market_cap"] = [float(caps[s] or 0.0) for s in order]
+    scored = table["group"].str.startswith(SCORED)
     weights = dict(w0)
     fallback: list[str] = []
-    for name in sorted(set(groups.values())):
-        if not name.startswith(SCORED):
+    # Groups in name order; rank order inside each, in which `allocate` breaks ties.
+    for name, free in table[scored & ~table["pinned"]].groupby("group"):
+        if (free["m"] == 1.0).all():
             continue
-        free = [s for s in order if groups[s] == name and s not in pinned]
-        if not free or all(mult[s] == 1.0 for s in free):
-            continue
-        rest = sum((w0[s] for s in free), Decimal(0))
-        sizes = {s: Decimal(size_of[s]) * Decimal(mult[s]) for s in free}
+        rest = sum((w0[s] for s in free.index), Decimal(0))
+        sizes = {
+            s: Decimal(cap) * Decimal(m)
+            for s, cap, m in zip(free.index, free["market_cap"], free["m"], strict=True)
+        }
         if rest <= 0 or sum(sizes.values(), Decimal(0)) <= 0:
-            fallback.append(name)
+            fallback.append(str(name))
             continue
-        weights.update(allocate(rest, sizes, free))
-    frozen = [s for s in order if groups[s] in FROZEN_GROUPS or s in pinned]
+        weights.update(allocate(rest, sizes, list(free.index)))
+    frozen = table.index[~scored | table["pinned"]]
     max_frozen = max((abs(weights[s] - w0[s]) for s in frozen), default=Decimal(0))
     max_sum = Decimal(0)
-    for name in set(groups.values()):
-        members = [s for s in order if groups[s] == name]
+    for members in table.groupby("group").groups.values():
         diff = abs(
             sum((weights[s] for s in members), Decimal(0))
             - sum((w0[s] for s in members), Decimal(0))
         )
         max_sum = max(max_sum, diff)
-    table["market_cap"] = [size_of[s] for s in order]
     table["cap_weight"] = [float(w0[s]) for s in order]
     table["weight"] = [float(weights[s]) for s in order]
     return SectorTilt(

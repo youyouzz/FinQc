@@ -68,6 +68,7 @@ import pyarrow.parquet as pq
 from finqc.features import pit
 from finqc.features.fundamentals import FundamentalTable
 from finqc.research.stats import cagr, cagr_difference_interval
+from finqc.research.us_equity import parse_vintage
 
 LAST_ALLOWED = pd.Timestamp("2019-12-31")  # The loop's research segment ends here.
 TRADING_DAYS = 252
@@ -638,13 +639,7 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
     names = symbols(args.clean)
     params = runs[0].summary["params"] if runs else {}
     vintage = params.get("fundamentals_vintage")
-    cutoff = (
-        datetime.strptime(vintage.removesuffix(".parquet"), "%Y%m%dT%H%M%SZ").replace(
-            tzinfo=UTC
-        )
-        if vintage
-        else None
-    )
+    cutoff = parse_vintage(vintage.removesuffix(".parquet")) if vintage else None
     availability = params.get("fundamentals_availability", pit.VENDOR)
     table = FundamentalTable(
         pit.fundamentals("us", vintage=cutoff, availability=availability)

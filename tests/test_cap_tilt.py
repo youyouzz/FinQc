@@ -55,6 +55,7 @@ from finqc.strategies.portfolio import (
 from finqc.strategies.tilt import (
     CEILING,
     FLOOR,
+    LOG_COLUMNS,
     TILT,
     TiltParams,
     parse_signals,
@@ -673,7 +674,7 @@ def test_run_records(table: FundamentalTable) -> None:
     assert path["mean_active_share"] == pytest.approx(0.25)
     assert path["mean_cap_weight_at_floor"] == pytest.approx(0.25)
     assert path["mean_cap_weight_financial_proxy"] == pytest.approx(0.5)
-    rows = tilt_rows([(date(2015, 1, 2), frame)])
+    rows = tilt_rows([(date(2015, 1, 2), frame)], LOG_COLUMNS)
     assert [r["instrument_id"] for r in rows] == ["A", "B", "C"]
     assert list(rows[0]) == us_equity.TILT_ROW_COLUMNS
 

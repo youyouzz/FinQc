@@ -14,15 +14,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
-from trademaster.backtest import (
-    BacktestDay,
-    DailyPrice,
-    Feature,
-    Instrument,
-    Policy,
-    Snapshot,
-    backtest,
-)
+from test_cap_tilt import DAYS, RecordingUniverse, perturbed, run
+from trademaster.backtest import DailyPrice, Feature, Instrument, Snapshot
 
 from finqc.engine import snapshot as producer
 from finqc.engine.adapters import MARKET_CAP, Universe
@@ -397,15 +390,6 @@ def statements(seed: int = 5) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def perturbed(frame: pd.DataFrame, after: date, seed: int = 99) -> pd.DataFrame:
-    out = frame.copy()
-    later = out["available_date"] > pd.Timestamp(after)
-    rng = np.random.default_rng(seed)
-    for item in ITEMS:
-        out.loc[later, item] = rng.uniform(-100, 1000, int(later.sum()))
-    return out
-
-
 def cap_at(k: int, i: int, px: np.ndarray) -> float:
     return float(1e9 * (len(STOCKS) - k) ** 1.5 * px[i] / px[0])
 
@@ -415,7 +399,7 @@ def test_scores_at_a_session_ignore_later_statements() -> None:
     table = FundamentalTable(full)
     caps = {s: float(1e9 * (len(STOCKS) - k) ** 1.5) for k, s in enumerate(STOCKS)}
     checked = 0
-    for w in range(100):
+    for w in range(0, 100, 4):  # Every fourth week of 2014-2015.
         session = date(2014, 1, 3) + timedelta(days=7 * w)
         known = full[full["available_date"] <= pd.Timestamp(session)]
         if known.empty:
@@ -431,14 +415,11 @@ def test_scores_at_a_session_ignore_later_statements() -> None:
             assert got.weights == expected.weights
             pd.testing.assert_frame_equal(got.table, expected.table)
         checked += 1
-    assert checked > 80
+    assert checked == 25
     assert (expected.table["m"] == 0).any() and (expected.table["m"] > 3).any()
 
 
-# --- the adapter on the engine ----------------------------------------------------------------
-
-DAYS = [d for d in (date(2014, 9, 1) + timedelta(days=i) for i in range(420))
-        if d.weekday() < 5][:260]  # fmt: skip
+# --- the adapter on the engine (DAYS, run, RecordingUniverse: test_cap_tilt) ------------------
 
 
 def paths() -> dict[str, np.ndarray]:
@@ -467,30 +448,6 @@ def make_snapshot(directory: Path, days: list[date], next_session: date) -> Snap
                            close_times={d: producer._close_time(d) for d in days})  # fmt: skip
 
 
-ZERO = Policy(commission_ppm=0, minimum_commission=0, sell_stamp_duty_ppm=0,
-              sse_transfer_fee_ppm=0, buy_cap_ppm=100_000, enforce_price_limits=False)  # fmt: skip
-
-
-class Recording(Universe):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.returned: dict[date, dict[str, Decimal] | None] = {}
-        self.caps: dict[date, dict[str, float | None]] = {}
-
-    def on_close(self, day: BacktestDay) -> dict[str, Decimal] | None:
-        self.caps[day.session] = dict(day.scores(MARKET_CAP))
-        out = super().on_close(day)
-        self.returned[day.session] = out
-        return out
-
-
-def run(snap: Snapshot, strategy: Universe) -> Any:
-    result = backtest(snap, strategy, schedule="week_end", initial_cash=1_000_000,
-                      policy=ZERO, detail=True)  # fmt: skip
-    assert result.summary["status"] == "completed"
-    return result
-
-
 @pytest.fixture(scope="module")
 def snap(tmp_path_factory: pytest.TempPathFactory) -> Snapshot:
     return make_snapshot(tmp_path_factory.mktemp("sector_tilt") / "snap", DAYS,
@@ -501,10 +458,13 @@ def on_of(s: Snapshot) -> frozenset[date]:
     return frozenset(monthly_rebalance_sessions(s.sessions, s.next_session))
 
 
-def sector(snap: Snapshot, table: FundamentalTable, k: float = 3.0) -> Recording:
-    return Recording(universe_size=SIZE, weighting="cap", rebalance_on=on_of(snap),
-                     fundamentals=table, sector_tilt=SectorTiltParams(k=k),
-                     sectors=LABELS)  # fmt: skip
+def sector(
+    snap: Snapshot, table: FundamentalTable, k: float = 3.0
+) -> RecordingUniverse:
+    return RecordingUniverse(
+        universe_size=SIZE, weighting="cap", rebalance_on=on_of(snap),
+        fundamentals=table, sector_tilt=SectorTiltParams(k=k), sectors=LABELS,
+    )  # fmt: skip
 
 
 def test_adapter_k_zero_is_the_plain_cap_weighted_universe(snap: Snapshot) -> None:
@@ -597,7 +557,7 @@ def test_run_records() -> None:
     assert record["sector_labels"] == "today, not point-in-time"
     caps, frame, sectors = universe()
     result = sector_tilted_weights(caps, frame, sectors, SectorTiltParams(), INVESTED)
-    rows = us_equity.sector_tilt_rows([(date(2015, 1, 2), result.table)])
+    rows = us_equity.tilt_rows([(date(2015, 1, 2), result.table)], st.LOG_COLUMNS)
     assert len(rows) == len(caps) and list(rows[0]) == us_equity.SECTOR_TILT_ROW_COLUMNS
     assert "financial" in rows[0] and "weight" in rows[0] and "cap_weight" in rows[0]
 

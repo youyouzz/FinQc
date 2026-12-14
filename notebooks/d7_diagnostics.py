@@ -85,10 +85,12 @@ import d2_diagnostics as d2
 from finqc.features import pit
 from finqc.features.fundamentals import FundamentalTable
 from finqc.research.stats import cagr, cagr_difference_interval
+from finqc.research.us_equity import parse_vintage
 from finqc.strategies import sector_tilt as st
 
 LAST_ALLOWED = d2.LAST_ALLOWED
 GuardError = d2.GuardError
+_pp, _pct = d2._pp, d2._pct  # Markdown numbers: signed pp, and percent.
 THRESHOLD = 0.0025  # F1, F5, F6: +0.25 pp.
 HALF = 0.5
 TOP = 5
@@ -162,8 +164,9 @@ def in_list_l(sector: object, industry: object) -> bool:
 # --- weights-only parts (G2, G3, G4) ----------------------------------------------------------
 
 
-def leg_correlations(tilts: pd.DataFrame) -> dict[str, Any]:
-    """G2: correlation of D7's target active weights with those under g only and v only."""
+def leg_correlations(tilts: pd.DataFrame, k: float) -> dict[str, Any]:
+    """G2: correlation of D7's target active weights with those under g only and v only, at
+    the run's slope `k`."""
     if not {"g", "v", "z"} <= set(tilts.columns):
         return {"note": "tilts.csv has no g / v columns (not a D7 run): skipped"}
     rows = []
@@ -172,8 +175,7 @@ def leg_correlations(tilts: pd.DataFrame) -> dict[str, Any]:
         act = {"z": d["weight"] - d["cap_weight"]}  # D7's own targets.
         for leg in ("g", "v"):  # Same rule, z replaced by one leg (pins not replayed).
             z = d[leg].astype(float).fillna(0.0)
-            m = (1 + st.DEFAULT_K * z).clip(st.FLOOR, st.CEILING)
-            size = d["market_cap"].astype(float) * m
+            size = d["market_cap"].astype(float) * st.multiplier(z, k)
             total = d["cap_weight"].groupby(d["group"]).transform("sum")
             w = total * size / size.groupby(d["group"]).transform("sum")
             act[leg] = w - d["cap_weight"]
@@ -298,7 +300,6 @@ def diagnose(
     # F1: mechanical part = sum_t n_t-1 r_ref,t compounded per trading day and annualized.
     net = active.sum(axis=1)
     mechanical = cagr((net * rr).to_numpy())
-    excess_here = cagr(rt.to_numpy()) - cagr(rr.to_numpy())
     interval = cagr_difference_interval(
         rt.to_numpy(), rr.to_numpy(), replications=2000, confidence=0.90, seed=d2.SEED
     )
@@ -323,11 +324,8 @@ def diagnose(
     over = {k: v for k, v in candidates.items() if v is not None and v > HALF}
 
     # G5
-    sym_to_id = {
-        s: i
-        for i, s in names.items()
-        if i in set(columns) | set(tilts["instrument_id"])
-    }
+    wanted = set(columns) | set(tilts["instrument_id"])
+    sym_to_id = {s: i for i, s in names.items() if i in wanted}
     watch: dict[str, Any] = {}
     for symbol in WATCH:
         iid = sym_to_id.get(symbol)
@@ -336,31 +334,29 @@ def diagnose(
             continue
         t = tilts[tilts["instrument_id"] == iid].sort_values("session")
         out_top = t[t["rank"] > st.FROZEN_TOP]
-        watch[symbol] = {
+        entry: dict[str, Any] = {
             "rebalances": len(t),
-            "first_outside_top50": None
-            if out_top.empty
-            else str(out_top["session"].iloc[0].date()),
+            "first_outside_top50": None,
             "rebalances_outside_top50": len(out_top),
-            "mean_rank_outside_top50": float(out_top["rank"].mean())
-            if len(out_top)
-            else None,
-            "mean_target_active_outside_top50": float(
-                (out_top["weight"] - out_top["cap_weight"]).mean()
-            )
-            if len(out_top)
-            else None,
-            "min_target_active": float((t["weight"] - t["cap_weight"]).min())
-            if len(t)
-            else None,
-            "max_target_active": float((t["weight"] - t["cap_weight"]).max())
-            if len(t)
-            else None,
-            "m_range": [float(out_top["m"].min()), float(out_top["m"].max())]
-            if len(out_top)
-            else None,
+            "mean_rank_outside_top50": None,
+            "mean_target_active_outside_top50": None,
+            "min_target_active": None,
+            "max_target_active": None,
+            "m_range": None,
             "contribution": float(per_stock.get(iid, 0.0)),
         }
+        if len(t):
+            active_t = t["weight"] - t["cap_weight"]
+            entry["min_target_active"] = float(active_t.min())
+            entry["max_target_active"] = float(active_t.max())
+        if len(out_top):
+            entry["first_outside_top50"] = str(out_top["session"].iloc[0].date())
+            entry["mean_rank_outside_top50"] = float(out_top["rank"].mean())
+            entry["mean_target_active_outside_top50"] = float(
+                (out_top["weight"] - out_top["cap_weight"]).mean()
+            )
+            entry["m_range"] = [float(out_top["m"].min()), float(out_top["m"].max())]
+        watch[symbol] = entry
     unlabeled = groups["group"].get(st.UNLABELED, {})
 
     # G6
@@ -376,7 +372,7 @@ def diagnose(
 
     return {
         "versus_reference": {
-            "cagr_difference": excess_here,
+            "cagr_difference": cagr(rt.to_numpy()) - cagr(rr.to_numpy()),
             "interval_90": [interval.lower, interval.upper],
             "cagr_difference_spy": cagr(rt.to_numpy()) - cagr(rs.to_numpy()),
         },
@@ -413,7 +409,6 @@ def diagnose(
         },
         "F5_cagr_difference_without_top5": f5,
         "F6_cagr_difference_without_2011": f6,
-        "excess_here": excess_here,
     }
 
 
@@ -454,7 +449,7 @@ def rules(
             "spy_compare",
         )
     else:
-        excess, source = d["excess_here"], "this window"
+        excess, source = d["versus_reference"]["cagr_difference"], "this window"
     f1 = excess - d["mechanical_part"]
     out: dict[str, Any] = {
         "F1": {"excess": excess, "excess_source": source, "mechanical": d["mechanical_part"],
@@ -538,12 +533,17 @@ def rules(
 # --- output -----------------------------------------------------------------------------------
 
 
-def _pp(value: float | None) -> str:
-    return "—" if value is None or not math.isfinite(value) else f"{value * 100:+.2f}"
-
-
-def _pct(value: float | None) -> str:
-    return "—" if value is None or not math.isfinite(value) else f"{value * 100:.1f}%"
+def group_table(title: str, groups: dict[str, Any]) -> list[str]:
+    """Markdown table of `d2.groups_table` entries, after a blank line."""
+    lines = [
+        "",
+        f"| {title} | mean active (pp) | sum c (pp) | share |",
+        "|---|---:|---:|---:|",
+    ]
+    for name, g in groups.items():
+        lines.append(f"| {name} | {_pp(g['mean_active_weight'])} | {_pp(g['contribution'])} "
+                     f"| {_pct(g['share'])} |")  # fmt: skip
+    return lines
 
 
 def markdown(s: dict[str, Any]) -> str:
@@ -589,23 +589,9 @@ def markdown(s: dict[str, Any]) -> str:
         + f" (share {_pct(g1['top5_share'])})"
     )
     for key in ("by_sector", "by_rank_segment", "by_m_bucket"):
-        lines += [
-            "",
-            f"| G1 {key} | mean active (pp) | sum c (pp) | share |",
-            "|---|---:|---:|---:|",
-        ]
-        for name, g in g1[key].items():
-            lines.append(f"| {name} | {_pp(g['mean_active_weight'])} | {_pp(g['contribution'])} "
-                         f"| {_pct(g['share'])} |")  # fmt: skip
+        lines += group_table(f"G1 {key}", g1[key])
     for key in ("assets_to_revenue", "energy_like"):
-        lines += [
-            "",
-            f"| F4 {key} | mean active (pp) | sum c (pp) | share |",
-            "|---|---:|---:|---:|",
-        ]
-        for name, g in d["F4_groups"][key].items():
-            lines.append(f"| {name} | {_pp(g['mean_active_weight'])} | {_pp(g['contribution'])} "
-                         f"| {_pct(g['share'])} |")  # fmt: skip
+        lines += group_table(f"F4 {key}", d["F4_groups"][key])
     lines += ["", f"G2: {json.dumps(s['G2'])}", f"G3: {json.dumps(s['G3'])}",
               f"G4: {json.dumps(s['G4'])}", f"G5: {json.dumps(d['G5'], default=str)}",
               f"G6: {json.dumps(d['G6'])}", f"G8: {json.dumps(s['G8'])}", "",
@@ -684,10 +670,7 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
     names = d2.symbols(args.clean)
     params = tilted.summary.get("params", {})
     vintage = params.get("fundamentals_vintage")
-    cutoff = (
-        datetime.strptime(vintage.removesuffix(".parquet"), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
-        if vintage else None
-    )  # fmt: skip
+    cutoff = parse_vintage(vintage.removesuffix(".parquet")) if vintage else None
     table = FundamentalTable(
         pit.fundamentals("us", vintage=cutoff,
                          availability=params.get("fundamentals_availability", pit.VENDOR))
@@ -741,7 +724,7 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
             run_path.name,
         ),
         "diagnostics": d,
-        "G2": leg_correlations(in_window),
+        "G2": leg_correlations(in_window, float(params.get("tilt_k", st.DEFAULT_K))),
         "G3": size_and_segments(in_window),
         "G4": g4,
         "G7": g7,

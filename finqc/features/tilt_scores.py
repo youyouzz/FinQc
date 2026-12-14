@@ -102,13 +102,20 @@ def gp_value_eligible(
 ) -> pd.Series:
     """Stocks `gp_value_score@1` ranks: not `financial_proxy@1`, total assets > 0, book equity
     > 0, finite gross profit and a positive finite market cap."""
+    return _gp_value_eligible(items, caps, gross_profit_to_assets(items, ratio))
+
+
+def _gp_value_eligible(
+    items: pd.DataFrame, caps: pd.Series, gpa: pd.Series
+) -> pd.Series:
+    """`gp_value_eligible` given `gpa = gross_profit_to_assets(items, ratio)`: with a finite
+    gross profit, `gpa` is known exactly when the stock is not `financial_proxy@1` and has
+    total assets > 0."""
     cap = caps.reindex(items.index).astype(float)
-    assets = items["total_assets"].astype(float)
     book = items["book_equity"].astype(float)
     gross = items["gross_profit"].astype(float)
     ok = (
-        ~financial_proxy(items, ratio)
-        & (assets > 0)
+        gpa.notna()
         & (book > 0)
         & np.isfinite(gross.to_numpy())
         & np.isfinite(cap.to_numpy())
@@ -133,10 +140,9 @@ def gp_value_score(
     Asness, Porter & Stevens (2000).
     """
     cap = caps.reindex(items.index).astype(float)
-    eligible = gp_value_eligible(items, cap, ratio)
-    gpa = (
-        items["gross_profit"].astype(float) / items["total_assets"].astype(float)
-    ).where(eligible)
+    gpa = gross_profit_to_assets(items, ratio)
+    eligible = _gp_value_eligible(items, cap, gpa)
+    gpa = gpa.where(eligible)
     bp = (items["book_equity"].astype(float) / cap).where(eligible)
     index = items.index
     nan = pd.Series(np.nan, index=index)

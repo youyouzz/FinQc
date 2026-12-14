@@ -81,6 +81,8 @@ class MonthlySelection:
         self.last_rebalance: date | None = None
         self.targets: dict[str, Decimal] = {}  # The selection before the overlay.
         self.applied: float | None = None
+        # The rebalance `weights` is deciding: it may read the account and unadjusted closes.
+        self.decision: BacktestDay | None = None
 
     def weights(self, session: date, closes: Closes, caps: Caps) -> dict[str, Decimal]:
         raise NotImplementedError
@@ -134,6 +136,7 @@ class MonthlySelection:
             for symbol in universe
         }
         self.last_rebalance = day.session
+        self.decision = day
         self.targets = self.weights(day.session, closes, {s: caps[s] for s in universe})
         return self.targets
 
@@ -267,7 +270,7 @@ class Universe(MonthlySelection):
     plus `sectors`, today's sector label per stock), each rebalance tilts ranks 51 and below
     inside their sector on the statements known at the session. Its whole-share rule reads the
     account equity and the unadjusted closes at the decision. Each rebalance appends its session
-    and the strategy's table to `tilt_log`, and its `SectorTilt` to `sector_tilt_log`.
+    and its `SectorTilt` (with the strategy's table) to `sector_tilt_log`.
     """
 
     window = 1  # Only today's close: is the stock trading?
@@ -304,7 +307,6 @@ class Universe(MonthlySelection):
         self.sectors = sectors
         self.tilt_log: list[tuple[date, pd.DataFrame]] = []
         self.sector_tilt_log: list[tuple[date, SectorTilt]] = []
-        self._day: BacktestDay | None = None
         if universe_size < 1 or universe_skip < 0:
             raise ValueError(
                 "universe_size must be positive, universe_skip nonnegative"
@@ -317,10 +319,6 @@ class Universe(MonthlySelection):
         self.weighting = weighting
         self.max_weight = max_weight
         self.invested = invested
-
-    def on_close(self, day: BacktestDay) -> dict[str, Decimal] | None:
-        self._day = day  # The sector tilt's whole-share rule reads the account.
-        return super().on_close(day)
 
     def weights(self, session: date, closes: Closes, caps: Caps) -> dict[str, Decimal]:
         held = [s for s in caps if closes[s] and closes[s][-1] is not None]
@@ -349,8 +347,8 @@ class Universe(MonthlySelection):
         assert self.fundamentals is not None and self.sector_tilt is not None
         assert self.sectors is not None  # Checked in __init__.
         equity, prices = None, None
-        day = self._day
-        if day is not None and day.session == session:
+        day = self.decision  # Set by `_select`; None only outside a backtest.
+        if day is not None:
             equity = day.account.equity
             prices = {s: day.closes(s, adjusted=False, limit=1)[-1] for s in held}
         result = sector_tilted_weights(
@@ -362,7 +360,6 @@ class Universe(MonthlySelection):
             equity,
             prices,
         )
-        self.tilt_log.append((session, result.table))
         self.sector_tilt_log.append((session, result))
         return result.weights
 
