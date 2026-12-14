@@ -8,17 +8,20 @@
     python -m finqc.research.us_equity <snapshot> --vol-target 0.15 --schedule daily_close
     python -m finqc.research.us_equity <snapshot> --universe-skip 500                # mid caps
     python -m finqc.research.us_equity <snapshot> --model combined_icw   # point-in-time weights
+    python -m finqc.research.us_equity <snapshot> --model combined --buffer-exit 75 --min-hold 3
 
 Writes the replayable TradeMaster bundle (`request.json`, `result.json`) and `summary.json`
 under `data/runs/us-equity/`. Benchmarks are SPY and `--benchmark` (adjusted closes from the same
 cleaned data). A weighted model (`finqc.models.weighting`) also writes `weights.csv` and
 `ic_history.csv`; its history comes from `finqc.research.factor_ic.ic_history` on the same
-snapshot.
+snapshot. A `buffer@1` construction (`--buffer-exit`, `--min-hold`) also writes
+`selections.csv`, what happened to each stock involved at each rebalance.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import math
@@ -39,6 +42,7 @@ from finqc.features import market, pit, regime
 from finqc.models import weighting
 from finqc.models.combine import MODELS, Composite
 from finqc.research import factor_ic
+from finqc.strategies.buffer import ACTIONS, BufferRule, Selection
 from finqc.strategies.momentum import MomentumParams
 from finqc.strategies.multifactor import MultiFactorParams
 from finqc.strategies.overlay import ExposureSchedule, VolTarget
@@ -108,6 +112,79 @@ def parse_weights(base: Composite, text: str) -> Composite:
     return base.reweighted(weights, f"{base.version}+{tag}")
 
 
+def buffer_rule(
+    exit_rank: int | None, min_hold: int | None, holdings: int
+) -> BufferRule | None:
+    """The `buffer@1` rule from `--buffer-exit` and `--min-hold`, or None if neither is given.
+
+    A missing exit rank defaults to `holdings` (no buffer), a missing minimum hold to 0.
+    """
+    if exit_rank is None and min_hold is None:
+        return None
+    rule = BufferRule(
+        exit_rank=holdings if exit_rank is None else exit_rank,
+        min_hold=0 if min_hold is None else min_hold,
+    )
+    if rule.exit_rank < holdings:
+        raise ValueError("--buffer-exit must be at least --holdings")
+    return rule
+
+
+def selection_rows(log: Sequence[tuple[date, Selection]]) -> list[dict[str, Any]]:
+    """One row per rebalance and stock involved: session, symbol, rank, age, action.
+
+    `rank` is empty for a stock without a score; `age` is the rebalances held through at the
+    decision (0 for a new holding).
+    """
+    rows: list[dict[str, Any]] = []
+    before: dict[str, int] = {}
+    for session, sel in log:
+        groups = dict(zip(ACTIONS, (sel.kept_rank, sel.kept_locked, sel.entered,
+                                    sel.exited_rank, sel.exited_forced), strict=True))  # fmt: skip
+        for action, symbols in groups.items():
+            for symbol in symbols:
+                exited = action.startswith("exited")
+                rows.append({
+                    "session": session.isoformat(),
+                    "symbol": symbol,
+                    "rank": sel.ranks.get(symbol, ""),
+                    "age": before[symbol] + 1 if exited else sel.ages[symbol],
+                    "action": action,
+                })  # fmt: skip
+        before = sel.ages
+    return rows
+
+
+def construction_path(
+    log: Sequence[tuple[date, Selection]], holdings: int
+) -> dict[str, Any]:
+    """Averages over the rebalances after the first (which only buys), and forced exits."""
+    later = [sel for _, sel in log[1:]]
+    held = [sel for sel in later if sel.holdings]
+
+    def mean(values: list[float]) -> float | None:
+        return sum(values) / len(values) if values else None
+
+    return {
+        "rebalances": len(log),
+        "mean_entered": mean([len(sel.entered) for sel in later]),
+        "mean_holding_rank": mean(
+            [
+                sum(sel.ranks[s] for s in sel.holdings) / len(sel.holdings)
+                for sel in held
+            ]
+        ),
+        "mean_share_ranked_beyond_holdings": mean(
+            [
+                sum(sel.ranks[s] > holdings for s in sel.holdings) / len(sel.holdings)
+                for sel in held
+            ]
+        ),
+        "mean_kept_locked": mean([len(sel.kept_locked) for sel in later]),
+        "exited_forced": sum(len(sel.exited_forced) for _, sel in log),
+    }
+
+
 def git_commit(path: Path) -> str:
     return subprocess.run(
         ["git", "-C", str(path), "rev-parse", "HEAD"],
@@ -174,8 +251,26 @@ def main() -> None:
     parser.add_argument(
         "--benchmark", default="SPY.US", help="second benchmark symbol, e.g. IJH.US"
     )
+    parser.add_argument(
+        "--buffer-exit",
+        type=int,
+        help="multi-factor buffer@1: keep holdings ranked within this (>= --holdings)",
+    )
+    parser.add_argument(
+        "--min-hold",
+        type=int,
+        help="multi-factor buffer@1: keep new holdings for this many rebalances",
+    )
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     args = parser.parse_args()
+    try:
+        construction = buffer_rule(args.buffer_exit, args.min_hold, args.holdings)
+    except ValueError as error:
+        parser.error(str(error))
+    if construction is not None and args.strategy != "multifactor":
+        parser.error(
+            "--buffer-exit and --min-hold apply to the multi-factor strategy only"
+        )
 
     overlay: dict[str, Any] | None = None
     schedule = None
@@ -247,6 +342,7 @@ def main() -> None:
             vol_target=vol_target,
             rebalance_on=rebalance_on,
             models=models,
+            construction=construction,
         )
         params = {k: str(v) for k, v in multifactor.__dict__.items() if k != "model"}
         params["model"] = spec.version if spec else multifactor.model.version
@@ -255,6 +351,8 @@ def main() -> None:
         params["fundamentals_vintage"] = table.vintage if table else None
         if spec:
             params["weighting"] = spec.describe()
+        if construction is not None:
+            params["construction"] = dict(construction.__dict__)
     started = datetime.now(UTC)
     result = backtest(
         snapshot,
@@ -316,6 +414,18 @@ def main() -> None:
         summary["weighting_path"] = weighting.weighting_path(spec, models.results)
         weighting.weights_frame(spec, models.results).to_csv(run_dir / "weights.csv")
         history.frame().to_csv(run_dir / "ic_history.csv")
+    if construction is not None:
+        assert isinstance(strategy, MultiFactor)
+        log = strategy.selection_log
+        summary["construction_path"] = construction_path(log, args.holdings)
+        with (run_dir / "selections.csv").open("w", newline="") as file:
+            writer = csv.DictWriter(
+                file,
+                ["session", "symbol", "rank", "age", "action"],
+                lineterminator="\n",
+            )
+            writer.writeheader()
+            writer.writerows(selection_rows(log))
     (run_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, default=str) + "\n"
     )
