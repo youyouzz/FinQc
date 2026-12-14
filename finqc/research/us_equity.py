@@ -9,12 +9,17 @@
     python -m finqc.research.us_equity <snapshot> --universe-skip 500                # mid caps
     python -m finqc.research.us_equity <snapshot> --model combined_icw   # point-in-time weights
     python -m finqc.research.us_equity <snapshot> --model combined --buffer-exit 75 --min-hold 3
+    python -m finqc.research.us_equity <snapshot> --strategy universe --weighting cap  # top 500
+    python -m finqc.research.us_equity <snapshot> --strategy universe --universe 1000
+    python -m finqc.research.us_equity <snapshot> --model combined --weighting cap --max-weight 0.1
 
 Writes the replayable TradeMaster bundle (`request.json`, `result.json`) and `summary.json`
 under `data/runs/us-equity/`. Benchmarks are SPY and `--benchmark` (adjusted closes from the same
 cleaned data). A weighted model (`finqc.models.weighting`) also writes `weights.csv` and
 `ic_history.csv`; its history comes from `finqc.research.factor_ic.ic_history` on the same
-snapshot. A `buffer@1` construction (`--buffer-exit`, `--min-hold`) also writes
+snapshot. `--strategy universe` holds every stock in the universe, weighted equally or, with
+`--weighting cap`, by as-of market cap (`cap_weight@1`, optionally at most `--max-weight` each);
+`--weighting cap` also weights the multi-factor holdings by market cap. A `buffer@1` construction (`--buffer-exit`, `--min-hold`) also writes
 `selections.csv`, what happened to each stock involved at each rebalance.
 """
 
@@ -36,7 +41,7 @@ from typing import Any
 import duckdb
 
 from finqc.engine import Policy, Snapshot, backtest
-from finqc.engine.adapters import Momentum, MonthlySelection, MultiFactor
+from finqc.engine.adapters import Momentum, MonthlySelection, MultiFactor, Universe
 from finqc.features import fundamentals as fundamental_data
 from finqc.features import market, pit, regime
 from finqc.models import weighting
@@ -46,11 +51,16 @@ from finqc.strategies.buffer import ACTIONS, BufferRule, Selection
 from finqc.strategies.momentum import MomentumParams
 from finqc.strategies.multifactor import MultiFactorParams
 from finqc.strategies.overlay import ExposureSchedule, VolTarget
-from finqc.strategies.portfolio import monthly_rebalance_sessions
+from finqc.strategies.portfolio import (
+    CAP_WEIGHT,
+    WEIGHTINGS,
+    monthly_rebalance_sessions,
+)
 
 STRATEGY_VERSIONS = {
     "momentum": "us_momentum_12_1:v1",
     "multifactor": "us_multifactor:v1",
+    "universe": "us_universe:v1",
 }
 TRADING_DAYS = 252
 
@@ -185,6 +195,20 @@ def construction_path(
     }
 
 
+def weighting_params(weighting: str, max_weight: Decimal | None) -> dict[str, Any]:
+    """How holdings are weighted, for `summary.json` params.
+
+    Empty for equal weighting, so a default multi-factor run keeps the params (and the
+    `finqc.research.overfit.config`) of runs made before cap weighting existed.
+    """
+    if weighting == "equal":
+        return {}
+    return {
+        "holding_weights": CAP_WEIGHT,
+        "max_weight": None if max_weight is None else str(max_weight),
+    }
+
+
 def git_commit(path: Path) -> str:
     return subprocess.run(
         ["git", "-C", str(path), "rev-parse", "HEAD"],
@@ -219,7 +243,18 @@ def main() -> None:
         "--universe-skip",
         type=int,
         default=0,
-        help="multi-factor only: skip the largest N stocks (500 = ranks 501-1000)",
+        help="multi-factor and universe: skip the largest N stocks (500 = ranks 501-1000)",
+    )
+    parser.add_argument(
+        "--weighting",
+        choices=WEIGHTINGS,
+        default="equal",
+        help="universe and multi-factor: weight holdings equally or by market cap",
+    )
+    parser.add_argument(
+        "--max-weight",
+        type=Decimal,
+        help="with --weighting cap: at most this weight per stock, e.g. 0.10",
     )
     parser.add_argument(
         "--overlay",
@@ -271,6 +306,12 @@ def main() -> None:
         parser.error(
             "--buffer-exit and --min-hold apply to the multi-factor strategy only"
         )
+    if args.weighting != "equal" and args.strategy == "momentum":
+        parser.error("--weighting applies to the universe and multi-factor strategies")
+    if args.max_weight is not None and (
+        args.weighting != "cap" or not 0 < args.max_weight <= 1
+    ):
+        parser.error("--max-weight needs --weighting cap and must be in (0, 1]")
 
     overlay: dict[str, Any] | None = None
     schedule = None
@@ -303,6 +344,8 @@ def main() -> None:
     if args.strategy == "momentum" and args.universe_skip:
         parser.error("--universe-skip applies to the multi-factor strategy only")
     spec = weighting.WEIGHTED_MODELS.get(args.model)
+    if args.strategy == "universe" and (args.weights or args.model != "price"):
+        parser.error("the universe strategy takes neither --model nor --weights")
     if spec and (args.weights or args.universe_skip or args.strategy != "multifactor"):
         parser.error(
             "a weighted model takes neither --weights nor --universe-skip, "
@@ -318,6 +361,25 @@ def main() -> None:
             rebalance_on=rebalance_on,
         )
         params = {k: str(v) for k, v in momentum.__dict__.items()}
+    elif args.strategy == "universe":
+        universe = Universe(
+            universe_size=args.universe,
+            universe_skip=args.universe_skip,
+            weighting=args.weighting,
+            max_weight=args.max_weight,
+            exposure=schedule,
+            vol_target=vol_target,
+            rebalance_on=rebalance_on,
+        )
+        strategy = universe
+        params = {
+            "universe_size": str(universe.universe_size),
+            "universe_skip": str(universe.universe_skip),
+            "invested": str(universe.invested),
+            "holding_weights": "equal",
+            "max_weight": None,
+            **weighting_params(args.weighting, args.max_weight),
+        }
     else:
         model = spec.base if spec else parse_weights(MODELS[args.model], args.weights)
         multifactor = MultiFactorParams(
@@ -343,6 +405,8 @@ def main() -> None:
             rebalance_on=rebalance_on,
             models=models,
             construction=construction,
+            weighting=args.weighting,
+            max_weight=args.max_weight,
         )
         params = {k: str(v) for k, v in multifactor.__dict__.items() if k != "model"}
         params["model"] = spec.version if spec else multifactor.model.version
@@ -353,6 +417,7 @@ def main() -> None:
             params["weighting"] = spec.describe()
         if construction is not None:
             params["construction"] = dict(construction.__dict__)
+        params.update(weighting_params(args.weighting, args.max_weight))
     started = datetime.now(UTC)
     result = backtest(
         snapshot,
