@@ -130,6 +130,32 @@ Modeling choices (also written into the snapshot's source evidence):
   Domicile and REIT status stay today's labels (ISIN, security type): the data have no history
   for either (`docs/fundamental-loop/待拍板.md`, item 10). The work table `elig` keeps every
   flag and the cap's source.
+- **Eligibility `us_eligible@3` (opt-in).** `us_eligible@2` with two bug fixes
+  (`docs/fundamental-loop/directions/R4-us_eligible2-复查.md`, B2 and B3); @2's output is
+  unchanged, every other rule and constant is the same.
+  1. *Copied histories*: @2 drops the copy whenever the original has a market cap that
+     session, so a company whose original is out of the ranking vanishes (Mylan 2010-2015:
+     MYL has a foreign ISIN; CSC 2012-06 to 2017-02: frozen adjusted price). @3 drops the copy
+     only when some original it matches is usable that session: tradable, raw close at the
+     universe floor or above, and in the universe with no foreign ISIN, `cap_mismatch` or
+     unknown scale. Otherwise the copy is the only usable priced record and is ranked under
+     its own flags (VTRS for Mylan, DXC for CSC, STGW, PRMB). An original that fails on price
+     or trading still drops its copy, which trades the same: WW INTERNATIONAL INC-NEW stays
+     out the weeks old WW closed under $5. An original that ranks low because its own cap is
+     wrong is still usable, so its copy stays dropped (IAC: PPLI's cap is a fifth of the
+     truth through a spin-off factor below 0.4).
+  2. *Price scale*: @2 summarises the ghost evidence from the last jump in `r`, so when the
+     vendor later restates its shares (comScore from 2013-01: implied shares 33M to 1.7M, `V`
+     right) or the business changes (Harbinger after the 2011 Spectrum Brands deal: assets
+     0.15 to 24.5 billion) the old medians keep dividing a correct `V` by `r` for years. In
+     @3 the evidence also restarts when the vendor's implied share count
+     (`V / split_adj_close`) moves by a factor of 3 or more from the week before and the row
+     after the move does not look inflated (valuation plus turnover excess below 1), and a
+     row whose own valuation excess is 1 or more below the week-end median is never a
+     ghost. Both read only the week-end's row and the one before it. TDW (implied shares
+     alternate, every row still inflated) and the other ghosts stay corrected. Changed:
+     comScore 2013-01 to 2015-12, Harbinger 2011-05 to 2012-11, and a few small stocks
+     (VATE, TBCH; NEGG and IPDN are out on other flags).
 - **Halt exit (opt-in, `--halt-exit halt_exit@1`).** By default a member's span ends `tail`
   sessions after its last top-`buffer` week even when that session is a halt (an imprecise row
   or no close, e.g. CSC's frozen adjusted close from 2012-06-15). A position still held then
@@ -143,6 +169,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -163,7 +190,8 @@ VENUES = {"XNYS": "nyse", "XNAS": "nasdaq"}
 SNAPSHOT_VERSION = "2"  # 2: imprecise rows are halts, not prices
 US_ELIGIBLE = "us_eligible@1"
 US_ELIGIBLE_2 = "us_eligible@2"
-ELIGIBILITY_RULES = (US_ELIGIBLE, US_ELIGIBLE_2)
+US_ELIGIBLE_3 = "us_eligible@3"
+ELIGIBILITY_RULES = (US_ELIGIBLE, US_ELIGIBLE_2, US_ELIGIBLE_3)
 CAP_RATIO = 5.0  # us_eligible@1: implied / statement shares must lie in [1/5, 5].
 STATEMENT_MAX_AGE = 456  # Days after the period end, as `FundamentalTable`.
 CLASS_CAP_TOLERANCE = 0.02  # us_eligible@1: same-issuer cap gap of one company.
@@ -176,6 +204,7 @@ SCALE_SUSPECT = 3.0  # r at least this, or at most its inverse, may scale the ca
 GHOST_ROWS = 4  # Rows with assets needed to judge a scaled cap.
 GHOST_EXCESS = 1.0  # Least median excess on each anchor of a ghost cap.
 GHOST_SUM = 3.0  # Least summed median excess of a ghost cap.
+REJUDGE_JUMP = 3.0  # us_eligible@3: implied-share move that can restart ghost evidence.
 DOLLAR_VOLUME_WINDOW = 63  # Sessions of the trailing median dollar volume.
 SPIN_MIN = 0.4  # Lowest r read as a spin-off factor.
 SPLIT_TOLERANCE = 0.003  # Log gap within which r is a split ratio.
@@ -378,10 +407,46 @@ def _not_split(r: str) -> str:
 
 
 def _eligible_2(
-    con: Any, daily: str, instruments: Path, universe: str, statements: Path
+    con: Any,
+    daily: str,
+    instruments: Path,
+    universe: str,
+    statements: Path,
+    version: int = 2,
+    min_price: float = 5.0,
 ) -> None:
-    """Table `elig` with the `us_eligible@2` flags, the corrected `cap` and its `cap_source`
-    (module docstring), and `eligible` when no exclusion flag is set."""
+    """Table `elig` with the `us_eligible@2` (or, with `version=3`, `us_eligible@3`) flags,
+    the corrected `cap` and its `cap_source` (module docstring), and `eligible` when no
+    exclusion flag is set. `min_price` is the universe's raw-close floor (@3 only)."""
+    if version not in (2, 3):
+        raise ValueError(f"unknown us_eligible version {version}")
+    # @3: the ghost evidence restarts when the vendor's implied share count moves by
+    # REJUDGE_JUMP or more and the row after the move no longer looks inflated (summed excess
+    # below GHOST_EXCESS): the vendor fixed its share basis (comScore 2013). A row whose own
+    # valuation excess is GHOST_EXCESS or more below the median is not read as a ghost
+    # (Harbinger after the Spectrum Brands deal).
+    rejudge = (
+        ""
+        if version == 2
+        else f"""
+                               OR (abs(ln(implied_shares / prev_shares))
+                                   >= {math.log(REJUDGE_JUMP)}
+                                   AND coalesce(over_value, 0) + coalesce(over_turnover, 0)
+                                       < {GHOST_EXCESS})"""
+    )
+    previous = (
+        ""
+        if version == 2
+        else """,
+                   lag(implied_shares) OVER (PARTITION BY instrument_id ORDER BY idx)
+                       AS prev_shares"""
+    )
+    current = (
+        ""
+        if version == 2
+        else f"\n                            AND coalesce(over_value > {-GHOST_EXCESS}, true)"
+    )
+    dropped = "prev_r" if version == 2 else "prev_r, prev_shares"
     con.execute(f"""
         CREATE OR REPLACE TABLE stmt AS
         SELECT source_id, available_date, period_end, shares, total_assets FROM (
@@ -496,10 +561,11 @@ def _eligible_2(
                        AS over_value,
                    CASE WHEN dollars > 0 THEN a.m_turnover - ln(dollars / market_cap) END
                        AS over_turnover,
-                   lag(r) OVER (PARTITION BY instrument_id ORDER BY idx) AS prev_r
+                   lag(r) OVER (PARTITION BY instrument_id ORDER BY idx) AS prev_r{previous}
             FROM known k LEFT JOIN anchors a USING (idx)
         ), segmented AS (
-            SELECT *, sum(CASE WHEN abs(ln(r / prev_r)) > {SPLIT_JUMP} THEN 1 ELSE 0 END)
+            SELECT *, sum(CASE WHEN abs(ln(r / prev_r)) > {SPLIT_JUMP}{rejudge}
+                               THEN 1 ELSE 0 END)
                           OVER (PARTITION BY instrument_id ORDER BY idx) AS segment
             FROM excess
         ), evidence AS (
@@ -510,11 +576,12 @@ def _eligible_2(
             WINDOW w AS (PARTITION BY instrument_id, segment ORDER BY idx
                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
         ), judged AS (
-            SELECT * EXCLUDE (prev_r),
+            SELECT * EXCLUDE ({dropped}),
                    coalesce(r >= {SCALE_SUSPECT} AND value_rows >= {GHOST_ROWS}
                             AND m_over_value >= {GHOST_EXCESS}
                             AND m_over_turnover >= {GHOST_EXCESS}
-                            AND m_over_value + m_over_turnover >= {GHOST_SUM}, false)
+                            AND m_over_value + m_over_turnover >= {GHOST_SUM}{current},
+                            false)
                        AS ghost
             FROM evidence
         ), sourced AS (
@@ -545,6 +612,27 @@ def _eligible_2(
         LEFT JOIN (SELECT DISTINCT instrument_id, idx, true AS is_copy FROM copies) c
           USING (instrument_id, idx)
     """)
+    if version == 3:
+        # A copy stays when every original it matches is out of the ranking that session for
+        # a data or label reason (foreign ISIN, imprecise or frozen prices, other security
+        # type, cap_mismatch, scale_unknown), not for a market one (raw close below the
+        # floor, untradable): then the copy is the company's only usable priced record.
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE copy_kept AS
+            SELECT c.instrument_id, c.idx
+            FROM copies c
+            JOIN we w USING (idx)
+            JOIN {daily} d ON d.instrument_id = c.original AND d.session = w.session
+            LEFT JOIN elig o ON o.instrument_id = c.original AND o.idx = c.idx
+            GROUP BY c.instrument_id, c.idx
+            HAVING bool_and(d.tradable AND d.close >= {min_price}
+                            AND coalesce(o.foreign_isin OR o.cap_mismatch
+                                         OR o.scale_unknown, true))
+        """)
+        con.execute("""
+            UPDATE elig SET copy = false FROM copy_kept k
+            WHERE elig.instrument_id = k.instrument_id AND elig.idx = k.idx
+        """)
     _class_choice(con)
     con.execute("""
         ALTER TABLE elig ADD COLUMN eligible BOOLEAN;
@@ -679,11 +767,14 @@ def _prepare(
             raise ValueError(f"{US_ELIGIBLE} needs the fundamentals statements")
         _eligible(con, daily, instruments, universe, statements)
         ranked = "SELECT instrument_id, idx, market_cap FROM elig WHERE eligible"
-    elif rules.eligibility == US_ELIGIBLE_2:
+    elif rules.eligibility in (US_ELIGIBLE_2, US_ELIGIBLE_3):
         if statements is None:
-            raise ValueError(f"{US_ELIGIBLE_2} needs the fundamentals statements")
+            raise ValueError(f"{rules.eligibility} needs the fundamentals statements")
         daily = _rebuild(con, daily)  # Prices below read the rebuilt rows too.
-        _eligible_2(con, daily, instruments, universe, statements)
+        version = 2 if rules.eligibility == US_ELIGIBLE_2 else 3
+        _eligible_2(
+            con, daily, instruments, universe, statements, version, rules.min_price
+        )
         ranked = "SELECT instrument_id, idx, cap AS market_cap FROM elig WHERE eligible"
     else:
         raise ValueError(
@@ -911,7 +1002,7 @@ def build(
     print(f"{n_members} instruments, {n_rows} daily rows, {len(cal)} sessions")
     if statements is not None:
         flags = ["foreign_isin", "cap_mismatch", "class_dup"]
-        if rules.eligibility == US_ELIGIBLE_2:
+        if rules.eligibility in (US_ELIGIBLE_2, US_ELIGIBLE_3):
             sources = ("statement_shares", "raw_close", "spin_off")
             flags += ["copy", "scale_unknown"] + [
                 f"cap_source = '{s}'" for s in sources
@@ -923,7 +1014,7 @@ def build(
             assert found is not None
             print(f"{rules.eligibility} {flag}: {found[0]} instruments, "
                   f"{found[1]} week-end stock-sessions")  # fmt: skip
-    if rules.eligibility == US_ELIGIBLE_2:
+    if rules.eligibility in (US_ELIGIBLE_2, US_ELIGIBLE_3):
         found = con.execute(
             "SELECT count(DISTINCT instrument_id), count(*) FROM rebuilt"
         ).fetchone()

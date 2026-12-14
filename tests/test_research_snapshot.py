@@ -13,7 +13,9 @@ eligible variant `data/snapshots/us-disc2019-elig2-b23b91a92c33`, built with
 
 Round 4 adds `data/snapshots/us-disc2019-elig3-b23b91a92c33`, the same with
 `--eligibility us_eligible@2 --name-prefix us-disc2019-elig3`
-(`docs/fundamental-loop/directions/R4-us_eligible2.md`).
+(`docs/fundamental-loop/directions/R4-us_eligible2.md`), and after its review
+`data/snapshots/us-disc2019-elig4-b23b91a92c33`, with
+`--eligibility us_eligible@3 --name-prefix us-disc2019-elig4` (same document, last section).
 
 (`us-disc2019-elig-b23b91a92c33` is an earlier build with a superseded share-class rule and no
 halt exit; nothing uses it.)
@@ -57,6 +59,11 @@ ELIGIBLE_2_EVIDENCE = {
     "universe_rules": '{"buffer": 1000, "cashout": 21, "eligibility": "us_eligible@2", '
     '"halt_exit": "halt_exit@1", "min_price": 5.0, "tail": 63, "warmup": 300}',
 }
+ELIGIBLE_3_EVIDENCE = {
+    **ELIGIBLE_EVIDENCE,
+    "universe_rules": '{"buffer": 1000, "cashout": 21, "eligibility": "us_eligible@3", '
+    '"halt_exit": "halt_exit@1", "min_price": 5.0, "tail": 63, "warmup": 300}',
+}
 DATE = re.compile(rb'"(\d{4}-\d{2}-\d{2})')
 
 
@@ -65,8 +72,9 @@ DATE = re.compile(rb'"(\d{4}-\d{2}-\d{2})')
         ("us-disc2019-b23b91a92c33", FULL_EVIDENCE),
         ("us-disc2019-elig2-b23b91a92c33", ELIGIBLE_EVIDENCE),
         ("us-disc2019-elig3-b23b91a92c33", ELIGIBLE_2_EVIDENCE),
+        ("us-disc2019-elig4-b23b91a92c33", ELIGIBLE_3_EVIDENCE),
     ],
-    ids=["disc2019", "disc2019-elig2", "disc2019-elig3"],
+    ids=["disc2019", "disc2019-elig2", "disc2019-elig3", "disc2019-elig4"],
 )
 def research(request: pytest.FixtureRequest) -> tuple[Path, dict[str, str]]:
     name, evidence = request.param
