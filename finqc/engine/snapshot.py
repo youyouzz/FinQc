@@ -1,6 +1,8 @@
 """Publish a TradeMaster data snapshot of large US common stocks from the cleaned IndexOne data.
 
     python -m finqc.engine.snapshot            # writes data/snapshots/us-top<N>-<clean hash>/
+    python -m finqc.engine.snapshot --end 2022-12-30 --name-prefix us-disc2022
+                                               # writes data/snapshots/us-disc2022-<clean hash>/
 
 Modeling choices (also written into the snapshot's source evidence):
 
@@ -23,6 +25,11 @@ Modeling choices (also written into the snapshot's source evidence):
   move to OTC), it gets `cashout` synthetic sessions after its last row in which it can only be
   sold, at its last close. This approximates a cash-out at the last traded price; real outcomes
   can be worse (OTC trading after an exchange delisting) or better.
+- **Truncation.** With `--end`, every read of the cleaned daily table keeps only sessions on or
+  before `end`, as if the data had been downloaded that evening: the calendar, week-end ranks,
+  membership spans and the delisting test see nothing later, so a stock still trading after
+  `end` is not mistaken for a delisting. The snapshot is for research that must not see the
+  years after `end`; `end` is recorded in the source evidence.
 """
 
 from __future__ import annotations
@@ -68,12 +75,22 @@ def _close_time(session: date) -> datetime:
     return datetime.combine(session, time(16), NEW_YORK)
 
 
-def _prepare(con: Any, clean: Path, cal: list[str], rules: UniverseRules) -> None:
-    daily, instruments = clean / "daily.parquet", clean / "instruments.parquet"
+def _daily_source(clean: Path, end: date | None) -> str:
+    """SQL for the cleaned daily table, cut at `end` when given. Every read goes through it."""
+    daily = f"read_parquet('{clean / 'daily.parquet'}')"
+    if end is None:
+        return daily
+    return f"(SELECT * FROM {daily} WHERE session <= DATE '{end.isoformat()}')"
+
+
+def _prepare(
+    con: Any, clean: Path, cal: list[str], rules: UniverseRules, end: date | None = None
+) -> None:
+    daily, instruments = _daily_source(clean, end), clean / "instruments.parquet"
     con.execute(f"""
         CREATE OR REPLACE TABLE sess AS
         SELECT session, (row_number() OVER (ORDER BY session) - 1)::INT AS idx
-        FROM (SELECT DISTINCT session FROM read_parquet('{daily}'))
+        FROM (SELECT DISTINCT session FROM {daily})
     """)
     con.execute("""
         CREATE OR REPLACE TABLE we AS
@@ -86,7 +103,7 @@ def _prepare(con: Any, clean: Path, cal: list[str], rules: UniverseRules) -> Non
             SELECT d.instrument_id, w.idx, d.market_cap,
                    row_number() OVER (PARTITION BY w.idx
                                       ORDER BY d.market_cap DESC, d.instrument_id) AS rk
-            FROM read_parquet('{daily}') d
+            FROM {daily} d
             JOIN read_parquet('{instruments}') m USING (instrument_id)
             JOIN we w USING (session)
             WHERE m.security_type = 'Common Stock' AND d.tradable
@@ -98,7 +115,7 @@ def _prepare(con: Any, clean: Path, cal: list[str], rules: UniverseRules) -> Non
     con.execute(f"""
         CREATE OR REPLACE TABLE dm AS
         SELECT d.instrument_id, s.idx, d.adj_open, d.adj_close, d.tradable
-        FROM read_parquet('{daily}') d JOIN sess s USING (session)
+        FROM {daily} d JOIN sess s USING (session)
         WHERE d.instrument_id IN (SELECT DISTINCT instrument_id FROM top)
     """)
     final = len(cal) - 1
@@ -235,20 +252,33 @@ def _next_session(market: Path, last: date) -> date:
     return following
 
 
-def build(market: Path, out_root: Path, work: Path, rules: UniverseRules) -> Path:
+def build(
+    market: Path,
+    out_root: Path,
+    work: Path,
+    rules: UniverseRules,
+    end: date | None = None,
+    name_prefix: str | None = None,
+) -> Path:
+    """Write the snapshot to `out_root/<name_prefix>-<clean daily hash>/`. `name_prefix`
+    defaults to `us-top<buffer>`; a truncated snapshot (`end`) must name its own prefix so it
+    can never be mistaken for the full one."""
+    if end is not None and name_prefix is None:
+        raise SystemExit("a snapshot cut at --end needs its own --name-prefix")
     clean = market / "clean"
     manifest = json.loads((clean / "clean.json").read_text())
     con = connect(work)
     cal: list[date] = [r[0] for r in con.execute(
-        f"SELECT DISTINCT session FROM read_parquet('{clean / 'daily.parquet'}') ORDER BY 1"
+        f"SELECT DISTINCT session FROM {_daily_source(clean, end)} ORDER BY 1"
     ).fetchall()]  # fmt: skip
-    _prepare(con, clean, [d.isoformat() for d in cal], rules)
+    _prepare(con, clean, [d.isoformat() for d in cal], rules, end)
     counts = con.execute("SELECT count(*), sum(hi2 - lo + 1) FROM members").fetchone()
     assert counts is not None
     n_members, n_rows = counts
     print(f"{n_members} instruments, {n_rows} daily rows, {len(cal)} sessions")
 
-    out = out_root / f"us-top{rules.buffer}-{manifest['outputs']['daily.parquet'][:12]}"
+    prefix = f"us-top{rules.buffer}" if name_prefix is None else name_prefix
+    out = out_root / f"{prefix}-{manifest['outputs']['daily.parquet'][:12]}"
     if out.exists():
         raise SystemExit(f"{out} already exists; delete it to rebuild")
     instruments = _instruments(con, cal)
@@ -262,6 +292,8 @@ def build(market: Path, out_root: Path, work: Path, rules: UniverseRules) -> Pat
         "universe_rules": json.dumps(rules.__dict__, sort_keys=True),
         "prices": "IndexOne split- and dividend-adjusted open/close; shares in adjusted units",
     }
+    if end is not None:
+        evidence["end"] = end.isoformat()
     with SnapshotWriter(
         out,
         sessions=cal,
@@ -284,8 +316,23 @@ def main() -> None:
         "--work", type=Path, default=Path("data/runs/snapshot/us.duckdb")
     )
     parser.add_argument("--buffer", type=int, default=UniverseRules.buffer)
+    parser.add_argument(
+        "--end",
+        type=date.fromisoformat,
+        help="keep only sessions on or before this date (YYYY-MM-DD)",
+    )
+    parser.add_argument(
+        "--name-prefix", help="output directory prefix (default us-top<buffer>)"
+    )
     args = parser.parse_args()
-    build(args.market, args.out, args.work, UniverseRules(buffer=args.buffer))
+    build(
+        args.market,
+        args.out,
+        args.work,
+        UniverseRules(buffer=args.buffer),
+        end=args.end,
+        name_prefix=args.name_prefix,
+    )
 
 
 if __name__ == "__main__":
