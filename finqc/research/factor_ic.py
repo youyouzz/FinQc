@@ -14,7 +14,14 @@ This is a descriptive tool with no costs or trading rules. Results are explorato
 run was preregistered; do not use it on a holdout period.
 
 Writes `summary.json` and `monthly.csv` under `data/runs/factor-ic/`. `monthly.csv` also counts,
-per factor, the stocks that have it and a forward return (`n_<factor>`).
+per factor, the stocks that have it and a forward return (`n_<factor>`), and gives the session
+that ends each row's forward returns (`realized`).
+
+A weighted model (`finqc.models.weighting.WEIGHTED_MODELS`, e.g. `--model combined_icw`) scores
+each month with the weights the backtest would use at that rebalance, from the history of its
+base model's factor ICs (`ic_history`) built from the snapshot's first rebalance regardless of
+`--start`. Its run adds `weights.csv`, `ic_history.csv`, the stocks with a composite score
+(`scored_composite`) and the weighting path in `summary.json`.
 """
 
 from __future__ import annotations
@@ -22,11 +29,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, date, datetime
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from finqc.engine import Snapshot
@@ -35,6 +44,15 @@ from finqc.features import pit, stock
 from finqc.features.fundamentals import FACTORS as FUNDAMENTAL_FACTORS
 from finqc.features.fundamentals import FundamentalTable
 from finqc.models.combine import MODELS, Composite, rank_scores
+from finqc.models.weighting import (
+    WEIGHTED_MODELS,
+    ICHistory,
+    WeightingSpec,
+    WeightResult,
+    weighting_path,
+    weights_at,
+    weights_frame,
+)
 from finqc.strategies.multifactor import factor_values
 from finqc.strategies.portfolio import monthly_rebalance_sessions, select_universe
 
@@ -116,11 +134,145 @@ def summarize(monthly: pd.DataFrame) -> dict[str, Any]:
     return stats
 
 
+def monthly_sections(
+    snapshot: Snapshot,
+    model: Composite,
+    universe_size: int,
+    table: FundamentalTable | None = None,
+    start: date | None = None,
+    end: date | None = None,
+    min_stocks: int = 50,
+) -> Iterator[tuple[date, date, pd.DataFrame]]:
+    """(rebalance, next rebalance, `cross_section`) for every month with `min_stocks` forward
+    returns, formed on or after `start` and realized (next rebalance) on or before `end`."""
+    dates = monthly_rebalance_sessions(snapshot.sessions, snapshot.next_session)
+    for session, following in pairwise(dates):
+        if (start and session < start) or (end and following > end):
+            continue
+        xs = cross_section(snapshot, session, following, universe_size, model, table)
+        if xs["forward"].notna().sum() < min_stocks:
+            continue
+        yield session, following, xs
+
+
+def month_row(
+    xs: pd.DataFrame, factors: Sequence[str]
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    """One month's IC and Q5-Q1 spread per factor and the composite, the stocks with each
+    factor, and the factors' rank correlation, over the stocks with a forward return."""
+    xs = xs[xs["forward"].notna()]
+    ranks = xs.rank(pct=True)
+    row: dict[str, Any] = {"stocks": len(xs)}
+    for name in [*factors, COMPOSITE]:
+        row[f"ic_{name}"] = ranks[name].corr(ranks["forward"])
+        top = xs.loc[ranks[name] > 0.8, "forward"].mean()
+        bottom = xs.loc[ranks[name] <= 0.2, "forward"].mean()
+        row[f"spread_{name}"] = top - bottom
+    for name in factors:  # Stocks with the factor and a forward return.
+        row[f"n_{name}"] = int(xs[name].notna().sum())
+    return row, ranks[list(factors)].corr()
+
+
+def history_from(
+    sections: Iterable[tuple[date, date, pd.DataFrame]], factors: Sequence[str]
+) -> ICHistory:
+    """The monthly factor ICs and rank correlations of `sections` (from `monthly_sections`)."""
+    sessions, realized, ics, correlations = [], [], [], []
+    for session, following, xs in sections:
+        row, corr = month_row(xs, factors)
+        sessions.append(session)
+        realized.append(following)
+        ics.append([row[f"ic_{f}"] for f in factors])
+        correlations.append(corr.loc[list(factors), list(factors)].to_numpy())
+    k = len(factors)
+    return ICHistory(
+        sessions,
+        realized,
+        np.array(ics, dtype=float).reshape(len(sessions), k),
+        np.array(correlations, dtype=float).reshape(len(sessions), k, k),
+        factors,
+    )
+
+
+def ic_history(
+    snapshot: Snapshot,
+    model: Composite,
+    universe_size: int,
+    table: FundamentalTable | None = None,
+    end: date | None = None,
+    min_stocks: int = 50,
+) -> ICHistory:
+    """Every month's IC and rank correlation of `model`'s factors on `snapshot`, from its first
+    rebalance; rows realized after `end` are left out. Row k is formed at rebalance d_k and
+    realized at d_{k+1} (`finqc.models.weighting.ICHistory`)."""
+    sections = monthly_sections(
+        snapshot, model, universe_size, table, end=end, min_stocks=min_stocks
+    )
+    return history_from(sections, model.factors)
+
+
+def raw_values(xs: pd.DataFrame, model: Composite) -> pd.DataFrame:
+    """Undo the direction adjustment of `cross_section` (exact: the directions are +-1)."""
+    return pd.DataFrame(
+        {c.factor: c.direction * xs[c.factor] for c in model.components if c.weight > 0}
+    )
+
+
+def weighted_months(
+    snapshot: Snapshot,
+    spec: WeightingSpec,
+    universe_size: int,
+    table: FundamentalTable | None = None,
+    start: date | None = None,
+    end: date | None = None,
+    min_stocks: int = 50,
+) -> tuple[list[dict[str, Any]], list[pd.DataFrame], ICHistory, list[WeightResult]]:
+    """Monthly rows, correlations, the IC history and the weights of a weighted model.
+
+    One pass over the snapshot: the history is built from its first rebalance whatever
+    `start` is; each reported month's composite is scored with the weights the backtest uses
+    at that rebalance (`weights_at` on the same history).
+    """
+    sections = list(
+        monthly_sections(
+            snapshot, spec.base, universe_size, table, end=end, min_stocks=min_stocks
+        )
+    )
+    history = history_from(sections, spec.factors)
+    rows: list[dict[str, Any]] = []
+    correlations: list[pd.DataFrame] = []
+    results: list[WeightResult] = []
+    for session, following, xs in sections:
+        if start and session < start:
+            continue
+        result = weights_at(spec, history, session)
+        xs = xs.copy()
+        xs[COMPOSITE] = rank_scores(raw_values(xs, spec.base), result.model)
+        row, corr = month_row(xs, spec.factors)
+        scored = xs.loc[xs["forward"].notna(), COMPOSITE].notna().sum()
+        rows.append(
+            {
+                "session": session,
+                **row,
+                "realized": following,
+                "scored_composite": int(scored),
+            }
+        )
+        correlations.append(corr)
+        results.append(result)
+        print(
+            f"{session} {row['stocks']} stocks  composite IC {row['ic_composite']:+.3f}"
+        )
+    return rows, correlations, history, results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("--universe", type=int, default=500)
-    parser.add_argument("--model", choices=sorted(MODELS), default="price")
+    parser.add_argument(
+        "--model", choices=sorted({*MODELS, *WEIGHTED_MODELS}), default="price"
+    )
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     parser.add_argument("--start", type=date.fromisoformat)
     parser.add_argument("--end", type=date.fromisoformat)
@@ -128,38 +280,32 @@ def main() -> None:
     args = parser.parse_args()
 
     snapshot = Snapshot.open(args.snapshot)
-    model = MODELS[args.model]
+    spec = WEIGHTED_MODELS.get(args.model)
+    model = spec.base if spec else MODELS[args.model]
     table = None
     if any(f in FUNDAMENTAL_FACTORS for f in model.factors):
         table = FundamentalTable(pit.fundamentals("us", root=args.data_root))
-    dates = monthly_rebalance_sessions(snapshot.sessions, snapshot.next_session)
-    names = [*model.factors, COMPOSITE]
     rows: list[dict[str, Any]] = []
     correlations: list[pd.DataFrame] = []
-    for session, following in pairwise(dates):
-        if (args.start and session < args.start) or (args.end and following > args.end):
-            continue
-        xs = cross_section(snapshot, session, following, args.universe, model, table)
-        xs = xs[xs["forward"].notna()]
-        if len(xs) < 50:
-            continue
-        ranks = xs.rank(pct=True)
-        row: dict[str, Any] = {"session": session, "stocks": len(xs)}
-        for name in names:
-            row[f"ic_{name}"] = ranks[name].corr(ranks["forward"])
-            top = xs.loc[ranks[name] > 0.8, "forward"].mean()
-            bottom = xs.loc[ranks[name] <= 0.2, "forward"].mean()
-            row[f"spread_{name}"] = top - bottom
-        for name in model.factors:  # Stocks with the factor and a forward return.
-            row[f"n_{name}"] = int(xs[name].notna().sum())
-        rows.append(row)
-        correlations.append(ranks[list(model.factors)].corr())
-        print(f"{session} {len(xs)} stocks  composite IC {row['ic_composite']:+.3f}")
+    if spec is None:
+        for session, following, xs in monthly_sections(
+            snapshot, model, args.universe, table, args.start, args.end
+        ):
+            row, corr = month_row(xs, model.factors)
+            rows.append({"session": session, **row, "realized": following})
+            correlations.append(corr)
+            print(
+                f"{session} {row['stocks']} stocks  composite IC {row['ic_composite']:+.3f}"
+            )
+    else:
+        rows, correlations, history, results = weighted_months(
+            snapshot, spec, args.universe, table, args.start, args.end
+        )
 
     monthly = pd.DataFrame(rows).set_index("session")
     summary = {
         "snapshot_id": snapshot.snapshot_id,
-        "model": model.version,
+        "model": spec.version if spec else model.version,
         "components": [c.__dict__ for c in model.components],
         "fundamentals_vintage": table.vintage if table else None,
         "universe": args.universe,
@@ -174,11 +320,17 @@ def main() -> None:
         .to_dict(),
         "note": "exploratory unless preregistered; no costs",
     }
+    if spec:
+        summary["weighting"] = spec.describe()
+        summary["weighting_path"] = weighting_path(spec, results)
     run_dir = (
         args.output / f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{snapshot.snapshot_id[:12]}"
     )
     run_dir.mkdir(parents=True)
     monthly.to_csv(run_dir / "monthly.csv")
+    if spec:
+        weights_frame(spec, results).to_csv(run_dir / "weights.csv")
+        history.frame().to_csv(run_dir / "ic_history.csv")
     (run_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, default=str) + "\n"
     )

@@ -7,10 +7,13 @@
     python -m finqc.research.us_equity <snapshot> --model combined                  # + fundamentals
     python -m finqc.research.us_equity <snapshot> --vol-target 0.15 --schedule daily_close
     python -m finqc.research.us_equity <snapshot> --universe-skip 500                # mid caps
+    python -m finqc.research.us_equity <snapshot> --model combined_icw   # point-in-time weights
 
 Writes the replayable TradeMaster bundle (`request.json`, `result.json`) and `summary.json`
 under `data/runs/us-equity/`. Benchmarks are SPY and `--benchmark` (adjusted closes from the same
-cleaned data).
+cleaned data). A weighted model (`finqc.models.weighting`) also writes `weights.csv` and
+`ic_history.csv`; its history comes from `finqc.research.factor_ic.ic_history` on the same
+snapshot.
 """
 
 from __future__ import annotations
@@ -33,7 +36,9 @@ from finqc.engine import Policy, Snapshot, backtest
 from finqc.engine.adapters import Momentum, MonthlySelection, MultiFactor
 from finqc.features import fundamentals as fundamental_data
 from finqc.features import market, pit, regime
+from finqc.models import weighting
 from finqc.models.combine import MODELS, Composite
+from finqc.research import factor_ic
 from finqc.strategies.momentum import MomentumParams
 from finqc.strategies.multifactor import MultiFactorParams
 from finqc.strategies.overlay import ExposureSchedule, VolTarget
@@ -118,7 +123,11 @@ def main() -> None:
     parser.add_argument(
         "--strategy", choices=sorted(STRATEGY_VERSIONS), default="multifactor"
     )
-    parser.add_argument("--model", choices=sorted(MODELS), default="price")
+    parser.add_argument(
+        "--model",
+        choices=sorted({*MODELS, *weighting.WEIGHTED_MODELS}),
+        default="price",
+    )
     parser.add_argument(
         "--weights",
         default="",
@@ -198,6 +207,13 @@ def main() -> None:
     params: dict[str, Any]
     if args.strategy == "momentum" and args.universe_skip:
         parser.error("--universe-skip applies to the multi-factor strategy only")
+    spec = weighting.WEIGHTED_MODELS.get(args.model)
+    if spec and (args.weights or args.universe_skip or args.strategy != "multifactor"):
+        parser.error(
+            "a weighted model takes neither --weights nor --universe-skip, "
+            "and needs the multi-factor strategy"
+        )
+    models = None
     if args.strategy == "momentum":
         momentum = MomentumParams(universe_size=args.universe, holdings=args.holdings)
         strategy = Momentum(
@@ -208,29 +224,37 @@ def main() -> None:
         )
         params = {k: str(v) for k, v in momentum.__dict__.items()}
     else:
+        model = spec.base if spec else parse_weights(MODELS[args.model], args.weights)
         multifactor = MultiFactorParams(
             universe_size=args.universe,
             holdings=args.holdings,
             universe_skip=args.universe_skip,
-            model=parse_weights(MODELS[args.model], args.weights),
+            model=model,
         )
         table = None
         if multifactor.fundamental_factors:
             table = fundamental_data.FundamentalTable(
                 pit.fundamentals("us", root=args.data_root)
             )
+        if spec:
+            # The same snapshot object as the backtest, so no row is realized after its end.
+            history = factor_ic.ic_history(snapshot, spec.base, args.universe, table)
+            models = weighting.schedule(spec, history, sorted(rebalance_on))
         strategy = MultiFactor(
             multifactor,
             exposure=schedule,
             fundamentals=table,
             vol_target=vol_target,
             rebalance_on=rebalance_on,
+            models=models,
         )
         params = {k: str(v) for k, v in multifactor.__dict__.items() if k != "model"}
-        params["model"] = multifactor.model.version
+        params["model"] = spec.version if spec else multifactor.model.version
         params["components"] = [c.__dict__ for c in multifactor.model.components]
         params["min_coverage"] = multifactor.model.min_coverage
         params["fundamentals_vintage"] = table.vintage if table else None
+        if spec:
+            params["weighting"] = spec.describe()
     started = datetime.now(UTC)
     result = backtest(
         snapshot,
@@ -288,6 +312,10 @@ def main() -> None:
         "annual_turnover": float(traded) / 2 / avg_equity / years,
         "elapsed_seconds": elapsed,
     }
+    if spec and models:
+        summary["weighting_path"] = weighting.weighting_path(spec, models.results)
+        weighting.weights_frame(spec, models.results).to_csv(run_dir / "weights.csv")
+        history.frame().to_csv(run_dir / "ic_history.csv")
     (run_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, default=str) + "\n"
     )

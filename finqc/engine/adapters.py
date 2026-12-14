@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 
@@ -9,6 +10,7 @@ import pandas as pd
 from trademaster.backtest import BacktestDay
 
 from finqc.features.fundamentals import FundamentalTable, factors
+from finqc.models.weighting import ModelSchedule
 from finqc.strategies.momentum import MomentumParams, momentum_weights
 from finqc.strategies.multifactor import MultiFactorParams, multifactor_weights
 from finqc.strategies.overlay import (
@@ -136,7 +138,9 @@ class MultiFactor(MonthlySelection):
     """Composite of stock factors (`finqc.strategies.multifactor`).
 
     Fundamental factors need `fundamentals`, the statements as known at each session; their
-    price ratios use the snapshot's as-of market cap.
+    price ratios use the snapshot's as-of market cap. With `models` (a weighted model,
+    `finqc.models.weighting`), each rebalance uses the composite scheduled for that session in
+    place of `params.model`, whose factors it may only reweight.
     """
 
     def __init__(
@@ -146,19 +150,28 @@ class MultiFactor(MonthlySelection):
         fundamentals: FundamentalTable | None = None,
         vol_target: VolTarget | None = None,
         rebalance_on: frozenset[date] | None = None,
+        models: ModelSchedule | None = None,
     ) -> None:
         super().__init__(exposure, vol_target, rebalance_on)
         self.params = params or MultiFactorParams()
         self.fundamentals = fundamentals
+        self.models = models
         self.universe_size = self.params.universe_size
         self.universe_skip = self.params.universe_skip
         self.window = self.params.window
         if self.params.fundamental_factors and fundamentals is None:
             raise ValueError("the model uses fundamental factors; pass `fundamentals`")
+        if models is not None and not models.factors <= set(self.params.model.factors):
+            raise ValueError(
+                "scheduled models may only reweight the params model's factors"
+            )
 
     def weights(self, session: date, closes: Closes, caps: Caps) -> dict[str, Decimal]:
+        params = self.params
+        if self.models is not None:
+            params = replace(params, model=self.models.at(session))
         fundamental = fundamental_values(self.fundamentals, session, caps)
-        return multifactor_weights(closes, self.params, fundamental)
+        return multifactor_weights(closes, params, fundamental)
 
 
 def fundamental_values(
