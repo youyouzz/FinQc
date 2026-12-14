@@ -11,6 +11,10 @@ eligible variant `data/snapshots/us-disc2019-elig2-b23b91a92c33`, built with
     python -m finqc.engine.snapshot --end 2019-12-31 --eligibility us_eligible@1
         --halt-exit halt_exit@1 --name-prefix us-disc2019-elig2
 
+Round 4 adds `data/snapshots/us-disc2019-elig3-b23b91a92c33`, the same with
+`--eligibility us_eligible@2 --name-prefix us-disc2019-elig3`
+(`docs/fundamental-loop/directions/R4-us_eligible2.md`).
+
 (`us-disc2019-elig-b23b91a92c33` is an earlier build with a superseded share-class rule and no
 halt exit; nothing uses it.)
 
@@ -48,6 +52,11 @@ ELIGIBLE_EVIDENCE = {
     '"halt_exit": "halt_exit@1", "min_price": 5.0, "tail": 63, "warmup": 300}',
     "eligibility_statements": "fundamentals/ttm/20261130T144616Z.parquet",
 }
+ELIGIBLE_2_EVIDENCE = {
+    **ELIGIBLE_EVIDENCE,
+    "universe_rules": '{"buffer": 1000, "cashout": 21, "eligibility": "us_eligible@2", '
+    '"halt_exit": "halt_exit@1", "min_price": 5.0, "tail": 63, "warmup": 300}',
+}
 DATE = re.compile(rb'"(\d{4}-\d{2}-\d{2})')
 
 
@@ -55,8 +64,9 @@ DATE = re.compile(rb'"(\d{4}-\d{2}-\d{2})')
     params=[
         ("us-disc2019-b23b91a92c33", FULL_EVIDENCE),
         ("us-disc2019-elig2-b23b91a92c33", ELIGIBLE_EVIDENCE),
+        ("us-disc2019-elig3-b23b91a92c33", ELIGIBLE_2_EVIDENCE),
     ],
-    ids=["disc2019", "disc2019-elig2"],
+    ids=["disc2019", "disc2019-elig2", "disc2019-elig3"],
 )
 def research(request: pytest.FixtureRequest) -> tuple[Path, dict[str, str]]:
     name, evidence = request.param

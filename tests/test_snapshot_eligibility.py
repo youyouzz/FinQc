@@ -367,3 +367,22 @@ def test_halt_exit_changes_nothing_without_halts(tmp_path: Path) -> None:
     assert with_rule["daily"] == plain["daily"]
     assert with_rule["manifest"]["listing"] == plain["manifest"]["listing"]
     assert plain["manifest"]["snapshot_id"] == FULL_SNAPSHOT_ID
+
+
+# Snapshot ids of the opt-in rules on these synthetic data, built by FinQc 83a394e, before
+# `us_eligible@2` existed. A different id means the output of `us_eligible@1` or `halt_exit@1`
+# changed; snapshots built with them must stay reproducible byte for byte.
+ELIGIBLE_ID = "2f34656a21db40135aea12cf3350e5034cac28800c29b96612cf25812b1e6c33"
+ELIGIBLE_CUT_ID = "f881d170305527645a3012906bed3c6ee17c7e6cc86881a4dd8345c0de0b11c3"
+HALT_EXIT_ID = "4e93a07be6f5aa3bf0eb9e62ebbdbecf0392a324f805892f70bb6fe4fdd7a3ff"
+
+
+def test_opt_in_outputs_are_pinned(market: Path, tmp_path: Path) -> None:
+    full = build(market, tmp_path, ELIGIBLE, name_prefix="us-elig")
+    cut = build(market, tmp_path, ELIGIBLE, end=END, name_prefix="us-elig-disc")
+    halt = build(
+        make_halt_market(tmp_path / "halt"), tmp_path, HALT_EXIT, name_prefix="h"
+    )
+    assert full["manifest"]["snapshot_id"] == ELIGIBLE_ID
+    assert cut["manifest"]["snapshot_id"] == ELIGIBLE_CUT_ID
+    assert halt["manifest"]["snapshot_id"] == HALT_EXIT_ID
