@@ -236,6 +236,47 @@ US_COMBINED_F2 = _combined_f2(
     (("idio_vol_1y", -1), ("max_return", -1)),
 )
 
+# F3 "seasonality" family (`docs/factor-loop/families/F3-季节性.md`). The seasonal factors need
+# at least 3 years of history, so no stock has them before 2013 in the discovery snapshot.
+
+# Evaluation only (`finqc.research.factor_ic`): the four seasonal factors next to the five price
+# factors. Its composite has no meaning; never backtest it.
+F3_IC = Composite(
+    "us_f3_ic@1",
+    (
+        Component("seasonal_same_month", 1.0, +1),
+        Component("seasonal_same_month_ex1", 1.0, +1),
+        Component("seasonal_other_month", 1.0, -1),
+        Component("seasonal_diff", 1.0, +1),
+        Component("momentum", 1.0, +1),
+        Component("high_proximity", 1.0, +1),
+        Component("reversal", 1.0, -1),
+        Component("volatility", 1.0, -1),
+        Component("max_return", 1.0, -1),
+    ),
+    min_coverage=0.5,
+)
+
+# `us_combined@1` unchanged plus a sixth "seasonal" family of equal weight. The other seasonal
+# factors carry no weight; `--weights` turns them on. 0.5 of the total weight 6 is the same 3.0
+# that `us_combined@1` asks (0.6 of 5), so without seasonal values the two select alike.
+US_COMBINED_F3 = Composite(
+    "us_combined_f3@1",
+    (
+        *US_COMBINED.components,
+        Component("seasonal_same_month", 1.0, +1),
+        Component("seasonal_same_month_ex1", 0.0, +1),
+        Component("seasonal_other_month", 0.0, -1),
+        Component("seasonal_diff", 0.0, +1),
+    ),
+    min_coverage=0.5,
+)
+
+# The same-month seasonal factor alone.
+F3_ONLY = Composite(
+    "us_f3_only@1", (Component("seasonal_same_month", 1.0, +1),), min_coverage=1.0
+)
+
 MODELS = {
     "price": US_PRICE,
     "combined": US_COMBINED,
@@ -248,4 +289,7 @@ MODELS = {
     "combined_f2_iv": US_COMBINED_F2_IV,
     "combined_f2_iv1y": US_COMBINED_F2_IV1Y,
     "combined_f2": US_COMBINED_F2,
+    "f3_ic": F3_IC,
+    "combined_f3": US_COMBINED_F3,
+    "f3_only": F3_ONLY,
 }

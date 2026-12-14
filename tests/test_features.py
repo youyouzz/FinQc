@@ -129,6 +129,19 @@ CASES: dict[str, Callable[[pd.Series, pd.Series], pd.Series]] = {
     "idio_vol_1y": lambda s, b: stock.idio_vol_1y(
         pd.DataFrame({"s": s, "b": b}), 40, 30, min_stocks=1
     )["s"],
+    # Seasonal factors with 30-session "years" and 3-session "months": values from row 90.
+    "seasonal_same_month": lambda s, _: stock.seasonal_same_month(
+        s, years=6, month=3, year=30, min_years=3
+    ),
+    "seasonal_same_month_ex1": lambda s, _: stock.seasonal_same_month_ex1(
+        s, years=6, month=3, year=30, min_years=3
+    ),
+    "seasonal_other_month": lambda s, _: stock.seasonal_other_month(
+        s, years=6, month=3, year=30, min_years=3
+    ),
+    "seasonal_diff": lambda s, _: stock.seasonal_diff(
+        s, years=6, month=3, year=30, min_years=3
+    ),
 }
 
 
@@ -238,7 +251,7 @@ def test_align_applies_the_publication_lag(tmp_path: Path) -> None:
     )
     assert lag0.tolist() == [3.0, 3.0, 3.3, 3.3]
     lagged = pit.macro_aligned("fred", "BAMLH0A0HYM2", market="us", root=tmp_path)
-    assert list(lagged.index.strftime("%Y%m%d")) == days
+    assert list(pd.DatetimeIndex(lagged.index).strftime("%Y%m%d")) == days
     # Session d sees observations dated on or before the previous session.
     assert np.isnan(lagged.iloc[0])
     assert lagged.tolist()[1:] == [3.0, 3.0, 3.3]

@@ -23,12 +23,22 @@ minus the last month's (the estimation and formation windows nearly coincide). D
 design choices: `docs/factor-loop/families/F2-残差动量和特质波动.md`. References: Blitz, Huij &
 Martens (2011) residual momentum; Gutierrez & Pirinsky (2007); Chaves (2016) idiosyncratic
 momentum against the market alone; Ang, Hodrick, Xing & Zhang (2006) idiosyncratic volatility.
+
+Seasonal factors (`seasonal_same_month`, `seasonal_same_month_ex1`, `seasonal_other_month`,
+`seasonal_diff`) average a stock's own returns in the same stretch of past years: the month that
+followed the session 252 * k sessions ago, against the other months of those years. Trading-day
+offsets stand in for calendar months because the panel carries no dates. They need up to 20
+years of closes (`SEASONAL_WINDOW`), far more than the one year the factors above use; `WINDOWS`
+and `window_for` say how many closes each factor needs, and `latest` hands every factor only its
+own window, so a long panel leaves the one-year factors unchanged. Definitions and design
+choices: `docs/factor-loop/families/F3-季节性.md`. References: Heston & Sadka (2008) same-month
+seasonality; Keloharju, Linnainmaa & Nyberg (2016) same-month versus other-month returns.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -233,6 +243,116 @@ def idio_vol_1y(
     return _residual_vol(close, n, min_obs, min_stocks)
 
 
+# --- seasonal factors: same stretch of past years, per stock ---------------------------------
+
+SEASONAL_YEARS = 20  # K_max: the most past years a seasonal average uses.
+SEASONAL_WINDOW = YEAR * SEASONAL_YEARS + 1  # Closes the seasonal factors need: 5041.
+
+
+def _check_seasonal(years: int, month: int, year: int, min_years: int) -> None:
+    if not 0 < month < year:
+        raise ValueError("need 0 < month < year")
+    if years < 1 or min_years < 1:
+        raise ValueError("years and min_years must be positive")
+
+
+def _log_close[Panel: (pd.Series, pd.DataFrame)](close: Panel) -> Panel:
+    """ln(close); closes that are missing or not positive give NaN."""
+    return np.log(close.where(close > 0))  # type: ignore[return-value]
+
+
+def _same_period[Panel: (pd.Series, pd.DataFrame)](
+    log: Panel, k: int, month: int, year: int
+) -> Panel:
+    """s_k: log return from `year * k` to `year * k - month` sessions ago."""
+    return log.shift(year * k - month) - log.shift(year * k)
+
+
+def _other_months[Panel: (pd.Series, pd.DataFrame)](
+    log: Panel, k: int, month: int, year: int
+) -> Panel:
+    """o_k: log return from `year * k - month` to `year * (k - 1)` sessions ago, per month."""
+    months = (year - month) / month  # 231 / 21 = 11 by default.
+    return (log.shift(year * (k - 1)) - log.shift(year * k - month)) / months
+
+
+def _year_mean[Panel: (pd.Series, pd.DataFrame)](
+    close: Panel, terms: list[Panel], min_years: int
+) -> Panel:
+    """Mean of the terms present at each row; NaN with fewer than `min_years`, or no close."""
+    total = (close * 0.0).fillna(0.0)
+    count = total.copy()
+    for term in terms:
+        total = total + term.fillna(0.0)
+        count = count + term.notna()
+    return _today((total / count).where(count >= min_years), close)
+
+
+def seasonal_same_month[Panel: (pd.Series, pd.DataFrame)](
+    close: Panel,
+    years: int = SEASONAL_YEARS,
+    month: int = MONTH,
+    year: int = YEAR,
+    min_years: int = 3,
+) -> Panel:
+    """Mean of s_k over k = 1 .. `years`: the month after the session k years ago.
+
+    Heston & Sadka (2008), Keloharju et al. (2016) same-month return. Needs `min_years` years.
+    """
+    _check_seasonal(years, month, year, min_years)
+    log = _log_close(close)
+    terms = [_same_period(log, k, month, year) for k in range(1, years + 1)]
+    return _year_mean(close, terms, min_years)
+
+
+def seasonal_same_month_ex1[Panel: (pd.Series, pd.DataFrame)](
+    close: Panel,
+    years: int = SEASONAL_YEARS,
+    month: int = MONTH,
+    year: int = YEAR,
+    min_years: int = 3,
+) -> Panel:
+    """`seasonal_same_month` without year 1, which lies inside the 12-1 momentum window."""
+    _check_seasonal(years, month, year, min_years)
+    log = _log_close(close)
+    terms = [_same_period(log, k, month, year) for k in range(2, years + 1)]
+    return _year_mean(close, terms, min_years)
+
+
+def seasonal_other_month[Panel: (pd.Series, pd.DataFrame)](
+    close: Panel,
+    years: int = SEASONAL_YEARS,
+    month: int = MONTH,
+    year: int = YEAR,
+    min_years: int = 3,
+) -> Panel:
+    """Mean of o_k over k = 2 .. `years`: the other months of past years, per month.
+
+    Keloharju et al. (2016) other-month return, skipping the last 11 months (year 1).
+    """
+    _check_seasonal(years, month, year, min_years)
+    log = _log_close(close)
+    terms = [_other_months(log, k, month, year) for k in range(2, years + 1)]
+    return _year_mean(close, terms, min_years)
+
+
+def seasonal_diff[Panel: (pd.Series, pd.DataFrame)](
+    close: Panel,
+    years: int = SEASONAL_YEARS,
+    month: int = MONTH,
+    year: int = YEAR,
+    min_years: int = 3,
+) -> Panel:
+    """Mean of s_k - o_k over k = 2 .. `years` with both present: same month minus the others."""
+    _check_seasonal(years, month, year, min_years)
+    log = _log_close(close)
+    terms = [
+        _same_period(log, k, month, year) - _other_months(log, k, month, year)
+        for k in range(2, years + 1)
+    ]
+    return _year_mean(close, terms, min_years)
+
+
 FACTORS: dict[str, Callable[[pd.DataFrame], pd.DataFrame]] = {
     "momentum": momentum,
     "reversal": reversal,
@@ -244,6 +364,10 @@ FACTORS: dict[str, Callable[[pd.DataFrame], pd.DataFrame]] = {
     "market_beta": market_beta,
     "idio_vol": idio_vol,
     "idio_vol_1y": idio_vol_1y,
+    "seasonal_same_month": seasonal_same_month,
+    "seasonal_same_month_ex1": seasonal_same_month_ex1,
+    "seasonal_other_month": seasonal_other_month,
+    "seasonal_diff": seasonal_diff,
 }
 
 # Factors whose value depends on the other stocks in the panel (through `market_return`).
@@ -251,7 +375,32 @@ CROSS_SECTIONAL = frozenset(
     {"resid_momentum", "resid_momentum_raw", "market_beta", "idio_vol", "idio_vol_1y"}
 )
 
+# Closes per stock a factor needs, when not `WINDOW`.
+WINDOWS: dict[str, int] = {
+    "seasonal_same_month": SEASONAL_WINDOW,
+    "seasonal_same_month_ex1": SEASONAL_WINDOW,
+    "seasonal_other_month": SEASONAL_WINDOW,
+    "seasonal_diff": SEASONAL_WINDOW,
+}
+
+
+def window_for(factors: Iterable[str]) -> int:
+    """Closes per stock the price factors among `factors` need (`WINDOW` if there are none)."""
+    return max(
+        (WINDOWS.get(name, WINDOW) for name in factors if name in FACTORS),
+        default=WINDOW,
+    )
+
 
 def latest(close: pd.DataFrame, factors: tuple[str, ...]) -> pd.DataFrame:
-    """Each factor's value at the last session: one row per stock, one column per factor."""
-    return pd.DataFrame({name: FACTORS[name](close).iloc[-1] for name in factors})
+    """Each factor's value at the last session: one row per stock, one column per factor.
+
+    Each factor sees only its own window (the last `WINDOWS.get(name, WINDOW)` rows), so a
+    panel made longer for the seasonal factors leaves the others exactly as on 253 rows.
+    """
+    return pd.DataFrame(
+        {
+            name: FACTORS[name](close.iloc[-WINDOWS.get(name, WINDOW) :]).iloc[-1]
+            for name in factors
+        }
+    )

@@ -13,7 +13,8 @@ direction.
 This is a descriptive tool with no costs or trading rules. Results are exploratory unless the
 run was preregistered; do not use it on a holdout period.
 
-Writes `summary.json` and `monthly.csv` under `data/runs/factor-ic/`.
+Writes `summary.json` and `monthly.csv` under `data/runs/factor-ic/`. `monthly.csv` also counts,
+per factor, the stocks that have it and a forward return (`n_<factor>`).
 """
 
 from __future__ import annotations
@@ -63,7 +64,9 @@ def cross_section(
     """Direction-adjusted factors, composite and forward return per stock at one rebalance."""
     day = snapshot.day(session)
     universe = select_universe(day.scores(MARKET_CAP), universe_size)
-    closes = {s: day.closes(s, adjusted=True, limit=stock.WINDOW) for s in universe}
+    # Closes per stock as `MultiFactorParams.window` decides them (253, or 5041 if seasonal).
+    limit = stock.window_for(model.factors)
+    closes = {s: day.closes(s, adjusted=True, limit=limit) for s in universe}
     caps = day.scores(MARKET_CAP)
     fundamental = fundamental_values(table, session, {s: caps[s] for s in universe})
     values = factor_values(closes, model.factors, fundamental)
@@ -147,6 +150,8 @@ def main() -> None:
             top = xs.loc[ranks[name] > 0.8, "forward"].mean()
             bottom = xs.loc[ranks[name] <= 0.2, "forward"].mean()
             row[f"spread_{name}"] = top - bottom
+        for name in model.factors:  # Stocks with the factor and a forward return.
+            row[f"n_{name}"] = int(xs[name].notna().sum())
         rows.append(row)
         correlations.append(ranks[list(model.factors)].corr())
         print(f"{session} {len(xs)} stocks  composite IC {row['ic_composite']:+.3f}")

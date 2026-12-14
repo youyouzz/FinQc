@@ -166,6 +166,36 @@ _SPECS: tuple[FeatureSpec, ...] = (
         stock.idio_vol_1y,
         "annualized residual sd of the 252-session market regression",
     ),
+    # F3: a stock's own returns in the same stretch of past years, 252 * k sessions back, k <= 20,
+    # at least 3 years; `docs/factor-loop/families/F3-季节性.md`.
+    FeatureSpec(
+        "seasonal_same_month",
+        "1",
+        "instrument",
+        stock.seasonal_same_month,
+        "mean log return over sessions 252k..252k-21 back, k = 1..20, at least 3 years",
+    ),
+    FeatureSpec(
+        "seasonal_same_month_ex1",
+        "1",
+        "instrument",
+        stock.seasonal_same_month_ex1,
+        "seasonal_same_month over k = 2..20 (without the year inside momentum), at least 3",
+    ),
+    FeatureSpec(
+        "seasonal_other_month",
+        "1",
+        "instrument",
+        stock.seasonal_other_month,
+        "mean monthly log return over sessions 252k-21..252(k-1) back, k = 2..20, at least 3",
+    ),
+    FeatureSpec(
+        "seasonal_diff",
+        "1",
+        "instrument",
+        stock.seasonal_diff,
+        "mean of same-month minus other-month log return over k = 2..20, at least 3 years",
+    ),
 )
 
 # Fundamental factors: statement items as known at the session (`FundamentalTable.at`) and the
