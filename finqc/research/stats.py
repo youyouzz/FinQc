@@ -10,11 +10,15 @@
 - `sharpe_difference_interval` (Politis & Romano 1994 stationary bootstrap, or the circular block
   bootstrap of Politis & Romano 1992; paired resampling as in Ledoit & Wolf 2008): a confidence
   interval for the annualized Sharpe difference of two strategies measured on the same days.
+- `cagr_difference_interval` (same paired block bootstrap): a confidence interval for the
+  difference in annualized return (CAGR) of two series measured on the same days, e.g. a strategy
+  and SPY (candidate gate 1 of `docs/fundamental-loop/README.md`).
 - `optimal_block_length` (Politis & White 2004, corrected by Patton, Politis & White 2009): the
   automatic block length for the stationary bootstrap.
 
 Sharpe ratios here are per period (not annualized), except where a name or field says annual;
-returns are simple per-period returns.
+returns are simple per-period returns. CAGR here is per trading period:
+`prod(1 + r) ** (periods_per_year / n) - 1` for `n` returns.
 """
 
 from __future__ import annotations
@@ -261,6 +265,102 @@ def sharpe_difference_interval(
         upper=float(upper),
         confidence=confidence,
         std_error=float(np.nanstd(values, ddof=1)),
+        block_length=float(block_length),
+        replications=replications,
+        method=method,
+        periods=n,
+    )
+
+
+@dataclass(frozen=True)
+class CagrDifference:
+    """`CAGR_a - CAGR_b` (fractions, e.g. 0.01 = 1 pp) with a block bootstrap percentile
+    interval."""
+
+    difference: float
+    cagr_a: float
+    cagr_b: float
+    lower: float
+    upper: float
+    confidence: float
+    std_error: float  # Standard deviation of the bootstrap differences.
+    block_length: float
+    replications: int
+    method: str
+    periods: int
+
+
+def cagr(returns: Sequence[float] | np.ndarray, periods_per_year: int = 252) -> float:
+    """Annualized return of simple per-period returns: `prod(1 + r) ** (ppy / n) - 1`."""
+    r = np.asarray(returns, dtype=float)
+    return math.expm1(float(np.log1p(r).sum()) * periods_per_year / len(r))
+
+
+def cagr_difference_interval(
+    a: Sequence[float] | np.ndarray,
+    b: Sequence[float] | np.ndarray,
+    *,
+    block_length: float | None = None,
+    replications: int = 2000,
+    confidence: float = 0.90,
+    periods_per_year: int = 252,
+    method: Literal["stationary", "circular"] = "stationary",
+    seed: int = 20261214,
+    chunk: int = 250,
+) -> CagrDifference:
+    """Annualized-return difference `CAGR_a - CAGR_b` of two paired simple-return series, with a
+    block bootstrap percentile interval.
+
+    Resampling is the same as `sharpe_difference_interval`: both series with the same day
+    indices, in blocks (stationary or circular), in chunks of `chunk` replications, with a fixed
+    `seed`. Each replication's CAGR is `expm1(sum(log1p(r)) * periods_per_year / n)`.
+
+    `block_length=None` picks it automatically, the same way as for the Sharpe difference: the
+    largest Politis-White length among `a`, `b`, `a^2` and `b^2` (a compounded return depends on
+    the mean and, through volatility drag, on the variance, so the squares matter too).
+    """
+    x = np.asarray(a, dtype=float)
+    y = np.asarray(b, dtype=float)
+    if x.shape != y.shape or x.ndim != 1:
+        raise ValueError("a and b must be 1-D series of the same length")
+    if not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError("returns must be finite")
+    if (x <= -1).any() or (y <= -1).any():
+        raise ValueError("returns must be above -100%")
+    if not 0 < confidence < 1:
+        raise ValueError("confidence must be in (0, 1)")
+    if replications < 2 or chunk < 1:
+        raise ValueError("need at least two replications and a positive chunk")
+    n = len(x)
+    if n < 3:
+        raise ValueError("need at least three periods")
+    if block_length is None:
+        block_length = max(optimal_block_length(s) for s in (x, y, x**2, y**2))
+    if block_length < 1:
+        raise ValueError("block_length must be >= 1")
+    lx, ly = np.log1p(x), np.log1p(y)
+    scale = periods_per_year / n
+    cagr_a, cagr_b = cagr(x, periods_per_year), cagr(y, periods_per_year)
+    rng = np.random.default_rng(seed)
+    draws = []
+    for done in range(0, replications, chunk):
+        size = min(chunk, replications - done)
+        idx = bootstrap_indices(n, size, block_length, rng, method)
+        draws.append(
+            np.expm1(lx[idx].sum(axis=1) * scale)
+            - np.expm1(ly[idx].sum(axis=1) * scale)
+        )
+    values = np.concatenate(draws)
+    tail = (1 - confidence) / 2
+    lower, upper = np.quantile(values, [tail, 1 - tail])
+    return CagrDifference(
+        difference=cagr_a - cagr_b,
+        cagr_a=cagr_a,
+        cagr_b=cagr_b,
+        lower=float(lower),
+        upper=float(upper),
+        confidence=confidence,
+        std_error=float(np.std(values, ddof=1)),
         block_length=float(block_length),
         replications=replications,
         method=method,

@@ -1,5 +1,5 @@
 """Probabilistic and deflated Sharpe ratio, the probability of backtest overfitting, and the block
-bootstrap interval for a Sharpe difference."""
+bootstrap intervals for a Sharpe difference and an annualized-return difference."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import pytest
 
 from finqc.research.stats import (
     bootstrap_indices,
+    cagr,
+    cagr_difference_interval,
     deflated_sharpe,
     expected_max_sharpe,
     optimal_block_length,
@@ -152,3 +154,68 @@ def test_sharpe_difference_rejects_bad_input() -> None:
         sharpe_difference_interval(a, b, block_length=0.5)
     with pytest.raises(ValueError):
         sharpe_difference_interval(a, b, confidence=1.0)
+
+
+def test_cagr_compounds_simple_returns() -> None:
+    r = rng.normal(0.0004, 0.01, 504)
+    assert cagr(r) == pytest.approx(np.prod(1 + r) ** (252 / 504) - 1)
+    assert cagr(np.full(252, 0.001)) == pytest.approx(1.001**252 - 1)
+
+
+def test_cagr_difference_of_a_series_with_itself_is_zero() -> None:
+    a, _ = _paired()
+    result = cagr_difference_interval(a, a)
+    assert result.difference == 0
+    assert result.lower == 0 and result.upper == 0
+    assert result.cagr_a == result.cagr_b == pytest.approx(cagr(a))
+
+
+def test_cagr_difference_of_a_constant_offset_is_analytic() -> None:
+    flat = cagr_difference_interval(np.full(500, 0.0005), np.full(500, 0.0003))
+    assert flat.difference == pytest.approx(1.0005**252 - 1.0003**252)
+    assert flat.lower == pytest.approx(flat.difference)
+    assert flat.upper == pytest.approx(flat.difference)
+    # A constant daily edge c compounded on top of b: (1 + CAGR_a) = (1 + CAGR_b)(1 + c)^252.
+    _, base = _paired()
+    edge = 0.0002
+    cand = (1 + base) * (1 + edge) - 1
+    result = cagr_difference_interval(cand, base)
+    growth = 1 + cagr(base)
+    assert result.difference == pytest.approx(growth * ((1 + edge) ** 252 - 1))
+    assert result.lower < result.difference < result.upper
+    assert result.lower > 0  # Every resample keeps the edge.
+
+
+def test_cagr_difference_interval_is_reproducible_and_contains_the_estimate() -> None:
+    cand, base = _paired(edge=0.0001)
+    first = cagr_difference_interval(cand, base, block_length=10)
+    assert cagr_difference_interval(cand, base, block_length=10) == first
+    assert first.lower < first.difference < first.upper
+    assert first.difference == pytest.approx(cagr(cand) - cagr(base))
+    assert first.replications == 2000 and first.confidence == 0.90
+    other = cagr_difference_interval(cand, base, block_length=10, seed=1)
+    assert other.lower != first.lower
+    chunked = cagr_difference_interval(cand, base, block_length=10, chunk=97)
+    assert chunked.std_error == pytest.approx(first.std_error, rel=0.1)
+    auto = cagr_difference_interval(cand, base, method="circular")
+    assert auto.block_length >= 1 and auto.method == "circular"
+    assert auto.lower < auto.difference < auto.upper
+
+
+def test_cagr_difference_rejects_bad_input() -> None:
+    a, b = _paired(n=100)
+    with pytest.raises(ValueError):
+        cagr_difference_interval(a, b[:-1])
+    with pytest.raises(ValueError):
+        cagr_difference_interval(a, b, block_length=0.5)
+    with pytest.raises(ValueError):
+        cagr_difference_interval(a, b, confidence=0.0)
+    with pytest.raises(ValueError):
+        cagr_difference_interval(a[:2], b[:2])
+    bad = a.copy()
+    bad[3] = np.nan
+    with pytest.raises(ValueError):
+        cagr_difference_interval(bad, b)
+    bad[3] = -1.0
+    with pytest.raises(ValueError):
+        cagr_difference_interval(bad, b)
