@@ -12,6 +12,9 @@
     python -m finqc.research.us_equity <snapshot> --strategy universe --weighting cap  # top 500
     python -m finqc.research.us_equity <snapshot> --strategy universe --universe 1000
     python -m finqc.research.us_equity <snapshot> --model combined --weighting cap --max-weight 0.1
+    python -m finqc.research.us_equity <snapshot> --strategy universe --weighting cap \
+        --tilt cap_tilt_qp@1 --tilt-k 1.5 --tilt-signals gp,buyback  # D2 tilt
+    python -m finqc.research.us_equity <snapshot> --slippage-bp 20            # double costs
 
 Writes the replayable TradeMaster bundle (`request.json`, `result.json`) and `summary.json`
 under `data/runs/us-equity/`. Benchmarks are SPY and `--benchmark` (adjusted closes from the same
@@ -20,7 +23,12 @@ cleaned data). A weighted model (`finqc.models.weighting`) also writes `weights.
 snapshot. `--strategy universe` holds every stock in the universe, weighted equally or, with
 `--weighting cap`, by as-of market cap (`cap_weight@1`, optionally at most `--max-weight` each);
 `--weighting cap` also weights the multi-factor holdings by market cap. A `buffer@1` construction (`--buffer-exit`, `--min-hold`) also writes
-`selections.csv`, what happened to each stock involved at each rebalance.
+`selections.csv`, what happened to each stock involved at each rebalance. A `cap_tilt_qp@1` tilt
+(`--tilt`, universe strategy with `--weighting cap`; `finqc.strategies.tilt`) scores the universe
+on the statements known at each rebalance and writes `tilts.csv`, one row per rebalance and stock.
+`--fundamentals-vintage` pins the statement download used; `--slippage-bp` sets the per-side cost
+(default 10 bp). Options left at their defaults add nothing to the recorded params, so earlier
+runs keep their configuration hash.
 """
 
 from __future__ import annotations
@@ -32,6 +40,7 @@ import json
 import math
 import subprocess
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from itertools import pairwise
@@ -44,6 +53,7 @@ from finqc.engine import Policy, Snapshot, backtest
 from finqc.engine.adapters import Momentum, MonthlySelection, MultiFactor, Universe
 from finqc.features import fundamentals as fundamental_data
 from finqc.features import market, pit, regime
+from finqc.features.tilt_scores import DEFAULT_FINANCIALS_RATIO
 from finqc.models import weighting
 from finqc.models.combine import MODELS, Composite
 from finqc.research import factor_ic
@@ -55,6 +65,14 @@ from finqc.strategies.portfolio import (
     CAP_WEIGHT,
     WEIGHTINGS,
     monthly_rebalance_sessions,
+)
+from finqc.strategies.tilt import (
+    DEFAULT_K,
+    FLOOR,
+    LOG_COLUMNS,
+    TILTS,
+    TiltParams,
+    parse_signals,
 )
 
 STRATEGY_VERSIONS = {
@@ -76,6 +94,92 @@ POLICY = Policy(
     max_attempts=5,
     enforce_price_limits=False,
 )
+DEFAULT_SLIPPAGE_BP = Decimal(10)
+VINTAGE_FORMAT = "%Y%m%dT%H%M%SZ"  # Fundamentals download names, e.g. 20261130T144616Z.
+DEFAULT_SIGNALS = "gp,buyback"
+
+
+def cost_policy(slippage_bp: Decimal) -> Policy:
+    """`POLICY` with `slippage_bp` per side (whole ppm only); only the slippage changes."""
+    ppm = slippage_bp * 100
+    if slippage_bp < 0 or ppm != ppm.to_integral_value():
+        raise ValueError("slippage must be >= 0 bp in steps of 0.01 bp")
+    return replace(POLICY, slippage_ppm=int(ppm))
+
+
+def cost_params(slippage_bp: Decimal) -> dict[str, Any]:
+    """Params entry for a non-default cost (empty at the default 10 bp)."""
+    if slippage_bp == DEFAULT_SLIPPAGE_BP:
+        return {}
+    return {"slippage_bp": f"{slippage_bp.normalize():f}"}
+
+
+def parse_vintage(text: str) -> datetime:
+    """`20261130T144616Z` -> that UTC time (`pit.fundamentals(vintage=...)` cutoff)."""
+    return datetime.strptime(text, VINTAGE_FORMAT).replace(tzinfo=UTC)
+
+
+def tilt_params(
+    tilt: TiltParams | None, table: fundamental_data.FundamentalTable | None
+) -> dict[str, Any]:
+    """Params entries of a tilt run (empty without a tilt)."""
+    if tilt is None:
+        return {}
+    assert table is not None
+    params = tilt.describe()
+    params["fundamentals_vintage"] = table.vintage
+    if table.availability != pit.VENDOR:
+        params["fundamentals_availability"] = table.availability
+    return params
+
+
+def tilt_rows(log: Sequence[tuple[date, Any]]) -> list[dict[str, Any]]:
+    """`tilts.csv` rows: one per rebalance and stock of the universe."""
+    rows: list[dict[str, Any]] = []
+    for session, table in log:
+        for symbol, row in table.iterrows():
+            rows.append({
+                "session": session.isoformat(),
+                "instrument_id": symbol,
+                "market_cap": row["market_cap"],
+                **{c: row[c] for c in LOG_COLUMNS},
+                "cap_weight": row["cap_weight"],
+                "weight": row["weight"],
+            })  # fmt: skip
+    return rows
+
+
+TILT_ROW_COLUMNS = [
+    "session",
+    "instrument_id",
+    "market_cap",
+    *LOG_COLUMNS,
+    "cap_weight",
+    "weight",
+]
+
+
+def tilt_path(log: Sequence[tuple[date, Any]]) -> dict[str, Any]:
+    """Averages over the rebalances: active share against the cap weights (half the summed
+    absolute difference, both normalized to 1), and the cap weight (normalized) of stocks at the
+    multiplier floor and of `financial_proxy@1` stocks."""
+    active, floor, financial = [], [], []
+    for _, table in log:
+        cap = table["cap_weight"] / table["cap_weight"].sum()
+        weight = table["weight"] / table["weight"].sum()
+        active.append(0.5 * float((weight - cap).abs().sum()))
+        floor.append(float(cap[table["m"] <= FLOOR].sum()))
+        financial.append(float(cap[table["financial"].astype(bool)].sum()))
+
+    def mean(values: list[float]) -> float | None:
+        return sum(values) / len(values) if values else None
+
+    return {
+        "rebalances": len(log),
+        "mean_active_share": mean(active),
+        "mean_cap_weight_at_floor": mean(floor),
+        "mean_cap_weight_financial_proxy": mean(financial),
+    }
 
 
 def performance(sessions: Sequence[date], values: Sequence[float]) -> dict[str, float]:
@@ -302,8 +406,90 @@ def main() -> None:
         default=pit.VENDOR,
         help="statement availability rule: vendor dates or conservative@1 (estimated +120d)",
     )
+    parser.add_argument(
+        "--tilt",
+        choices=TILTS,
+        help="universe strategy with --weighting cap: tilt the cap weights (D2)",
+    )
+    parser.add_argument(
+        "--tilt-k",
+        type=float,
+        help=f"with --tilt: multiplier slope k >= 0 (default {DEFAULT_K:g})",
+    )
+    parser.add_argument(
+        "--tilt-signals",
+        help=f"with --tilt: scores averaged into z, gp and/or buyback (default {DEFAULT_SIGNALS})",
+    )
+    parser.add_argument(
+        "--financials-ratio",
+        type=float,
+        help="with --tilt: financial_proxy@1 assets / revenue ratio "
+        f"(default {DEFAULT_FINANCIALS_RATIO:g})",
+    )
+    parser.add_argument(
+        "--fundamentals-vintage",
+        help="fundamentals download to use, e.g. 20261130T144616Z (default: the latest)",
+    )
+    parser.add_argument(
+        "--slippage-bp",
+        type=Decimal,
+        default=DEFAULT_SLIPPAGE_BP,
+        help="cost per side in basis points (default 10)",
+    )
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     args = parser.parse_args()
+    try:
+        policy = cost_policy(args.slippage_bp)
+    except ValueError as error:
+        parser.error(f"--slippage-bp: {error}")
+    tilt_options = (args.tilt_k, args.tilt_signals, args.financials_ratio)
+    tilt: TiltParams | None = None
+    if args.tilt is None and any(v is not None for v in tilt_options):
+        parser.error("--tilt-k, --tilt-signals and --financials-ratio need --tilt")
+    if args.tilt is not None:
+        if (
+            args.strategy != "universe"
+            or args.weighting != "cap"
+            or args.max_weight is not None
+        ):
+            parser.error(
+                "--tilt needs --strategy universe --weighting cap and no --max-weight"
+            )
+        try:
+            tilt = TiltParams(
+                k=DEFAULT_K if args.tilt_k is None else args.tilt_k,
+                signals=parse_signals(args.tilt_signals or DEFAULT_SIGNALS),
+                financials_ratio=DEFAULT_FINANCIALS_RATIO
+                if args.financials_ratio is None
+                else args.financials_ratio,
+            )
+        except ValueError as error:
+            parser.error(f"--tilt: {error}")
+    vintage = None
+    if args.fundamentals_vintage is not None:
+        try:
+            vintage = parse_vintage(args.fundamentals_vintage)
+        except ValueError:
+            parser.error("--fundamentals-vintage must look like 20261130T144616Z")
+
+    def load_fundamentals() -> fundamental_data.FundamentalTable:
+        table = fundamental_data.FundamentalTable(
+            pit.fundamentals(
+                "us",
+                root=args.data_root,
+                availability=args.availability,
+                vintage=vintage,
+            )
+        )
+        if (
+            vintage is not None
+            and table.vintage != f"{args.fundamentals_vintage}.parquet"
+        ):
+            parser.error(
+                f"--fundamentals-vintage {args.fundamentals_vintage}: found {table.vintage}"
+            )
+        return table
+
     try:
         construction = buffer_rule(args.buffer_exit, args.min_hold, args.holdings)
     except ValueError as error:
@@ -358,6 +544,7 @@ def main() -> None:
             "and needs the multi-factor strategy"
         )
     models = None
+    table: fundamental_data.FundamentalTable | None = None
     if args.strategy == "momentum":
         momentum = MomentumParams(universe_size=args.universe, holdings=args.holdings)
         strategy = Momentum(
@@ -368,6 +555,7 @@ def main() -> None:
         )
         params = {k: str(v) for k, v in momentum.__dict__.items()}
     elif args.strategy == "universe":
+        table = load_fundamentals() if tilt is not None else None
         universe = Universe(
             universe_size=args.universe,
             universe_skip=args.universe_skip,
@@ -376,6 +564,8 @@ def main() -> None:
             exposure=schedule,
             vol_target=vol_target,
             rebalance_on=rebalance_on,
+            tilt=tilt,
+            fundamentals=table,
         )
         strategy = universe
         params = {
@@ -385,6 +575,7 @@ def main() -> None:
             "holding_weights": "equal",
             "max_weight": None,
             **weighting_params(args.weighting, args.max_weight),
+            **tilt_params(tilt, table),
         }
     else:
         model = spec.base if spec else parse_weights(MODELS[args.model], args.weights)
@@ -396,11 +587,7 @@ def main() -> None:
         )
         table = None
         if multifactor.fundamental_factors:
-            table = fundamental_data.FundamentalTable(
-                pit.fundamentals(
-                    "us", root=args.data_root, availability=args.availability
-                )
-            )
+            table = load_fundamentals()
         if spec:
             # The same snapshot object as the backtest, so no row is realized after its end.
             history = factor_ic.ic_history(snapshot, spec.base, args.universe, table)
@@ -428,13 +615,16 @@ def main() -> None:
         if construction is not None:
             params["construction"] = dict(construction.__dict__)
         params.update(weighting_params(args.weighting, args.max_weight))
+    if args.fundamentals_vintage is not None and table is None:
+        parser.error("--fundamentals-vintage needs a run that reads fundamentals")
+    params.update(cost_params(args.slippage_bp))
     started = datetime.now(UTC)
     result = backtest(
         snapshot,
         strategy,
         schedule=args.schedule,
         initial_cash=args.initial_cash,
-        policy=POLICY,
+        policy=policy,
         detail=True,
     )
     elapsed = (datetime.now(UTC) - started).total_seconds()
@@ -469,7 +659,7 @@ def main() -> None:
         "params": params,
         "overlay": overlay,
         "risk": risk,
-        "policy": {k: str(v) for k, v in POLICY.__dict__.items()},
+        "policy": {k: str(v) for k, v in policy.__dict__.items()},
         "snapshot_id": snapshot.snapshot_id,
         "trademaster_commit": git_commit(Path("TradeMaster")),
         "finqc_commit": git_commit(Path(".")),
@@ -489,6 +679,13 @@ def main() -> None:
         summary["weighting_path"] = weighting.weighting_path(spec, models.results)
         weighting.weights_frame(spec, models.results).to_csv(run_dir / "weights.csv")
         history.frame().to_csv(run_dir / "ic_history.csv")
+    if tilt is not None:
+        assert isinstance(strategy, Universe)
+        summary["tilt_path"] = tilt_path(strategy.tilt_log)
+        with (run_dir / "tilts.csv").open("w", newline="") as file:
+            writer = csv.DictWriter(file, TILT_ROW_COLUMNS, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(tilt_rows(strategy.tilt_log))
     if construction is not None:
         assert isinstance(strategy, MultiFactor)
         log = strategy.selection_log

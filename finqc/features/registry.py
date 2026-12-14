@@ -10,14 +10,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from finqc.features import fundamentals, macro, market, price, stock
+from finqc.features import fundamentals, macro, market, price, stock, tilt_scores
 
 
 @dataclass(frozen=True)
 class FeatureSpec:
     id: str
     version: str
-    scope: Literal["market", "instrument", "cross_section", "fundamental"]
+    scope: Literal[
+        "market", "instrument", "cross_section", "fundamental", "fundamental_score"
+    ]
     fn: Callable[..., Any]
     description: str
 
@@ -211,6 +213,35 @@ _SPECS += tuple(
         ),
     )
     for name in fundamentals.FACTORS
+)
+
+# D2 profitability / buyback tilt (`docs/fundamental-loop/directions/D2-盈利回购倾斜.md`): flags
+# and scores of the statement items known at the session (`FundamentalTable.at`), the scores
+# ranked within the universe (`tilt_scores`). Scope `fundamental_score`; point-in-time use is
+# tested in tests/test_cap_tilt.py.
+_SPECS += (
+    FeatureSpec(
+        "financial_proxy",
+        "1",
+        "fundamental_score",
+        tilt_scores.financial_proxy,
+        "revenue missing or <= 0, assets / revenue > 6, gross profit >= 0.97 x revenue, "
+        "or gross profit <= 0",
+    ),
+    FeatureSpec(
+        "profitability_score",
+        "1",
+        "fundamental_score",
+        tilt_scores.profitability_score,
+        "gross profit / assets ranked to [-1, 1] among non-financial_proxy stocks; else 0",
+    ),
+    FeatureSpec(
+        "buyback_score",
+        "1",
+        "fundamental_score",
+        tilt_scores.buyback_score,
+        "-share_growth ranked to [-1, 1] within the universe; missing 0",
+    ),
 )
 
 FEATURES: dict[str, FeatureSpec] = {spec.key: spec for spec in _SPECS}

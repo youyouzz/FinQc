@@ -31,11 +31,13 @@ from finqc.strategies.overlay import (
 )
 from finqc.strategies.portfolio import (
     WEIGHTINGS,
+    cap_weights,
     drop_untraded,
     holding_weights,
     is_rebalance,
     select_universe,
 )
+from finqc.strategies.tilt import TiltParams, tilt_multipliers, tilted_caps
 
 MARKET_CAP = "market_cap"  # Snapshot feature: eligible stocks' market cap, else None.
 
@@ -248,6 +250,12 @@ class Universe(MonthlySelection):
 
     With `weighting="cap"`, `universe_size=500` and no overlay this replicates a cap-weighted
     large-cap index rebalanced monthly. Calendar, exits and overlays are `MonthlySelection`'s.
+
+    With `tilt` (`cap_tilt_qp@1`, `finqc.strategies.tilt`; needs `weighting="cap"`, no
+    `max_weight`, and `fundamentals`), each rebalance scores the held stocks on the statements
+    known at the session (`fundamentals.at`) and weights cap * multiplier instead of cap. Each
+    rebalance appends its session and a frame (`LOG_COLUMNS` plus `market_cap`, `cap_weight`
+    and `weight`) to `tilt_log`.
     """
 
     window = 1  # Only today's close: is the stock trading?
@@ -262,8 +270,19 @@ class Universe(MonthlySelection):
         exposure: ExposureSchedule | None = None,
         vol_target: VolTarget | None = None,
         rebalance_on: frozenset[date] | None = None,
+        tilt: TiltParams | None = None,
+        fundamentals: FundamentalTable | None = None,
     ) -> None:
         super().__init__(exposure, vol_target, rebalance_on)
+        if tilt is not None and (
+            weighting != "cap" or max_weight is not None or fundamentals is None
+        ):
+            raise ValueError(
+                "a tilt needs cap weighting without max_weight, and fundamentals"
+            )
+        self.tilt = tilt
+        self.fundamentals = fundamentals
+        self.tilt_log: list[tuple[date, pd.DataFrame]] = []
         if universe_size < 1 or universe_skip < 0:
             raise ValueError(
                 "universe_size must be positive, universe_skip nonnegative"
@@ -281,9 +300,20 @@ class Universe(MonthlySelection):
         held = [s for s in caps if closes[s] and closes[s][-1] is not None]
         if not held:
             return {}
-        return holding_weights(
-            held, caps, len(held), self.invested, self.weighting, self.max_weight
-        )
+        if self.tilt is None:
+            return holding_weights(
+                held, caps, len(held), self.invested, self.weighting, self.max_weight
+            )
+        assert self.fundamentals is not None  # Checked in __init__.
+        held_caps = {s: caps[s] for s in held}
+        table = tilt_multipliers(self.fundamentals.at(session, held), self.tilt)
+        weights = cap_weights(tilted_caps(held_caps, table["m"]), self.invested)
+        plain = cap_weights(held_caps, self.invested)
+        table["market_cap"] = pd.Series(held_caps, dtype=float)
+        table["cap_weight"] = [float(plain.get(s, 0)) for s in table.index]
+        table["weight"] = [float(weights.get(s, 0)) for s in table.index]
+        self.tilt_log.append((session, table))
+        return weights
 
 
 def check_weighting(weighting: str, max_weight: Decimal | None) -> None:
