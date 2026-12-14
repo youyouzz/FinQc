@@ -118,6 +118,7 @@ def make_eligibility_market(root: Path) -> Path:
             "source_id": sid, "symbol": f"{sid}.US", "period_end": period_end,
             "currency": "USD", "filing_date": available - timedelta(days=1),
             "available_date": available, "shares": float(shares),
+            "total_assets": float(shares),  # Read by @2 and @3 only.
         })  # fmt: skip
     write(market / "fundamentals" / "ttm" / VINTAGE, statements)
     # An older vintage in which every stock's shares are 100x off: only the latest is read.

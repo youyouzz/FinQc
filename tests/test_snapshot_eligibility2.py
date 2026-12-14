@@ -8,20 +8,17 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from test_snapshot_end import load, weekdays, write
+from test_snapshot_eligibility import DAYS, END, VINTAGE, WEEK_ENDS, build, isin
+from test_snapshot_end import write
 
 from finqc.engine import snapshot as producer
 
-DAYS = weekdays(date(2024, 1, 1), 30)  # Week-ends at 4, 9, 14, 19, 24, 29.
-WEEK_ENDS = [DAYS[i] for i in (4, 9, 14, 19, 24, 29)]
-END = DAYS[19]
-VINTAGE = "20240301T000000Z.parquet"
 TURNOVER = 0.01  # Daily dollar volume / true cap of an ordinary stock.
 ADJ_RATIO = 0.0171  # REBUILT's true adjusted / raw price: below $0.50 once rounded.
 PRICE_UNIT = 100_000_000  # Prices in the snapshot's market file are integers of 1e-8.
@@ -70,10 +67,6 @@ class Stock:
         if self.r_after is not None:
             return self.r_after, self.shares / self.r_after
         return self.r, self.vendor()
-
-
-def isin(issuer: int, issue: str = "10") -> str:
-    return f"US{issuer:06d}{issue}00"
 
 
 def steps(first: float, then: float, at: int = 10) -> tuple[float, ...]:
@@ -294,11 +287,11 @@ def make_market(root: Path) -> Path:
 RULES = producer.UniverseRules(
     buffer=100, warmup=3, tail=6, cashout=4, eligibility=producer.US_ELIGIBLE_2
 )
-RULES_3 = producer.UniverseRules(
-    buffer=100, warmup=3, tail=6, cashout=4, eligibility=producer.US_ELIGIBLE_3
-)
-# @2's output on this market, from the code that built us-disc2019-elig3 (98f3682).
+RULES_3 = replace(RULES, eligibility=producer.US_ELIGIBLE_3)
+# @2's output on this market, from the code that built us-disc2019-elig3 (98f3682), and
+# @3's, from the code that built us-disc2019-elig4 (3e81b3b).
 ELIGIBLE_2_ID = "7c8865b5d0e430f33c093c120101244190f5c41ed99ee41599c26971d9d780b0"
+ELIGIBLE_3_ID = "15a2a361bca7bb5f9f13254bb438b6fe8ad51f4430f0e5f9dac87cc07911fad0"
 
 
 @pytest.fixture(scope="module")
@@ -306,30 +299,22 @@ def market(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return make_market(tmp_path_factory.mktemp("elig2"))
 
 
-def build(
-    market: Path, tmp: Path, rules: producer.UniverseRules = RULES, **kwargs: Any
-) -> dict[str, Any]:
-    name = f"{len(list(tmp.glob('work/*.duckdb')))}.duckdb"
-    kwargs.setdefault("name_prefix", "us-elig2")
-    return load(
-        producer.build(market, tmp / "snaps", tmp / "work" / name, rules, **kwargs)
-    )
-
-
 @pytest.fixture(scope="module")
 def snap2(market: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    return build(market, tmp_path_factory.mktemp("snap"))
+    return build(market, tmp_path_factory.mktemp("snap"), RULES, name_prefix="us-elig2")
 
 
 @pytest.fixture(scope="module")
 def snap3(market: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    return build(market, tmp_path_factory.mktemp("snap3"), RULES_3)
+    return build(
+        market, tmp_path_factory.mktemp("snap3"), RULES_3, name_prefix="us-elig2"
+    )
 
 
-@pytest.fixture(params=[2, 3], ids=["v2", "v3"])
+@pytest.fixture(params=["snap2", "snap3"], ids=["v2", "v3"])
 def snap(request: pytest.FixtureRequest) -> dict[str, Any]:
     """Both versions: the rules @3 leaves alone behave the same."""
-    return request.getfixturevalue(f"snap{request.param}")  # type: ignore[no-any-return]
+    return request.getfixturevalue(request.param)  # type: ignore[no-any-return]
 
 
 def caps(snap: dict[str, Any]) -> dict[str, dict[str, float]]:
@@ -510,22 +495,26 @@ def test_the_rule_and_statements_are_recorded(
         assert evidence["eligibility_statements"] == f"fundamentals/ttm/{VINTAGE}"
 
 
-def test_the_v2_output_is_pinned(snap2: dict[str, Any]) -> None:
-    """@3 is a new version: @2's output stays byte for byte what it was."""
+def test_the_outputs_are_pinned(snap2: dict[str, Any], snap3: dict[str, Any]) -> None:
+    """@3 is a new version: @2's output stays byte for byte what it was, and so does @3's."""
     assert snap2["manifest"]["snapshot_id"] == ELIGIBLE_2_ID
+    assert snap3["manifest"]["snapshot_id"] == ELIGIBLE_3_ID
 
 
-@pytest.mark.parametrize("rules", [RULES, RULES_3], ids=["v2", "v3"])
+@pytest.mark.parametrize(
+    ("rules", "full"), [(RULES, "snap2"), (RULES_3, "snap3")], ids=["v2", "v3"]
+)
 def test_end_cut_sees_nothing_later(
     market: Path,
     rules: producer.UniverseRules,
+    full: str,
     request: pytest.FixtureRequest,
     tmp_path: Path,
 ) -> None:
     """Every rule reads only rows on or before the session, so a snapshot cut at END holds
     exactly the full snapshot's rows and caps up to END. r jumps before END (RJUMP) and
     after it (REBUILT2); GFIX's shares and SHELL's assets change after it."""
-    snap = request.getfixturevalue("snap2" if rules is RULES else "snap3")
+    snap = request.getfixturevalue(full)
     cut = build(market, tmp_path, rules, end=END, name_prefix="us-elig2-disc")
     assert max(s for s, _ in cut["daily"]) == END.isoformat()
     assert cut["daily"] == {

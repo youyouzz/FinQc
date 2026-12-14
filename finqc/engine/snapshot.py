@@ -192,6 +192,8 @@ US_ELIGIBLE = "us_eligible@1"
 US_ELIGIBLE_2 = "us_eligible@2"
 US_ELIGIBLE_3 = "us_eligible@3"
 ELIGIBILITY_RULES = (US_ELIGIBLE, US_ELIGIBLE_2, US_ELIGIBLE_3)
+# Rules that correct the vendor's market cap: `elig.cap` ranks and is published.
+CORRECTED_CAP_RULES = (US_ELIGIBLE_2, US_ELIGIBLE_3)
 CAP_RATIO = 5.0  # us_eligible@1: implied / statement shares must lie in [1/5, 5].
 STATEMENT_MAX_AGE = 456  # Days after the period end, as `FundamentalTable`.
 CLASS_CAP_TOLERANCE = 0.02  # us_eligible@1: same-issuer cap gap of one company.
@@ -279,42 +281,73 @@ def _statements(market: Path) -> Path:
     return max(vintages)[1]
 
 
-def _eligible(
-    con: Any, daily: str, instruments: Path, universe: str, statements: Path
-) -> None:
-    """Table `elig`: every stock-session at a week-end that passes `universe`, with the
-    `us_eligible@1` flags (module docstring) and `eligible` when none of them is set."""
+# SQL columns from the instrument list `m`: domicile and share-class inputs (module docstring).
+ISIN_COLUMNS = """
+    coalesce(m.isin <> '' AND NOT starts_with(m.isin, 'US'), false) AS foreign_isin,
+    coalesce(m.isin, '') = '' AS no_isin,
+    CASE WHEN starts_with(m.isin, 'US') THEN substr(m.isin, 3, 6) END AS issuer"""
+
+
+def _statement_table(con: Any, statements: Path) -> None:
+    """Temp table `stmt`: per issuer and `available_date`, the statement with the latest
+    period end (then the most shares)."""
     con.execute(f"""
-        CREATE OR REPLACE TABLE stmt AS
-        SELECT source_id, available_date, period_end, shares FROM (
-            SELECT source_id, available_date, period_end, shares,
+        CREATE OR REPLACE TEMP TABLE stmt AS
+        SELECT source_id, available_date, period_end, shares, total_assets FROM (
+            SELECT source_id, available_date, period_end, shares, total_assets,
                    row_number() OVER (PARTITION BY source_id, available_date
                                       ORDER BY period_end DESC, shares DESC NULLS LAST) AS k
             FROM read_parquet('{statements}')
             WHERE source_id IS NOT NULL AND available_date IS NOT NULL
         ) WHERE k = 1
     """)
+
+
+def _recent(item: str) -> str:
+    """SQL: statement `s`'s positive `item` at session `b.session`; None when its period ended
+    more than STATEMENT_MAX_AGE days earlier."""
+    return (
+        f"CASE WHEN s.{item} > 0 AND b.session - s.period_end <= {STATEMENT_MAX_AGE}"
+        f" THEN s.{item} END"
+    )
+
+
+def _same_company(columns: str, order: str) -> str:
+    """SQL: `columns` of the pairs (a, b) of temp table `pool` that are one company at a
+    week-end (`us_eligible@1` rule 3: the same issuer and caps within CLASS_CAP_TOLERANCE, or
+    no ISIN on either side and equal caps) and satisfy `order`, as two equi-joins."""
+    return f"""
+        SELECT {columns} FROM pool a JOIN pool b ON a.idx = b.idx AND a.issuer = b.issuer
+        WHERE greatest(a.market_cap, b.market_cap)
+              <= {1 + CLASS_CAP_TOLERANCE} * least(a.market_cap, b.market_cap)
+          AND {order}
+        UNION
+        SELECT {columns} FROM pool a JOIN pool b
+          ON a.idx = b.idx AND a.market_cap = b.market_cap
+        WHERE (a.no_isin OR b.no_isin) AND {order}
+    """
+
+
+def _eligible(
+    con: Any, daily: str, instruments: Path, universe: str, statements: Path
+) -> None:
+    """Table `elig`: every stock-session at a week-end that passes `universe`, with the
+    `us_eligible@1` flags (module docstring) and `eligible` when none of them is set."""
+    _statement_table(con, statements)
     con.execute(f"""
         CREATE OR REPLACE TABLE elig AS
         WITH base AS (
             SELECT d.instrument_id, d.source_id, w.idx, w.session, d.market_cap,
                    CASE WHEN d.split_adj_close > 0
                         THEN d.market_cap / d.split_adj_close END AS implied_shares,
-                   coalesce(m.isin <> '' AND NOT starts_with(m.isin, 'US'), false)
-                       AS foreign_isin,
-                   coalesce(m.isin, '') = '' AS no_isin,
-                   CASE WHEN starts_with(m.isin, 'US') THEN substr(m.isin, 3, 6) END
-                       AS issuer,
+                   {ISIN_COLUMNS},
                    coalesce(m.first_session, DATE '9999-12-31') AS first_session
             FROM {daily} d
             JOIN read_parquet('{instruments}') m USING (instrument_id)
             JOIN we w USING (session)
             WHERE {universe}
         ), known AS (
-            SELECT b.*,
-                   CASE WHEN s.shares > 0
-                         AND b.session - s.period_end <= {STATEMENT_MAX_AGE}
-                        THEN s.shares END AS statement_shares
+            SELECT b.*, {_recent("shares")} AS statement_shares
             FROM base b ASOF LEFT JOIN stmt s
               ON b.source_id = s.source_id AND b.session >= s.available_date
         )
@@ -333,18 +366,10 @@ def _eligible(
     """)
     ahead = """(b.first_session < a.first_session
                OR (b.first_session = a.first_session AND b.instrument_id < a.instrument_id))"""
-    con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE dominated AS
-        SELECT a.instrument_id, a.idx FROM pool a JOIN pool b
-          ON a.idx = b.idx AND a.issuer = b.issuer
-        WHERE greatest(a.market_cap, b.market_cap)
-              <= {1 + CLASS_CAP_TOLERANCE} * least(a.market_cap, b.market_cap)
-          AND {ahead}
-        UNION
-        SELECT a.instrument_id, a.idx FROM pool a JOIN pool b
-          ON a.idx = b.idx AND a.market_cap = b.market_cap
-        WHERE (a.no_isin OR b.no_isin) AND {ahead}
-    """)
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE dominated AS"
+        + _same_company("a.instrument_id, a.idx", ahead)
+    )
     con.execute("""
         UPDATE elig SET class_dup = true FROM dominated d
         WHERE elig.instrument_id = d.instrument_id AND elig.idx = d.idx
@@ -360,20 +385,19 @@ def _rebuild(con: Any, daily: str) -> str:
     rows imprecise only through rounding; returns its name for every later read."""
     ok = f"""d.adj_imprecise AND NOT d.adj_stuck AND NOT d.price_imprecise
              AND d.adj_close >= {REBUILD_FLOOR} AND d.open > 0 AND d.close > 0"""
+    # Rows whose closes enter K.
+    usable = f"d.close > 0 AND d.adj_close >= {REBUILD_FLOOR} AND NOT d.adj_stuck"
     con.execute(f"""
         CREATE OR REPLACE TABLE rebuilt AS
         WITH rows AS (
             SELECT d.instrument_id, d.session, d.open, d.close, {ok} AS rebuild,
-                   CASE WHEN d.close > 0 AND d.adj_close >= {REBUILD_FLOOR}
-                             AND NOT d.adj_stuck THEN d.adj_close END AS adj,
-                   CASE WHEN d.close > 0 AND d.adj_close >= {REBUILD_FLOOR}
-                             AND NOT d.adj_stuck THEN d.close END AS raw,
+                   CASE WHEN {usable} THEN d.adj_close END AS adj,
+                   CASE WHEN {usable} THEN d.close END AS raw,
                    d.split_adj_close / d.close AS r
             FROM {daily} d
             WHERE d.instrument_id IN (SELECT instrument_id FROM {daily} d WHERE {ok})
         ), seg AS (
-            SELECT *, sum(CASE WHEN abs(ln(r / prev_r)) > {SPLIT_JUMP} THEN 1 ELSE 0 END)
-                          OVER (PARTITION BY instrument_id ORDER BY session) AS segment
+            SELECT *, {_segment("session")}
             FROM (SELECT *, lag(r) OVER (PARTITION BY instrument_id ORDER BY session) AS prev_r
                   FROM rows)
         ), k AS (
@@ -389,12 +413,22 @@ def _rebuild(con: Any, daily: str) -> str:
         CREATE OR REPLACE TEMP VIEW daily2 AS
         SELECT d.* REPLACE (coalesce(b.rebuilt_open, d.adj_open) AS adj_open,
                             coalesce(b.rebuilt_close, d.adj_close) AS adj_close,
-                            d.adj_imprecise AND b.session IS NULL AS adj_imprecise),
-               b.session IS NOT NULL AS rebuilt
+                            d.adj_imprecise AND b.session IS NULL AS adj_imprecise)
         FROM {daily} d LEFT JOIN rebuilt b
           ON b.instrument_id = d.instrument_id AND b.session = d.session
     """)
     return "daily2"
+
+
+def _segment(order: str, restart: str = "") -> str:
+    """SQL column `segment`: per instrument, the number of rows so far (by `order`) on which
+    `r` jumped by over SPLIT_JUMP from `prev_r` (a later split's factor stopped applying), or
+    on which the SQL condition `restart` holds."""
+    jump = f"abs(ln(r / prev_r)) > {SPLIT_JUMP}"
+    if restart:
+        jump = f"{jump} OR {restart}"
+    return f"""sum(CASE WHEN {jump} THEN 1 ELSE 0 END)
+                   OVER (PARTITION BY instrument_id ORDER BY {order}) AS segment"""
 
 
 def _not_split(r: str) -> str:
@@ -406,85 +440,10 @@ def _not_split(r: str) -> str:
     )
 
 
-def _eligible_2(
-    con: Any,
-    daily: str,
-    instruments: Path,
-    universe: str,
-    statements: Path,
-    version: int = 2,
-    min_price: float = 5.0,
-) -> None:
-    """Table `elig` with the `us_eligible@2` (or, with `version=3`, `us_eligible@3`) flags,
-    the corrected `cap` and its `cap_source` (module docstring), and `eligible` when no
-    exclusion flag is set. `min_price` is the universe's raw-close floor (@3 only)."""
-    if version not in (2, 3):
-        raise ValueError(f"unknown us_eligible version {version}")
-    # @3: the ghost evidence restarts when the vendor's implied share count moves by
-    # REJUDGE_JUMP or more and the row after the move no longer looks inflated (summed excess
-    # below GHOST_EXCESS): the vendor fixed its share basis (comScore 2013). A row whose own
-    # valuation excess is GHOST_EXCESS or more below the median is not read as a ghost
-    # (Harbinger after the Spectrum Brands deal).
-    rejudge = (
-        ""
-        if version == 2
-        else f"""
-                               OR (abs(ln(implied_shares / prev_shares))
-                                   >= {math.log(REJUDGE_JUMP)}
-                                   AND coalesce(over_value, 0) + coalesce(over_turnover, 0)
-                                       < {GHOST_EXCESS})"""
-    )
-    previous = (
-        ""
-        if version == 2
-        else """,
-                   lag(implied_shares) OVER (PARTITION BY instrument_id ORDER BY idx)
-                       AS prev_shares"""
-    )
-    current = (
-        ""
-        if version == 2
-        else f"\n                            AND coalesce(over_value > {-GHOST_EXCESS}, true)"
-    )
-    dropped = "prev_r" if version == 2 else "prev_r, prev_shares"
-    con.execute(f"""
-        CREATE OR REPLACE TABLE stmt AS
-        SELECT source_id, available_date, period_end, shares, total_assets FROM (
-            SELECT source_id, available_date, period_end, shares, total_assets,
-                   row_number() OVER (PARTITION BY source_id, available_date
-                                      ORDER BY period_end DESC, shares DESC NULLS LAST) AS k
-            FROM read_parquet('{statements}')
-            WHERE source_id IS NOT NULL AND available_date IS NOT NULL
-        ) WHERE k = 1
-    """)
-    con.execute(f"""
-        CREATE OR REPLACE TABLE base AS
-        SELECT d.instrument_id, d.source_id, w.idx, w.session, d.market_cap, d.close,
-               d.split_adj_close / d.close AS r,
-               CASE WHEN d.split_adj_close > 0
-                    THEN d.market_cap / d.split_adj_close END AS implied_shares,
-               coalesce(m.isin <> '' AND NOT starts_with(m.isin, 'US'), false) AS foreign_isin,
-               coalesce(m.isin, '') = '' AS no_isin,
-               CASE WHEN starts_with(m.isin, 'US') THEN substr(m.isin, 3, 6) END AS issuer
-        FROM {daily} d
-        JOIN read_parquet('{instruments}') m USING (instrument_id)
-        JOIN we w USING (session)
-        WHERE {universe}
-    """)
-    # Trailing dollar volume of every instrument in `base`, at week-ends.
-    con.execute(f"""
-        CREATE OR REPLACE TABLE dollars AS
-        SELECT instrument_id, idx, dollars FROM (
-            SELECT d.instrument_id, s.idx,
-                   median(d.close * coalesce(d.volume, 0)) OVER (
-                       PARTITION BY d.instrument_id ORDER BY s.idx
-                       ROWS BETWEEN {DOLLAR_VOLUME_WINDOW - 1} PRECEDING AND CURRENT ROW
-                   ) AS dollars
-            FROM {daily} d JOIN sess s USING (session)
-            WHERE d.instrument_id IN (SELECT DISTINCT instrument_id FROM base)
-        ) WHERE idx IN (SELECT idx FROM we)
-    """)
-    # Rule 1: copied histories. Sessions where two common stocks trade the same dollar volume.
+def _copies(con: Any, daily: str, instruments: Path) -> None:
+    """`us_eligible@2` rule 1: table `copies`, every (copy, week-end, original) triple of
+    copied histories (module docstring), the original having a market cap that session."""
+    # Sessions where two common stocks trade the same dollar volume.
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE traded AS
         SELECT d.instrument_id, s.idx, ln(d.close * d.volume) AS l,
@@ -520,13 +479,87 @@ def _eligible_2(
         FROM counted c JOIN {daily} d ON d.instrument_id = c.a AND d.session = c.session
         WHERE d.market_cap > 0
     """)
+
+
+def _keep_usable_copies(con: Any, daily: str, min_price: float) -> None:
+    """`us_eligible@3` rule 1: clear `elig.copy` where every original the copy matches is out
+    of the ranking that session for a data or label reason (foreign ISIN, imprecise or frozen
+    prices, other security type, cap_mismatch, scale_unknown), not for a market one (raw close
+    below `min_price`, the universe's floor, or untradable): then the copy is the company's
+    only usable priced record."""
     con.execute(f"""
-        CREATE OR REPLACE TABLE known AS
+        CREATE OR REPLACE TEMP TABLE copy_kept AS
+        SELECT c.instrument_id, c.idx
+        FROM copies c
+        JOIN we w USING (idx)
+        JOIN {daily} d ON d.instrument_id = c.original AND d.session = w.session
+        LEFT JOIN elig o ON o.instrument_id = c.original AND o.idx = c.idx
+        GROUP BY c.instrument_id, c.idx
+        HAVING bool_and(d.tradable AND d.close >= {min_price}
+                        AND coalesce(o.foreign_isin OR o.cap_mismatch
+                                     OR o.scale_unknown, true))
+    """)
+    con.execute("""
+        UPDATE elig SET copy = false FROM copy_kept k
+        WHERE elig.instrument_id = k.instrument_id AND elig.idx = k.idx
+    """)
+
+
+def _eligible_2(
+    con: Any,
+    daily: str,
+    instruments: Path,
+    universe: str,
+    statements: Path,
+    rule: str = US_ELIGIBLE_2,
+    min_price: float = 5.0,
+) -> None:
+    """Table `elig` with the flags of `rule` (`us_eligible@2` or `us_eligible@3`), the
+    corrected `cap` and its `cap_source` (module docstring), and `eligible` when no exclusion
+    flag is set. `min_price` is the universe's raw-close floor (@3 only)."""
+    rejudge, current = "", ""
+    if rule == US_ELIGIBLE_3:
+        # The ghost evidence restarts when the vendor's implied share count moves by
+        # REJUDGE_JUMP or more and the row after the move no longer looks inflated (summed
+        # excess below GHOST_EXCESS): the vendor fixed its share basis (comScore 2013). A row
+        # whose own valuation excess is GHOST_EXCESS or more below the median is not read as
+        # a ghost (Harbinger after the Spectrum Brands deal).
+        rejudge = f"""(abs(ln(implied_shares / prev_shares)) >= {math.log(REJUDGE_JUMP)}
+                    AND coalesce(over_value, 0) + coalesce(over_turnover, 0)
+                        < {GHOST_EXCESS})"""
+        current = f"AND coalesce(over_value > {-GHOST_EXCESS}, true)"
+    _statement_table(con, statements)
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE base AS
+        SELECT d.instrument_id, d.source_id, w.idx, w.session, d.market_cap, d.close,
+               d.split_adj_close / d.close AS r,
+               CASE WHEN d.split_adj_close > 0
+                    THEN d.market_cap / d.split_adj_close END AS implied_shares,
+               {ISIN_COLUMNS}
+        FROM {daily} d
+        JOIN read_parquet('{instruments}') m USING (instrument_id)
+        JOIN we w USING (session)
+        WHERE {universe}
+    """)
+    # Trailing dollar volume of every instrument in `base`, at week-ends.
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE dollars AS
+        SELECT instrument_id, idx, dollars FROM (
+            SELECT d.instrument_id, s.idx,
+                   median(d.close * coalesce(d.volume, 0)) OVER (
+                       PARTITION BY d.instrument_id ORDER BY s.idx
+                       ROWS BETWEEN {DOLLAR_VOLUME_WINDOW - 1} PRECEDING AND CURRENT ROW
+                   ) AS dollars
+            FROM {daily} d JOIN sess s USING (session)
+            WHERE d.instrument_id IN (SELECT DISTINCT instrument_id FROM base)
+        ) WHERE idx IN (SELECT idx FROM we)
+    """)
+    _copies(con, daily, instruments)
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE known AS
         SELECT b.*, v.dollars,
-               CASE WHEN s.shares > 0 AND b.session - s.period_end <= {STATEMENT_MAX_AGE}
-                    THEN s.shares END AS statement_shares,
-               CASE WHEN s.total_assets > 0 AND b.session - s.period_end <= {STATEMENT_MAX_AGE}
-                    THEN s.total_assets END AS assets,
+               {_recent("shares")} AS statement_shares,
+               {_recent("total_assets")} AS assets,
                r >= {SCALE_SUSPECT} OR r <= {1 / SCALE_SUSPECT} AS suspect
         FROM base b
         LEFT JOIN dollars v USING (instrument_id, idx)
@@ -561,12 +594,12 @@ def _eligible_2(
                        AS over_value,
                    CASE WHEN dollars > 0 THEN a.m_turnover - ln(dollars / market_cap) END
                        AS over_turnover,
-                   lag(r) OVER (PARTITION BY instrument_id ORDER BY idx) AS prev_r{previous}
+                   lag(r) OVER (PARTITION BY instrument_id ORDER BY idx) AS prev_r,
+                   lag(implied_shares) OVER (PARTITION BY instrument_id ORDER BY idx)
+                       AS prev_shares
             FROM known k LEFT JOIN anchors a USING (idx)
         ), segmented AS (
-            SELECT *, sum(CASE WHEN abs(ln(r / prev_r)) > {SPLIT_JUMP}{rejudge}
-                               THEN 1 ELSE 0 END)
-                          OVER (PARTITION BY instrument_id ORDER BY idx) AS segment
+            SELECT *, {_segment("idx", rejudge)}
             FROM excess
         ), evidence AS (
             SELECT *, count(over_value) OVER w AS value_rows,
@@ -576,11 +609,11 @@ def _eligible_2(
             WINDOW w AS (PARTITION BY instrument_id, segment ORDER BY idx
                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
         ), judged AS (
-            SELECT * EXCLUDE ({dropped}),
+            SELECT * EXCLUDE (prev_r, prev_shares),
                    coalesce(r >= {SCALE_SUSPECT} AND value_rows >= {GHOST_ROWS}
                             AND m_over_value >= {GHOST_EXCESS}
                             AND m_over_turnover >= {GHOST_EXCESS}
-                            AND m_over_value + m_over_turnover >= {GHOST_SUM}{current},
+                            AND m_over_value + m_over_turnover >= {GHOST_SUM} {current},
                             false)
                        AS ghost
             FROM evidence
@@ -612,27 +645,8 @@ def _eligible_2(
         LEFT JOIN (SELECT DISTINCT instrument_id, idx, true AS is_copy FROM copies) c
           USING (instrument_id, idx)
     """)
-    if version == 3:
-        # A copy stays when every original it matches is out of the ranking that session for
-        # a data or label reason (foreign ISIN, imprecise or frozen prices, other security
-        # type, cap_mismatch, scale_unknown), not for a market one (raw close below the
-        # floor, untradable): then the copy is the company's only usable priced record.
-        con.execute(f"""
-            CREATE OR REPLACE TEMP TABLE copy_kept AS
-            SELECT c.instrument_id, c.idx
-            FROM copies c
-            JOIN we w USING (idx)
-            JOIN {daily} d ON d.instrument_id = c.original AND d.session = w.session
-            LEFT JOIN elig o ON o.instrument_id = c.original AND o.idx = c.idx
-            GROUP BY c.instrument_id, c.idx
-            HAVING bool_and(d.tradable AND d.close >= {min_price}
-                            AND coalesce(o.foreign_isin OR o.cap_mismatch
-                                         OR o.scale_unknown, true))
-        """)
-        con.execute("""
-            UPDATE elig SET copy = false FROM copy_kept k
-            WHERE elig.instrument_id = k.instrument_id AND elig.idx = k.idx
-        """)
+    if rule == US_ELIGIBLE_3:
+        _keep_usable_copies(con, daily, min_price)
     _class_choice(con)
     con.execute("""
         ALTER TABLE elig ADD COLUMN eligible BOOLEAN;
@@ -668,54 +682,46 @@ def _class_choice(con: Any) -> None:
                coalesce(dollars, 0) AS dollars
         FROM elig WHERE NOT (foreign_isin OR cap_mismatch OR copy OR scale_unknown)
     """)
-    # The `us_eligible@1` test, as two equi-joins (by issuer, and by equal cap without ISIN).
-    con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE tests AS
-        SELECT a.idx, a.instrument_id AS a, b.instrument_id AS b FROM pool a JOIN pool b
-          ON a.idx = b.idx AND a.issuer = b.issuer AND a.instrument_id < b.instrument_id
-        WHERE greatest(a.market_cap, b.market_cap)
-              <= {1 + CLASS_CAP_TOLERANCE} * least(a.market_cap, b.market_cap)
-        UNION
-        SELECT a.idx, a.instrument_id, b.instrument_id FROM pool a JOIN pool b
-          ON a.idx = b.idx AND a.market_cap = b.market_cap AND a.instrument_id < b.instrument_id
-        WHERE a.no_isin OR b.no_isin
-    """)
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE tests AS"
+        + _same_company(
+            "a.idx, a.instrument_id AS a, b.instrument_id AS b",
+            "a.instrument_id < b.instrument_id",
+        )
+    )
     tests = con.execute("SELECT idx, a, b FROM tests ORDER BY 1, 2, 3").fetchall()
     weeks = [r[0] for r in con.execute("SELECT idx FROM we ORDER BY idx").fetchall()]
-    position = {idx: n for n, idx in enumerate(weeks)}
-    rows: dict[int, dict[str, float]] = {}
-    closes: dict[int, dict[str, float]] = {}
+    # Week-end -> instrument -> (trailing dollar volume, raw close).
+    rows: dict[int, dict[str, tuple[float, float]]] = {}
     for idx, sid, dollars, close in con.execute("""
         SELECT idx, instrument_id, dollars, close FROM pool
         WHERE instrument_id IN (SELECT a FROM tests UNION SELECT b FROM tests) ORDER BY 1, 2
     """).fetchall():
-        rows.setdefault(idx, {})[sid] = float(dollars)
-        closes.setdefault(idx, {})[sid] = float(close)
+        rows.setdefault(idx, {})[sid] = (float(dollars), float(close))
     held: dict[tuple[str, str], int] = {}  # Pair -> last week-end position it held.
     by_week: dict[int, list[tuple[str, str]]] = {}
     for idx, a, b in tests:
         by_week.setdefault(idx, []).append((a, b))
     kept_before: set[str] = set()
     dropped: list[tuple[str, int]] = []
-    for idx in weeks:
-        now = position[idx]
+    for now, idx in enumerate(weeks):
         for pair in by_week.get(idx, []):
             held[pair] = now
-        present, close = rows.get(idx, {}), closes.get(idx, {})
-        links = [
-            (a, b)
-            for (a, b), last in held.items()
-            if now - last <= CLASS_MEMORY and a in present and b in present
-        ]
+        held = {pair: last for pair, last in held.items() if now - last <= CLASS_MEMORY}
+        present = rows.get(idx, {})
+        links = [(a, b) for a, b in held if a in present and b in present]
         kept_now: set[str] = set()
         for members in _components(present, links):
-            cheapest = min(close[s] for s in members)
-            buyable = [s for s in members if close[s] <= CLASS_PRICE_RATIO * cheapest]
-            by_volume = sorted(buyable, key=lambda s: (-present[s], s))
+            ceiling = CLASS_PRICE_RATIO * min(present[s][1] for s in members)
+            buyable = [s for s in members if present[s][1] <= ceiling]
+            by_volume = sorted(buyable, key=lambda s: (-present[s][0], s))
             best = by_volume[0]
             incumbents = [s for s in by_volume if s in kept_before]
             keep = best
-            if incumbents and present[best] <= CLASS_SWITCH * present[incumbents[0]]:
+            if (
+                incumbents
+                and present[best][0] <= CLASS_SWITCH * present[incumbents[0]][0]
+            ):
                 keep = incumbents[0]
             kept_now.add(keep)
             dropped.extend((s, idx) for s in members if s != keep)
@@ -767,14 +773,14 @@ def _prepare(
             raise ValueError(f"{US_ELIGIBLE} needs the fundamentals statements")
         _eligible(con, daily, instruments, universe, statements)
         ranked = "SELECT instrument_id, idx, market_cap FROM elig WHERE eligible"
-    elif rules.eligibility in (US_ELIGIBLE_2, US_ELIGIBLE_3):
+    elif rules.eligibility in CORRECTED_CAP_RULES:
         if statements is None:
             raise ValueError(f"{rules.eligibility} needs the fundamentals statements")
         daily = _rebuild(con, daily)  # Prices below read the rebuilt rows too.
-        version = 2 if rules.eligibility == US_ELIGIBLE_2 else 3
         _eligible_2(
-            con, daily, instruments, universe, statements, version, rules.min_price
-        )
+            con, daily, instruments, universe, statements, rules.eligibility,
+            rules.min_price,
+        )  # fmt: skip
         ranked = "SELECT instrument_id, idx, cap AS market_cap FROM elig WHERE eligible"
     else:
         raise ValueError(
@@ -1002,7 +1008,7 @@ def build(
     print(f"{n_members} instruments, {n_rows} daily rows, {len(cal)} sessions")
     if statements is not None:
         flags = ["foreign_isin", "cap_mismatch", "class_dup"]
-        if rules.eligibility in (US_ELIGIBLE_2, US_ELIGIBLE_3):
+        if rules.eligibility in CORRECTED_CAP_RULES:
             sources = ("statement_shares", "raw_close", "spin_off")
             flags += ["copy", "scale_unknown"] + [
                 f"cap_source = '{s}'" for s in sources
@@ -1014,7 +1020,7 @@ def build(
             assert found is not None
             print(f"{rules.eligibility} {flag}: {found[0]} instruments, "
                   f"{found[1]} week-end stock-sessions")  # fmt: skip
-    if rules.eligibility in (US_ELIGIBLE_2, US_ELIGIBLE_3):
+    if rules.eligibility in CORRECTED_CAP_RULES:
         found = con.execute(
             "SELECT count(DISTINCT instrument_id), count(*) FROM rebuilt"
         ).fetchone()

@@ -46,33 +46,28 @@ FULL_EVIDENCE = {
     "prices": "IndexOne split- and dividend-adjusted open/close; shares in adjusted units",
     "universe_rules": '{"buffer": 1000, "cashout": 21, "min_price": 5.0, "tail": 63, "warmup": 300}',
 }
-# The eligible variant: the same plus the `us_eligible@1` and `halt_exit@1` rules and the
-# statements the first one read.
-ELIGIBLE_EVIDENCE = {
-    **FULL_EVIDENCE,
-    "universe_rules": '{"buffer": 1000, "cashout": 21, "eligibility": "us_eligible@1", '
-    '"halt_exit": "halt_exit@1", "min_price": 5.0, "tail": 63, "warmup": 300}',
-    "eligibility_statements": "fundamentals/ttm/20261130T144616Z.parquet",
-}
-ELIGIBLE_2_EVIDENCE = {
-    **ELIGIBLE_EVIDENCE,
-    "universe_rules": '{"buffer": 1000, "cashout": 21, "eligibility": "us_eligible@2", '
-    '"halt_exit": "halt_exit@1", "min_price": 5.0, "tail": 63, "warmup": 300}',
-}
-ELIGIBLE_3_EVIDENCE = {
-    **ELIGIBLE_EVIDENCE,
-    "universe_rules": '{"buffer": 1000, "cashout": 21, "eligibility": "us_eligible@3", '
-    '"halt_exit": "halt_exit@1", "min_price": 5.0, "tail": 63, "warmup": 300}',
-}
+
+
+def evidence(rule: str) -> dict[str, str]:
+    """An eligible variant's: the full snapshot's plus the eligibility `rule` and `halt_exit@1`,
+    and the statements the rule read."""
+    return {
+        **FULL_EVIDENCE,
+        "universe_rules": f'{{"buffer": 1000, "cashout": 21, "eligibility": "{rule}", '
+        '"halt_exit": "halt_exit@1", "min_price": 5.0, "tail": 63, "warmup": 300}',
+        "eligibility_statements": "fundamentals/ttm/20261130T144616Z.parquet",
+    }
+
+
 DATE = re.compile(rb'"(\d{4}-\d{2}-\d{2})')
 
 
 @pytest.fixture(
     params=[
         ("us-disc2019-b23b91a92c33", FULL_EVIDENCE),
-        ("us-disc2019-elig2-b23b91a92c33", ELIGIBLE_EVIDENCE),
-        ("us-disc2019-elig3-b23b91a92c33", ELIGIBLE_2_EVIDENCE),
-        ("us-disc2019-elig4-b23b91a92c33", ELIGIBLE_3_EVIDENCE),
+        ("us-disc2019-elig2-b23b91a92c33", evidence("us_eligible@1")),
+        ("us-disc2019-elig3-b23b91a92c33", evidence("us_eligible@2")),
+        ("us-disc2019-elig4-b23b91a92c33", evidence("us_eligible@3")),
     ],
     ids=["disc2019", "disc2019-elig2", "disc2019-elig3", "disc2019-elig4"],
 )
