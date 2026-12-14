@@ -27,6 +27,12 @@ D5  BRK (BRK-A, BRK-B): rebalances in the universe and flagged financial, mean t
     weight (`tilts.csv` weight - cap_weight), and, if any class was actually held, the mean
     active weight and sum c (at the default $1M capital one BRK-A share costs more than its
     cap weight, so the engine may never fill it).
+`--returns excess` (added after the first run, see the plan's 结果): r_it is replaced by r_it - r_bt,
+where r_bt is the reference's stock return (its previous-close weights renormalised to 1). With raw
+returns an overweight is credited with the market's rise, and the credits only cancel across the
+whole book (net active weight is not zero when the runs hold different cash); the per-stock and
+per-group shares, and D1, then mostly measure the size of the overweights. The plan's rule is
+evaluated on whichever returns were asked for; `raw` is the pre-registered default.
 Rule (plan 第 7 节): with sum c > 0, the D1 share > 0.5 or any D2 group's share > 0.5 flags an
 "industry / stock bet".
 
@@ -351,6 +357,7 @@ def diagnose(
     energy: pd.Series,
     market: pd.Series,
     names: pd.Series,
+    returns: str = "raw",
 ) -> dict[str, Any]:
     days = window[1:]
     columns = tilted.weights.columns.union(reference.weights.columns)
@@ -358,6 +365,10 @@ def diagnose(
     wr = reference.weights.reindex(index=window, columns=columns).fillna(0.0)
     active = (wt - wr).shift(1).loc[days]  # Weights at the previous close.
     r = stock.reindex(index=days, columns=columns).fillna(0.0)
+    held = wr.shift(1).loc[days]
+    benchmark = (held * r).sum(axis=1) / held.sum(axis=1).where(lambda x: x > 0)
+    if returns == "excess":
+        r = r.sub(benchmark.fillna(0.0), axis=0)
     contrib = active * r
     per_stock = contrib.sum()
     total = float(per_stock.sum())
@@ -445,6 +456,8 @@ def diagnose(
             - cagr(rr[keep].to_numpy()),
             "cagr_difference_spy": cagr(rt.to_numpy()) - cagr(rs.to_numpy()),
         },
+        "returns": returns,
+        "mean_net_active_weight": float(active.sum(axis=1).mean()),
         "contribution_total": total,
         "residual": float((rt - rr).sum()) - total,
         "D1_drop_top5": d1,
@@ -540,7 +553,8 @@ def markdown(summary: dict[str, Any]) -> str:
             f"CAGR difference {_pp(v['cagr_difference'])} pp "
             f"[{_pp(v['interval_90'][0])}, {_pp(v['interval_90'][1])}], without best year "
             f"{v['best_year']}: {_pp(v['cagr_difference_without_best_year'])}; vs SPY "
-            f"{_pp(v['cagr_difference_spy'])}. Sum of contributions {_pp(d['contribution_total'])}"
+            f"{_pp(v['cagr_difference_spy'])}. Returns {d['returns']}, mean net active weight "
+            f"{_pp(d['mean_net_active_weight'])} pp. Sum of contributions {_pp(d['contribution_total'])}"
             f" pp, residual {_pp(d['residual'])} pp. Industry / stock bet rule: "
             f"{'TRIGGERED' if d['industry_or_stock_bet'] else 'not triggered'}."
         )
@@ -651,7 +665,16 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
         },
         "diagnostics": {
             r.label: diagnose(
-                r, reference, window, spy_returns, stock, table, xle, spy_long, names
+                r,
+                reference,
+                window,
+                spy_returns,
+                stock,
+                table,
+                xle,
+                spy_long,
+                names,
+                args.returns,
             )
             for r in runs
         },
@@ -667,6 +690,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--end", type=pd.Timestamp, default=LAST_ALLOWED)
     parser.add_argument("--clean", type=Path, default=Path("data/market/us/clean"))
+    parser.add_argument("--returns", choices=("raw", "excess"), default="raw")
     parser.add_argument(
         "--output", type=Path, default=Path("data/runs/fundamental-loop/D2/diagnostics")
     )
