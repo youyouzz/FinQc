@@ -59,9 +59,9 @@ time_utc,family,trial_id,kind,config,snapshot,finqc_commit,run_dir,sharpe,ic_mea
 
 过了门槛只做一件事：在 `预注册草稿/` 写 holdout 预注册，格式照 `ledger/experiments/20261130-us-midcap-combined-voltarget.md`：固定规则、要跑的命令、事先定好的通过标准、结果的用法。**不跑。**
 
-## 机器限制（Mac mini 16GB）
+## 机器限制（Mac mini M6 32GB）
 
-- 同时最多 2 个加载快照或开 DuckDB 的 Python 进程；DuckDB 设 `memory_limit`，临时目录每个进程一个；只读需要的列。
+- 重任务（清洗、质量检查、建快照，峰值约 10GB）同一时间只跑 1 个，旁边最多再跑 1 个回测或 IC；没有重任务时，回测和 IC（峰值约 2GB、1GB，单核）最多并行 5 个。详见 `AGENTS.md`「运行环境」。DuckDB 临时目录每个进程一个；只读需要的列。
 - 不往 `.venv` 装任何包。需要新依赖（如 scikit-learn、lightgbm）的，写进 `待拍板.md`。
 - 从仓库根目录运行，显式传 `data/` 下的路径。
 

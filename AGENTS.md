@@ -56,5 +56,8 @@ FinQc 是私有研究系统：A 股、港股、美股日频数据下载到本地
 
 ## 运行环境
 
-- Mac mini M4 16GB，日常应用占用约 12GB：DuckDB 设 `memory_limit` 和外置临时目录；只读需要的列；开着日常应用时并行不超过 2 个进程；重任务放到夜间。
+- Mac mini M6，12 核，32GB；日常应用（Claude、Cursor 等）占用约 17–19GB，留给研究任务的约 13GB。
+- 实测峰值内存（2026-12-14）：美股全量清洗约 10GB（DuckDB 8GB、10 线程，约 1 分钟）；一次回测约 2GB、一次 IC 约 1GB，都只用一个核。
+- 重任务（清洗、质量检查、建快照）同一时间只跑 1 个，旁边最多再跑 1 个回测或 IC；没有重任务时，回测和 IC 最多并行 5 个。
+- DuckDB 的内存上限和线程数在 `finqc/ingest/tables.py`，默认 8GB、10 线程；关掉日常应用的夜间任务可以用环境变量 `FINQC_DUCKDB_MEMORY`、`FINQC_DUCKDB_THREADS` 调高。每个进程用自己的临时目录；只读需要的列。
 - 回测从仓库根目录运行，并显式传入 `data/` 下的路径，避免 TradeMaster 把 `data/`、`artifacts/` 写进自己的目录。

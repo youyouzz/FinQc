@@ -14,10 +14,12 @@ from pathlib import Path
 
 import duckdb
 
-MEMORY_LIMIT = (
-    "4GB"  # Mac mini with daily apps open: keep DuckDB well below free memory
-)
-THREADS = 4
+# Mac mini M6, 12 cores, 32GB, with daily apps using about 17-19GB. Measured on the full US clean
+# rebuild (2026-12-14): 4GB/4 threads 108 s, peak RSS 5.5GB; 8GB/10 threads 59 s, peak 10.0GB;
+# 12GB/10 threads 57 s, peak 13.7GB. Peak RSS runs about 2GB above the limit. Raise these through
+# the environment when the daily apps are closed (night jobs), not in code.
+MEMORY_LIMIT = os.environ.get("FINQC_DUCKDB_MEMORY", "8GB")
+THREADS = int(os.environ.get("FINQC_DUCKDB_THREADS", "10"))
 
 
 def connect(path: Path) -> duckdb.DuckDBPyConnection:
