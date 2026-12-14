@@ -189,6 +189,7 @@
 
 ## 下一步可以做的
 
+- **factor loop F1 基本面变化**：未通过，关闭，见 `docs/factor-loop/families/F1-基本面变化.md`。
 - **A 股多因子**：Tushare 的利润表、资产负债表、现金流量表、`fina_indicator`、`daily_basic` 已在本地，可以用同样的结构做 A 股版本（公告日 `ann_date` 作可用日）。
 - **加流动性因子**：Amihud 非流动性需要成交量，要先把成交量写进快照（快照 v2）。
 - **组合方法**：现在是固定等权；之后可以在 `models/` 里加按历史 IC 加权、或机器学习打分，但必须先预注册并留出 holdout。
