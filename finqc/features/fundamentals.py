@@ -6,7 +6,9 @@ Two steps:
    view) with their `available_date`, adds the year-over-year growth items, and answers "what was
    the latest statement known at this session?". A statement is usable at the close of the first
    session on or after its available date; one whose period ended more than `max_age` days
-   before the session is treated as missing (the company stopped filing).
+   before the session is treated as missing (the company stopped filing). The availability rule
+   (`pit.fundamentals(..., availability=...)`, default `vendor`) is applied before any of this,
+   so growth and change items pick their priors by the same dates.
 2. `factors` combines those statement items with the market cap at the decision (price-based
    ratios use today's price, not the price at the period end).
 
@@ -275,11 +277,48 @@ def with_changes(statements: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _newest_known(ends: np.ndarray) -> np.ndarray:
+    """For rows in availability order, the position of the newest period known by each row.
+
+    Position k maps to the row among 0..k with the latest period end (ties: the later row).
+    """
+    newest = np.zeros(len(ends), dtype=np.int64)
+    best = 0
+    for k in range(len(ends)):
+        if ends[k] >= ends[best]:
+            best = k
+        newest[k] = best
+    return newest
+
+
 class FundamentalTable:
-    """Latest known statement per instrument at a session."""
+    """Latest known statement per instrument at a session.
+
+    `statements` usually comes from `finqc.features.pit.fundamentals`, whose availability rule
+    (`attrs["availability"]`, default `vendor`) has already set `available_date`; it is kept in
+    `self.availability` for run records.
+
+    "Latest" has two readings when an older period becomes available after a newer one (a late
+    filing, or an estimated date moved by an availability rule):
+
+    - `newest_period=False`: the statement with the latest `available_date` on or before the
+      session, which can step back to the older period until the next filing;
+    - `newest_period=True`: among statements available by the session, the one with the latest
+      `period_end`, so a session never regresses to an older period.
+
+    `None` (default) picks False under the `vendor` rule, keeping existing results unchanged,
+    and True under any other rule (`conservative@1`). Each statement's growth and change items
+    are computed once, from priors available no later than that statement, so either reading is
+    causal.
+    """
 
     def __init__(
-        self, statements: pd.DataFrame, *, currency: str = "USD", max_age: int = 456
+        self,
+        statements: pd.DataFrame,
+        *,
+        currency: str = "USD",
+        max_age: int = 456,
+        newest_period: bool | None = None,
     ) -> None:
         kept = statements[statements["currency"].fillna(currency) == currency].copy()
         for item in ZERO_IS_MISSING:
@@ -288,13 +327,24 @@ class FundamentalTable:
         kept = kept.sort_values(["instrument_id", "available_date", "period_end"])
         self.max_age = max_age
         self.vintage = statements.attrs.get("vintage")
+        self.availability = str(statements.attrs.get("availability", "vendor"))
+        if newest_period is None:
+            newest_period = self.availability != "vendor"
+        self.newest_period = newest_period
         columns = [*ITEMS, *GROWTH, *CHANGE_FACTORS]
         self._rows: dict[str, tuple[list[date], list[date], np.ndarray]] = {}
         for instrument, group in kept.groupby("instrument_id", sort=False):
+            ends = group["period_end"]
+            values = group[columns].to_numpy(dtype=float)
+            if newest_period:
+                # Position k (the k-th statement by availability) shows the newest period
+                # among the first k + 1, so `at` keeps its single bisect.
+                newest = _newest_known(ends.to_numpy())
+                ends, values = ends.iloc[newest], values[newest]
             self._rows[str(instrument)] = (
                 [d.date() for d in group["available_date"]],
-                [d.date() for d in group["period_end"]],
-                group[columns].to_numpy(dtype=float),
+                [d.date() for d in ends],
+                values,
             )
         self._columns = columns
 

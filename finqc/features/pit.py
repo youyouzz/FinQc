@@ -20,7 +20,10 @@ Publication rules:
 - Company fundamentals (`data/market/<market>/fundamentals/<view>/`) carry IndexOne's
   `available_date`, the first day a statement can be used (the day after filing). A statement
   counts as known at the close of the first session on or after that date;
-  `finqc.features.fundamentals.FundamentalTable` applies this rule.
+  `finqc.features.fundamentals.FundamentalTable` applies this rule. When the vendor has no real
+  filing date it estimates `available_date` as the period end plus 91 days; the opt-in
+  availability rule `conservative@1` (`AVAILABILITY_RULES`, `apply_availability`) pushes those
+  estimates to the period end plus 120 days. The default, `vendor`, keeps IndexOne's dates.
 
 `data/macro/<source>/<series>/<fetched_at %Y%m%dT%H%M%SZ>.parquet` files are vintages: each
 holds the full history as fetched at that time, with a non-null `date` column and float value
@@ -345,7 +348,9 @@ def macro_known(
     return values
 
 
-def known_at(values: pd.Series, published_days: pd.DatetimeIndex, times: pd.DatetimeIndex) -> pd.Series:
+def known_at(
+    values: pd.Series, published_days: pd.DatetimeIndex, times: pd.DatetimeIndex
+) -> pd.Series:
     """For each time, the latest observation already published by then (NaN before the first).
 
     "Latest" means the most recent observation date among those published, so a late revision
@@ -370,22 +375,88 @@ def asof(series: pd.Series, when: object) -> pd.Series:
     return series[series.index <= pd.Timestamp(when)]  # type: ignore[arg-type]
 
 
+VENDOR = "vendor"
+CONSERVATIVE = "conservative@1"
+AVAILABILITY_RULES = (VENDOR, CONSERVATIVE)
+CONSERVATIVE_LAG_DAYS = 120
+
+
+def estimated_availability(statements: pd.DataFrame) -> pd.Series:
+    """True where `available_date` is the vendor's estimate, not the day after a real filing.
+
+    A filing date is real only if it falls after the period end. Missing filing dates, filing
+    dates equal to the period end and the few before it (impossible for a filing of that period)
+    all get IndexOne's estimate, the period end plus 91 days.
+    """
+    filed = pd.to_datetime(statements["filing_date"])
+    ends = pd.to_datetime(statements["period_end"])
+    return pd.Series(~(filed > ends).to_numpy(), index=statements.index)
+
+
+def apply_availability(statements: pd.DataFrame, rule: str) -> pd.DataFrame:
+    """Statements with `available_date` set by availability `rule` (see `AVAILABILITY_RULES`).
+
+    - `vendor`: IndexOne's `available_date` unchanged; the frame is returned as is.
+    - `conservative@1`: where the date is the vendor's estimate (`estimated_availability`), it
+      becomes the later of the vendor's date and the period end plus `CONSERVATIVE_LAG_DAYS`
+      (120) calendar days; statements with a real filing date keep the day after it. The vendor
+      date is kept in `vendor_available_date`.
+
+    Why 120 days: SEC deadlines are 40-45 days after the quarter for a 10-Q and 60-90 days
+    after the fiscal year for a 10-K, and a Form 12b-25 notice extends them by 5 and 15 days
+    (non-accelerated 10-K: 105 days). The vendor's 91 days misses the slowest legal annual
+    filings; in the 2026-11-30 US TTM vintage, of statements with a real filing date 3.3% came
+    more than 90 days after the period end, 1.4% more than 120 (period ends up to 2019: 3.3%
+    and 1.4%; see also `docs/factor-loop/families/F1-审计-前视.md`).
+    Why the later of the two: the rule exists to delay use of uncertain dates, so it must never
+    make a statement usable earlier than the vendor says (today every estimate is +91, so the
+    result is always +120, but a later vintage may carry a later researched date). Hence every
+    statement known at a session under this rule is also known under `vendor`.
+
+    Moving dates can make a newer period known before an older one;
+    `finqc.features.fundamentals.FundamentalTable` then keeps showing the newer period
+    (`newest_period`), which it does by default for any rule other than `vendor`.
+    """
+    if rule not in AVAILABILITY_RULES:
+        raise ValueError(
+            f"unknown availability rule {rule!r}; use {AVAILABILITY_RULES}"
+        )
+    if rule == VENDOR:
+        return statements
+    out = statements.copy()
+    vendor = pd.to_datetime(out["available_date"])
+    floor = pd.to_datetime(out["period_end"]) + pd.Timedelta(days=CONSERVATIVE_LAG_DAYS)
+    estimated = estimated_availability(out)
+    out["vendor_available_date"] = vendor
+    out["available_date"] = vendor.where(
+        ~estimated, vendor.where(vendor >= floor, floor)
+    )
+    return out
+
+
 def fundamentals(
     market: str,
     *,
     view: str = "ttm",
     vintage: datetime | None = None,
+    availability: str = VENDOR,
     root: Path = DATA,
 ) -> pd.DataFrame:
     """Company statements from one vintage of `finqc.ingest.fundamentals`.
 
     One row per (instrument_id, period_end) with `available_date` and the value columns, sorted
     by instrument and availability. `instrument_id` comes from the market's cleaned instrument
-    list; statements of securities outside it are dropped. Publication timing is applied by
-    `finqc.features.fundamentals.FundamentalTable`, not here.
+    list; statements of securities outside it are dropped. `availability` names the rule that
+    sets `available_date` (`apply_availability`; default `vendor`, IndexOne's dates); it is
+    recorded in `attrs["availability"]` next to `attrs["vintage"]`. Publication timing at a
+    session is applied by `finqc.features.fundamentals.FundamentalTable`, not here.
     """
     if market not in _FUNDAMENTAL_MARKETS:
         raise ValueError(f"no fundamentals for market {market!r}")
+    if availability not in AVAILABILITY_RULES:
+        raise ValueError(
+            f"unknown availability rule {availability!r}; use {AVAILABILITY_RULES}"
+        )
     folder = root / "market" / market / "fundamentals" / view
     vintages = _vintages(folder) if folder.is_dir() else []
     if vintage is not None:
@@ -399,10 +470,13 @@ def fundamentals(
     out = statements.merge(ids.dropna().drop_duplicates("source_id"), on="source_id")
     for column in ("period_end", "available_date"):
         out[column] = pd.to_datetime(out[column])
-    out.attrs["vintage"] = vintages[-1][1].name
-    return out.sort_values(
+    out = apply_availability(out, availability)
+    out = out.sort_values(
         ["instrument_id", "available_date", "period_end"]
     ).reset_index(drop=True)
+    out.attrs["vintage"] = vintages[-1][1].name
+    out.attrs["availability"] = availability
+    return out
 
 
 # ---------------------------------------------------------------------------------------------
@@ -421,7 +495,10 @@ _CN_PARTITIONS.update(
 )
 _CN_EXCLUSIONS = (*_CN_ROOT, "clean", "exclusions.parquet")
 _HK_CLEAN = ("market", "hk", "clean", "daily.parquet")
-_CN_DROP_RULES = ("not_in_stock_basic", "bj_pre_bse")  # rows excluded from every aggregate
+_CN_DROP_RULES = (
+    "not_in_stock_basic",
+    "bj_pre_bse",
+)  # rows excluded from every aggregate
 
 
 @contextmanager
