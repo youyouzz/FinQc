@@ -6,7 +6,7 @@
 - 复核原因：原检验用的快照 `us-top1000-badd931832c5` 有两个数据问题，2026-12-14 已修（FinQc `a7506e9`）：清洗没识别出复权收盘价冻住的区段（例如 CSC 连续 892 个交易日停在 6.36）；快照没有剔除 `price_imprecise` / `adj_imprecise` 行。详见 `docs/factor-loop/待拍板.md` 第 4、7 条。
 - 这不是一次新的样本外检验：规则、命令、通过标准全部照原预注册，只换了快照；501–1000 这批股票不会因此变成"没看过"。
 - 运行日期：2026-12-14。代码 FinQc `a42487c`，TradeMaster 未变。快照 `us-top1000-b23b91a92c33`（snapshot_id `def0e68f9229…`，clean ruleset 2，快照版本 2）。运行目录 `data/runs/midcap-recheck/`，评估 `data/runs/midcap-recheck/evaluation.json`。
-- 评估口径同原结果：2011-01-07 收盘至 2026-11-25，日收益，零无风险利率，PSR 用 `finqc.research.stats.probabilistic_sharpe`，基准为清洗后的复权收盘价。原评估脚本没有留下，按上述口径重写；用它重算原来两次运行，与 `data/runs/holdout-logs/evaluation.json` 的数字完全相同（最大差 0）。
+- 评估口径同原结果：2011-01-07 收盘至 2026-11-25，日收益，零无风险利率，PSR 用 `finqc.research.stats.probabilistic_sharpe`，基准为清洗后的复权收盘价。原评估脚本没有留下，按上述口径重写为 `notebooks/midcap_holdout_eval.py`（命令见文件头；修复前规则的对照运行在 `data/runs/midcap-recheck/prefix/`）；用它重算原来两次运行，与 `data/runs/holdout-logs/evaluation.json` 的数字完全相同（最大差 0）。
 
 ## 结论：三条仍然全部通过，原结论不变
 
