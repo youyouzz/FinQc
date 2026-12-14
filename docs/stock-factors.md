@@ -192,6 +192,7 @@
 - **factor loop F1 基本面变化**：未通过，关闭，见 `docs/factor-loop/families/F1-基本面变化.md`。
 - **factor loop F2 残差动量和特质波动**：未通过，关闭（PBO 0.62），见 `docs/factor-loop/families/F2-残差动量和特质波动.md`。
 - **factor loop F3 季节性**：未通过，关闭（IC 约为 0，只有 3–12 年历史），见 `docs/factor-loop/families/F3-季节性.md`。
+- **factor loop F4 组合方法**：IC 加权未过；非主配置簇法去冗余 `us_combined_cluster@1` 过了候选门槛、审计已过、待作者确认（脆弱），见 `docs/factor-loop/families/F4-组合方法.md`。
 - **A 股多因子**：Tushare 的利润表、资产负债表、现金流量表、`fina_indicator`、`daily_basic` 已在本地，可以用同样的结构做 A 股版本（公告日 `ann_date` 作可用日）。
 - **加流动性因子**：Amihud 非流动性需要成交量，要先把成交量写进快照（快照 v2）。
 - **组合方法**：现在是固定等权；之后可以在 `models/` 里加按历史 IC 加权、或机器学习打分，但必须先预注册并留出 holdout。
