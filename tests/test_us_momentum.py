@@ -201,7 +201,8 @@ def test_producer_marks_gaps_cashouts_and_universe_exits(tmp_path: Path) -> None
                 "volume": 0.0 if (sid == "BIG" and i == 8) else 100.0,
                 "split_adj_close": 10.0, "adj_open": 9.5, "adj_close": 9.87654,
                 "market_cap": cap, "tradable": not (sid == "BIG" and i == 8),
-                "price_imprecise": False, "adj_imprecise": False,
+                "price_imprecise": False,
+                "adj_imprecise": sid == "BIG" and i == 11,  # e.g. a frozen adjusted close
             })  # fmt: skip
     write(market / "clean" / "daily.parquet", rows)
     write(market / "clean" / "instruments.parquet", instruments)
@@ -230,6 +231,9 @@ def test_producer_marks_gaps_cashouts_and_universe_exits(tmp_path: Path) -> None
     assert halt["suspended"] and halt["close"] is None
     blocked = daily[(days[8].isoformat(), "BIG")]
     assert (blocked["buy_at_open"], blocked["sell_at_open"]) == ("no", "no")
+    imprecise = daily[(days[11].isoformat(), "BIG")]
+    assert imprecise["suspended"] and imprecise["close"] is None
+    assert "imprecise" in imprecise["evidence"]
     normal = daily[(days[9].isoformat(), "BIG")]
     assert (normal["open"], normal["close"]) == (
         950_000_000,

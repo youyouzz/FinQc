@@ -16,9 +16,10 @@ from trademaster.backtest import Snapshot
 from finqc.engine import snapshot as producer
 
 RULES = producer.UniverseRules(buffer=3, warmup=3, tail=6, cashout=4)
-# Built from these synthetic data by the producer as it was before `end` existed (FinQc 3701950).
-# A different id means the default (untruncated) output changed.
-FULL_SNAPSHOT_ID = "4be6f03bd1c6626162b80f93446f61a5f154e46b53ac7cb6e38570d605a01be8"
+# Built from these synthetic data by the producer as it was before `end` existed (FinQc 3701950),
+# re-pinned for SNAPSHOT_VERSION 2 (the fixture has no imprecise rows, so only the version moved
+# the id: version 1 still reproduces the old id). A different id means the default output changed.
+FULL_SNAPSHOT_ID = "5c88a8089b490f24756e592094224729b20ed09b56afe14267326cb376c8164a"
 
 
 def weekdays(start: date, count: int) -> list[date]:

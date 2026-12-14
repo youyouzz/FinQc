@@ -35,6 +35,7 @@ from finqc.ingest.clean import (
     STITCH,
     STITCH_GAP_DAYS,
     duplicate_losers,
+    stuck_adjusted,
 )
 
 Severity = str  # "error" | "warn" | "info"
@@ -175,6 +176,12 @@ def indexone_checks(end: str) -> list[Spec]:
             """
             SELECT count(*) FROM (SELECT ac, lag(ac) OVER (PARTITION BY id ORDER BY d) p FROM eod)
             WHERE p > 0 AND ac > 0 AND abs(ac / p - 1) > 1""",
+            "flags.adj_imprecise",
+        ),
+        Spec(
+            "adj_close_stuck",
+            "warn",
+            f"SELECT count(*) FROM ({stuck_adjusted('eod', 'id')})",
             "flags.adj_imprecise",
         ),
         Spec(

@@ -8,7 +8,7 @@
 
 | 样本 | 用途 | 说明 |
 |---|---|---|
-| 美股市值前 500，2011-01-07 至 2022-12-30 | **发现样本**，loop 随便用 | 只通过截断快照 `data/snapshots/us-disc2022-*` 读，快照里没有 2023 年以后的行情，物理上看不到 |
+| 美股市值前 500，2011-01-07 至 2022-12-30 | **发现样本**，loop 随便用 | 只通过截断快照 `data/snapshots/us-disc2022-b23b91a92c33` 读（2026-12-14 数据修复后重建；第一轮用的 `us-disc2022-2777fab6e507` 含坏价格，不再用），快照里没有 2023 年以后的行情，物理上看不到 |
 | 美股 2023-01-03 以后的任何收益 | 保留，时间 holdout | 作者按预注册跑，一个族只跑一次 |
 | 美股市值 501–1000 | 已用过一次（`ledger/experiments/20261130-*`） | 不再当 holdout，loop 也不用 |
 | 美股市值 1001 名以后 | 保留，截面 holdout | 需要 `--buffer 2000` 的快照，作者决定何时建 |
@@ -34,7 +34,7 @@
 time_utc,family,trial_id,kind,config,snapshot,finqc_commit,run_dir,sharpe,ic_mean,ic_t,status,note
 ```
 
-- `kind`：`ic`、`backtest`、`baseline`。`baseline`（`us_combined@1`、SPY）不计入试验数。
+- `kind`：`ic`、`backtest`、`baseline`、`recheck`。`baseline`（`us_combined@1`、SPY）不计入试验数；`recheck` 是已有配置在修正后的数据上重跑，也不计入。
 - `status`：`ok`、`failed`、`abandoned`。中途放弃的配置也要记，它们同样算试验。
 - 累计试验数 = `docs/stock-factors.md` 已有的 14 个 + 本文件里 `kind=backtest` 且 `status!=failed` 的行数。DSR 一律用累计数。
 

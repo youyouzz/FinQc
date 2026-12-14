@@ -19,7 +19,9 @@ Modeling choices (also written into the snapshot's source evidence):
   halting on splits (the engine needs explicit corporate-action records for raw prices) at the
   cost of not modeling dividend cash flows or per-share fees.
 - **Missing data.** A session without a vendor row or without a close is a halt: the engine
-  carries the previous mark and nothing trades. A row with zero volume or no open blocks both
+  carries the previous mark and nothing trades. So is a row the cleaner flags `price_imprecise`
+  or `adj_imprecise` (2-decimal rounding below $0.50, or a frozen adjusted close): its prices
+  must not reach signals or fills. A row with zero volume or no open blocks both
   sides at the open.
 - **Delisting.** When a stock's vendor history ends before the sample end (merger, bankruptcy,
   move to OTC), it gets `cashout` synthetic sessions after its last row in which it can only be
@@ -51,7 +53,7 @@ from finqc.ingest.tables import connect
 
 NEW_YORK = ZoneInfo("America/New_York")
 VENUES = {"XNYS": "nyse", "XNAS": "nasdaq"}
-SNAPSHOT_VERSION = "1"
+SNAPSHOT_VERSION = "2"  # 2: imprecise rows are halts, not prices
 
 
 @dataclass(frozen=True)
@@ -114,8 +116,12 @@ def _prepare(
     """)
     con.execute(f"""
         CREATE OR REPLACE TABLE dm AS
-        SELECT d.instrument_id, s.idx, d.adj_open, d.adj_close, d.tradable
-        FROM {daily} d JOIN sess s USING (session)
+        SELECT d.instrument_id, s.idx,
+               CASE WHEN NOT imprecise THEN d.adj_open END AS adj_open,
+               CASE WHEN NOT imprecise THEN d.adj_close END AS adj_close,
+               d.tradable, imprecise
+        FROM (SELECT *, price_imprecise OR adj_imprecise AS imprecise FROM {daily}) d
+        JOIN sess s USING (session)
         WHERE d.instrument_id IN (SELECT DISTINCT instrument_id FROM top)
     """)
     final = len(cal) - 1
@@ -186,16 +192,23 @@ def _features(con: Any, cal: list[date]) -> list[Feature]:
 def _daily(con: Any, cal: list[date]) -> Iterator[DailyPrice]:
     reader = con.sql("""
         SELECT s.idx, m.instrument_id, s.idx > m.hi AS cashout, m.last_close,
-               d.adj_open, d.adj_close, d.tradable
+               d.adj_open, d.adj_close, d.tradable, d.imprecise
         FROM members m JOIN sess s ON s.idx BETWEEN m.lo AND m.hi2
         LEFT JOIN dm d ON d.instrument_id = m.instrument_id AND d.idx = s.idx
         ORDER BY s.idx, m.instrument_id
     """).to_arrow_reader(200_000)
     for batch in reader:
         columns = batch.to_pydict()
-        for idx, sid, cashout, last_close, adj_open, adj_close, tradable in zip(
-            *columns.values(), strict=True
-        ):
+        for (
+            idx,
+            sid,
+            cashout,
+            last_close,
+            adj_open,
+            adj_close,
+            tradable,
+            imprecise,
+        ) in zip(*columns.values(), strict=True):
             session = cal[idx]
             if cashout:
                 px = _price(last_close)
@@ -204,6 +217,14 @@ def _daily(con: Any, cal: list[date]) -> Iterator[DailyPrice]:
                     buy_at_open="no", sell_at_open="yes", buy_reason="delisted",
                     evidence="synthetic sell-only session at the last vendor close after the "
                     "IndexOne history ends",
+                )  # fmt: skip
+            elif imprecise:
+                yield DailyPrice(
+                    session, sid, None, None,
+                    buy_at_open="no", sell_at_open="no",
+                    buy_reason="no_price", sell_reason="no_price", suspended=True,
+                    evidence="IndexOne price flagged imprecise by the cleaner (below $0.50 or "
+                    "a frozen adjusted close); treated as a halt",
                 )  # fmt: skip
             elif adj_close is None:
                 yield DailyPrice(

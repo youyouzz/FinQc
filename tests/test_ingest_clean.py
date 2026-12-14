@@ -119,6 +119,14 @@ def us_root(tmp_path: Path) -> Path:
     eod["DUPNEW"] = [
         bar("DUPNEW", d, 3.0 + i / 100) for i, d in enumerate(SESSIONS[:25])
     ]
+    # FROZEN: the vendor's adjusted close sticks at 5.00 for sessions 0-12 while the raw close
+    # climbs 12% from session 5; the whole run is flagged. Then both move again.
+    eod["FROZEN"] = [
+        bar("FROZEN", d, 10.0 + (i - 4) * 0.15 if 4 < i < 13 else 10.0, adjClose=5.0)
+        if i < 13
+        else bar("FROZEN", d, 12.0 + i / 10)
+        for i, d in enumerate(first)
+    ]
     for i, (sid, rows) in enumerate(eod.items()):
         write(
             root / f"indexone-{i % 3}of3/raw/indexone/i1_core_eod/{sid}.parquet", rows
@@ -133,6 +141,7 @@ def us_root(tmp_path: Path) -> Path:
         security("DELIST", "DLST.US", delisted=first[10].isoformat()),
         security("DUPOLD", "DUP.US"),
         security("DUPNEW", "DUP.US"),
+        security("FROZEN", "FRZ.US"),
     ]
     for i in range(3):
         write(
@@ -210,6 +219,13 @@ def test_indexone_rules(us_root: Path, tmp_path: Path) -> None:
     assert zero["close"] is None and zero["adj_close"] == 0.3
     assert not zero["tradable"] and zero["price_imprecise"] and zero["adj_imprecise"]
     assert norm[SESSIONS[9]]["tradable"] and not norm[SESSIONS[9]]["price_imprecise"]
+    frozen = {r["session"]: r for r in daily if r["instrument_id"] == "FROZEN"}
+    stuck = {d for d, r in frozen.items() if r["adj_stuck"]}
+    assert stuck == set(SESSIONS[:13])  # one adjusted value across a 10% raw move
+    assert all(frozen[d]["adj_imprecise"] for d in stuck)
+    assert not frozen[SESSIONS[13]]["adj_imprecise"]
+    assert counts["adj_stuck_rows"] == 13
+    assert not any(r["adj_stuck"] for r in daily if r["instrument_id"] == "NORM")
     for row in daily:
         listing = instruments[row["instrument_id"]]
         assert listing["listed_on"] <= row["session"]
@@ -233,6 +249,7 @@ def test_quality_indexone(us_root: Path, tmp_path: Path) -> None:
     assert results["open_end_funds"].value == 1
     assert results["stitched_histories"].value == 2
     assert results["duplicate_histories"].value == 1
+    assert results["adj_close_stuck"].value == 13
     assert not any(r.failed for r in results.values())
 
     # A status log claiming more rows than are stored is a broken download.

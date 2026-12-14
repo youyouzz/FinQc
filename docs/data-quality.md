@@ -54,7 +54,7 @@ python -m finqc.ingest.clean cn       # 写出清洗产物和 clean.json
 - IndexOne 的 "Mutual Fund" 类型中有 4,399 只是普通开放式基金（FNARX、VMGRX、TRRAX 等），只有净值、成交量全为 0，不能在交易所交易，约占美股行数的 35%。ETF/ETN 与它们类型相同，靠代码区分：开放式基金代码为 4 个以上字母且以 X 结尾，ETF 没有这种代码。
 - 63 行落在交易所休市日（GC.US、INFO.US 等），1 个重复键。
 
-## 清洗规则（ruleset 1）
+## 清洗规则（ruleset 2）
 
 ### 港股 / 美股：按顺序执行
 
@@ -69,13 +69,15 @@ python -m finqc.ingest.clean cn       # 写出清洗产物和 clean.json
 | `delisting_tail` | 去掉 `delisted_at` 之后、最后成交日之后的零成交行 | 12,879 | 72,790 |
 | `duplicate_history` | 同代码两个标的的成交收盘价重合 ≥80%（且 ≥20 行）时去掉较短者 | 0 | 25 只 / 43,653 行 |
 | `zero_price` | 取整为 0 的原始价 / 复权价置空（引擎要求原始价为正） | 55,013 | 140,110 |
+| `adj_stuck`（ruleset 2，2026-12-14） | 复权收盘价连续 ≥5 个交易日完全不变、而原始收盘价在这段里变动 ≥5% 的整段行：供应商的复权序列冻住了，不是真实价格。标记并计入 `adj_imprecise`，不删行 | 118,654 行 | 33,395 行 |
 
 清洗后：港股 2,812 个标的、761 万行；美股 15,279 个标的、2,968 万行。
 
-`daily.parquet` 列：`instrument_id, source_id, symbol, session, open, high, low, close, volume, split_adj_close, adj_open, adj_close, market_cap, tradable, price_imprecise, adj_imprecise`。
+`daily.parquet` 列：`instrument_id, source_id, symbol, session, open, high, low, close, volume, split_adj_close, adj_open, adj_close, market_cap, tradable, price_imprecise, adj_imprecise, adj_stuck`。
 
 - `tradable`：成交量大于 0，且开盘、收盘价为正。
-- `price_imprecise` / `adj_imprecise`：原始价 / 复权价低于 0.5，此时 2 位小数的取整误差可能超过 1%。**策略的信号和股票池必须跳过这些行。**
+- `price_imprecise` / `adj_imprecise`：原始价 / 复权价低于 0.5，此时 2 位小数的取整误差可能超过 1%；`adj_imprecise` 也包括 `adj_stuck` 行。**策略的信号和股票池必须跳过这些行。** 美股快照（`finqc/engine/snapshot.py`，快照版本 2 起）把这两类行当作停牌：不给价格、不能成交，引擎沿用上一个价格。
+- `adj_stuck`：复权价冻住的区段（见上表）。例：CSC（BBG000BGFZR8）2012-11-06 至 2016-05-24 共 892 个交易日复权收盘恒为 6.36，原始收盘在 30–71 之间；复权价不动使波动率、最大日涨幅为 0，低风险类因子会把它排在最前（F5 前视审计发现，见 `docs/factor-loop/待拍板.md` 第 7 条）。复权价 ≥ 0.5 的这类区段约 200 段；其余本来就低于 0.5。质量检查对应 `adj_close_stuck`。
 
 `instruments.parquet` 的 `listed_on` / `delisted_on` 遵循引擎 `Instrument` 的约定：`delisted_on` 是第一个不在股票池内的交易日；仍在交易的标的为空。所有行都落在各自的上市区间内。
 

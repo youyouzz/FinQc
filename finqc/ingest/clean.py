@@ -22,8 +22,12 @@ IndexOne
   duplicate_history drop an instrument whose traded closes (>= 80% of them) repeat another
                     instrument of the same symbol: IndexOne backfills old ids into new ones
   zero_price        null raw / adjusted prices that IndexOne's 2-decimal rounding turned into 0
+  adj_stuck         flag runs of at least STUCK_MIN_RUN sessions with one unchanged adjusted close
+                    while the raw close moves by STUCK_RAW_RANGE or more: the vendor's adjusted
+                    series is frozen there (e.g. CSC 2012-11 to 2016-05), not a real price
   flags             tradable (volume > 0 and positive open/close); price_imprecise / adj_imprecise
-                    when the price is below PRICE_FLOOR, where 2-decimal rounding exceeds 1%
+                    when the price is below PRICE_FLOOR, where 2-decimal rounding exceeds 1%;
+                    adj_imprecise also covers adj_stuck rows
 
 A-share
   not_in_stock_basic   drop codes absent from stock_basic (old codes duplicating a successor)
@@ -52,7 +56,7 @@ import duckdb
 
 from finqc.ingest import tables
 
-RULESET_VERSION = "1"
+RULESET_VERSION = "2"
 PRICE_FLOOR = 0.5  # 0.005 rounding on a 2-decimal price is <= 1% at or above this price
 FUND_TICKER = r"^[A-Z]{4,}X\.US$"  # NASDAQ mutual-fund quotation symbols
 SPIKE_RATIO = 5.0
@@ -61,6 +65,11 @@ STITCH_JUMP = 3.0
 STITCH_ALWAYS_DAYS = 3 * 365
 DUP_OVERLAP = 0.8
 DUP_MIN_ROWS = 20
+# An adjusted close that stays exactly the same for STUCK_MIN_RUN sessions while the raw close
+# spans STUCK_RAW_RANGE cannot be a real price: at or above PRICE_FLOOR a 5% move is at least
+# five 2-decimal ticks. Below PRICE_FLOOR the row is adj_imprecise anyway.
+STUCK_MIN_RUN = 5
+STUCK_RAW_RANGE = 0.05
 # A different company reusing the id: a row gap over a year across which the split-adjusted price
 # jumps STITCH_JUMP-fold, or any gap over three years. Shorter gaps without a jump are long
 # suspensions and stay one instrument. Splitting never drops rows, so false positives are cheap.
@@ -104,6 +113,24 @@ def duplicate_losers(source: str) -> str:
                    ELSE p.ib END AS instrument_id
         FROM pairs p JOIN n na ON na.instrument_id = p.ia JOIN n nb ON nb.instrument_id = p.ib
         WHERE p.hit >= {DUP_OVERLAP} * least(na.traded, nb.traded)
+    """
+
+
+def stuck_adjusted(source: str, key: str = "instrument_id") -> str:
+    """SQL selecting (`key`, d) rows inside a frozen adjusted-close run. `source` needs `key`,
+    d, close and ac (IndexOne raw column names)."""
+    return f"""
+        SELECT {key}, d FROM (
+            SELECT {key}, d, count(*) OVER r AS n,
+                   max(close) OVER r / min(close) OVER r - 1 AS raw_range
+            FROM (
+                SELECT *, sum(brk) OVER (PARTITION BY {key} ORDER BY d) AS run FROM (
+                    SELECT {key}, d, close,
+                           CASE WHEN ac = lag(ac) OVER (PARTITION BY {key} ORDER BY d)
+                                THEN 0 ELSE 1 END AS brk
+                    FROM {source} WHERE ac > 0 AND close > 0))
+            WINDOW r AS (PARTITION BY {key}, run))
+        WHERE n >= {STUCK_MIN_RUN} AND raw_range >= {STUCK_RAW_RANGE}
     """
 
 
@@ -224,6 +251,7 @@ def clean_indexone(
         con, "SELECT count(*) FROM c7 WHERE close <= 0 OR open <= 0 OR ac <= 0"
     )
 
+    con.execute(f"CREATE OR REPLACE TEMP TABLE stuck AS {stuck_adjusted('c7')}")
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE daily AS
         SELECT instrument_id, id AS source_id, symbol, d AS session,
@@ -238,10 +266,11 @@ def clean_indexone(
                mcap AS market_cap,
                coalesce(volume, 0) > 0 AND open > 0 AND close > 0 AS tradable,
                NOT (open >= {PRICE_FLOOR} AND close >= {PRICE_FLOOR}) AS price_imprecise,
-               NOT coalesce(ac >= {PRICE_FLOOR}, false) AS adj_imprecise
-        FROM c7
+               NOT coalesce(ac >= {PRICE_FLOOR}, false) OR s.d IS NOT NULL AS adj_imprecise,
+               s.d IS NOT NULL AS adj_stuck
+        FROM c7 LEFT JOIN stuck s USING (instrument_id, d)
     """)
-    for flag in ("tradable", "price_imprecise", "adj_imprecise"):
+    for flag in ("tradable", "price_imprecise", "adj_imprecise", "adj_stuck"):
         counts[f"{flag}_rows"] = _count(con, f"SELECT count(*) FROM daily WHERE {flag}")
 
     con.execute(
@@ -285,6 +314,8 @@ def clean_indexone(
             "stitch_always_days": STITCH_ALWAYS_DAYS,
             "dup_overlap": DUP_OVERLAP,
             "dup_min_rows": DUP_MIN_ROWS,
+            "stuck_min_run": STUCK_MIN_RUN,
+            "stuck_raw_range": STUCK_RAW_RANGE,
         },
         "input": {
             "eod_objects": len(eod_files),
