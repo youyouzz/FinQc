@@ -7,7 +7,9 @@ Reads the daily equity of every run (`result.json` from `finqc.research.us_equit
 repeats another's, and reports:
 
 - for the selected run: Sharpe, probabilistic Sharpe (P(true Sharpe > 0)) and deflated Sharpe
-  (P(true Sharpe > the best of the trials by luck));
+  (P(true Sharpe > the best of the trials by luck)). The number of trials is the number of runs
+  given, or `--n-trials` (e.g. every backtest tried so far, as `docs/factor-loop/README.md`
+  requires); the spread of trial Sharpes always comes from the runs given;
 - for the set of trials: the probability of backtest overfitting (PBO).
 
 Writes `summary.json` under `data/runs/overfit/`.
@@ -25,7 +27,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from finqc.research.stats import deflated_sharpe, pbo, probabilistic_sharpe, sharpe
+from finqc.research.stats import (
+    expected_max_sharpe,
+    pbo,
+    probabilistic_sharpe,
+    sharpe,
+)
 
 TRADING_DAYS = 252
 
@@ -45,6 +52,18 @@ def config(run: Path) -> str:
     return json.dumps({k: summary.get(k) for k in keys}, sort_keys=True, default=str)
 
 
+def deflated(
+    returns: np.ndarray, trial_sharpes: list[float], n_trials: int
+) -> tuple[float, float]:
+    """(DSR, luck benchmark) against the best of `n_trials` trials with the given Sharpe spread.
+
+    Same as `finqc.research.stats.deflated_sharpe` when `n_trials == len(trial_sharpes)`.
+    """
+    variance = float(np.var(trial_sharpes, ddof=1)) if len(trial_sharpes) > 1 else 0.0
+    threshold = expected_max_sharpe(n_trials, variance)
+    return probabilistic_sharpe(returns, threshold), threshold
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("runs", type=Path, nargs="+")
@@ -54,6 +73,11 @@ def main() -> None:
     )
     parser.add_argument("--end", type=pd.Timestamp)
     parser.add_argument("--blocks", type=int, default=16)
+    parser.add_argument(
+        "--n-trials",
+        type=int,
+        help="trials the DSR pays for (default: the number of distinct runs given)",
+    )
     parser.add_argument("--output", type=Path, default=Path("data/runs/overfit"))
     args = parser.parse_args()
 
@@ -66,11 +90,15 @@ def main() -> None:
     returns = curves.pct_change().dropna()
     trial_sharpes = [sharpe(returns[c].to_numpy()) for c in returns]
     chosen = returns[args.select.name].to_numpy()
-    dsr, threshold = deflated_sharpe(chosen, trial_sharpes)
+    n_trials = len(trial_sharpes) if args.n_trials is None else args.n_trials
+    if n_trials < len(trial_sharpes):
+        parser.error("--n-trials is smaller than the number of distinct runs given")
+    dsr, threshold = deflated(chosen, trial_sharpes, n_trials)
     overfit = pbo(returns.to_numpy(), blocks=args.blocks)
     summary: dict[str, Any] = {
         "window": [str(returns.index[0].date()), str(returns.index[-1].date())],
         "trials": len(names),
+        "n_trials": n_trials,
         "runs": names,
         "selected": args.select.name,
         "selected_sharpe_annual": sharpe(chosen) * math.sqrt(TRADING_DAYS),

@@ -139,7 +139,9 @@ _SPECS += tuple(
         "1",
         "fundamental",
         fundamentals.factors,
-        f"{name} from TTM statements known at the session",
+        fundamentals.CHANGE_DESCRIPTIONS.get(
+            name, f"{name} from TTM statements known at the session"
+        ),
     )
     for name in fundamentals.FACTORS
 )

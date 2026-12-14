@@ -75,6 +75,8 @@ def factor_values(
     )
     traded = panel.columns[panel.iloc[-1].notna()] if len(panel) else panel.columns
     values = stock.latest(panel, tuple(f for f in factors if f in stock.FACTORS))
+    # Without price factors `latest` has no rows; keep one row per stock for the others.
+    values = values.reindex(panel.columns)
     others = [f for f in factors if f not in stock.FACTORS]
     if others:
         if fundamental is None:

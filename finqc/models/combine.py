@@ -124,4 +124,58 @@ US_COMBINED = Composite(
     ),
     min_coverage=0.6,
 )
-MODELS = {"price": US_PRICE, "combined": US_COMBINED}
+
+# F1 "fundamental change" family (`docs/factor-loop/families/F1-基本面变化.md`).
+
+# Evaluation only (`finqc.research.factor_ic`): the six change factors next to the level and
+# price factors they may duplicate. Its composite has no meaning; never backtest it.
+F1_IC = Composite(
+    "f1_ic@1",
+    (
+        Component("roa_change", 1.0, +1),
+        Component("gm_change", 1.0, +1),
+        Component("gp_change", 1.0, +1),
+        Component("sue", 1.0, +1),
+        Component("roa_accel", 1.0, +1),
+        Component("earnings_accel", 1.0, +1),
+        Component("roe", 1.0, +1),
+        Component("gross_profitability", 1.0, +1),
+        Component("momentum", 1.0, +1),
+        Component("high_proximity", 1.0, +1),
+        Component("earnings_yield", 1.0, +1),
+        Component("volatility", 1.0, -1),
+    ),
+    min_coverage=0.5,
+)
+
+# `us_combined@1` unchanged plus a sixth family of equal weight. The two accelerations carry no
+# weight; `--weights` turns them on.
+US_COMBINED_F1 = Composite(
+    "us_combined_f1@1",
+    (
+        *US_COMBINED.components,
+        *_family(1.0, ("roa_change", +1), ("gm_change", +1), ("sue", +1)),
+        Component("roa_accel", 0.0, +1),
+        Component("earnings_accel", 0.0, +1),
+    ),
+    min_coverage=0.6,
+)
+
+# The three change factors alone; a stock needs two of the three.
+F1_ONLY = Composite(
+    "us_f1_only@1",
+    (
+        Component("roa_change", 1.0, +1),
+        Component("gm_change", 1.0, +1),
+        Component("sue", 1.0, +1),
+    ),
+    min_coverage=0.6,
+)
+
+MODELS = {
+    "price": US_PRICE,
+    "combined": US_COMBINED,
+    "f1_ic": F1_IC,
+    "combined_f1": US_COMBINED_F1,
+    "f1_only": F1_ONLY,
+}
