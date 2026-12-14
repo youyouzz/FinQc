@@ -296,6 +296,12 @@ def main() -> None:
         type=int,
         help="multi-factor buffer@1: keep new holdings for this many rebalances",
     )
+    parser.add_argument(
+        "--availability",
+        choices=pit.AVAILABILITY_RULES,
+        default=pit.VENDOR,
+        help="statement availability rule: vendor dates or conservative@1 (estimated +120d)",
+    )
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     args = parser.parse_args()
     try:
@@ -391,7 +397,9 @@ def main() -> None:
         table = None
         if multifactor.fundamental_factors:
             table = fundamental_data.FundamentalTable(
-                pit.fundamentals("us", root=args.data_root)
+                pit.fundamentals(
+                    "us", root=args.data_root, availability=args.availability
+                )
             )
         if spec:
             # The same snapshot object as the backtest, so no row is realized after its end.
@@ -413,6 +421,8 @@ def main() -> None:
         params["components"] = [c.__dict__ for c in multifactor.model.components]
         params["min_coverage"] = multifactor.model.min_coverage
         params["fundamentals_vintage"] = table.vintage if table else None
+        if table is not None and table.availability != pit.VENDOR:
+            params["fundamentals_availability"] = table.availability
         if spec:
             params["weighting"] = spec.describe()
         if construction is not None:

@@ -273,6 +273,9 @@ def main() -> None:
     parser.add_argument(
         "--model", choices=sorted({*MODELS, *WEIGHTED_MODELS}), default="price"
     )
+    parser.add_argument(
+        "--availability", choices=pit.AVAILABILITY_RULES, default=pit.VENDOR
+    )
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     parser.add_argument("--start", type=date.fromisoformat)
     parser.add_argument("--end", type=date.fromisoformat)
@@ -284,7 +287,9 @@ def main() -> None:
     model = spec.base if spec else MODELS[args.model]
     table = None
     if any(f in FUNDAMENTAL_FACTORS for f in model.factors):
-        table = FundamentalTable(pit.fundamentals("us", root=args.data_root))
+        table = FundamentalTable(
+            pit.fundamentals("us", root=args.data_root, availability=args.availability)
+        )
     rows: list[dict[str, Any]] = []
     correlations: list[pd.DataFrame] = []
     if spec is None:
@@ -308,6 +313,7 @@ def main() -> None:
         "model": spec.version if spec else model.version,
         "components": [c.__dict__ for c in model.components],
         "fundamentals_vintage": table.vintage if table else None,
+        "fundamentals_availability": table.availability if table else None,
         "universe": args.universe,
         "months": len(monthly),
         "from": str(monthly.index[0]),
