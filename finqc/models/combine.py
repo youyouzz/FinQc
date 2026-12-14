@@ -172,10 +172,80 @@ F1_ONLY = Composite(
     min_coverage=0.6,
 )
 
+# F2 "residual momentum and idiosyncratic volatility" family
+# (`docs/factor-loop/families/F2-残差动量和特质波动.md`). Each composite is `us_combined@1` with
+# the momentum or low-risk family changed as named; the other families, the zero-weight
+# reversal and `min_coverage` are the same.
+
+# Evaluation only (`finqc.research.factor_ic`): the five new factors next to the five price
+# factors. Its composite has no meaning; never backtest it.
+F2_IC = Composite(
+    "us_f2_ic@1",
+    (
+        Component("momentum", 1.0, +1),
+        Component("high_proximity", 1.0, +1),
+        Component("volatility", 1.0, -1),
+        Component("max_return", 1.0, -1),
+        Component("reversal", 1.0, -1),
+        Component("resid_momentum", 1.0, +1),
+        Component("resid_momentum_raw", 1.0, +1),
+        Component("idio_vol", 1.0, -1),
+        Component("idio_vol_1y", 1.0, -1),
+        Component("market_beta", 1.0, -1),
+    ),
+    min_coverage=0.5,
+)
+
+
+def _combined_f2(
+    version: str,
+    momentum: tuple[tuple[str, int], ...],
+    low_risk: tuple[tuple[str, int], ...],
+) -> Composite:
+    """`us_combined@1` with its momentum and low-risk families replaced."""
+    fixed = US_COMBINED.components
+    return Composite(
+        version,
+        (
+            *fixed[:10],  # Value, quality and investment, as in `us_combined@1`.
+            *_family(1.0, *momentum),
+            *_family(1.0, *low_risk),
+            Component("reversal", 0.0, -1),
+        ),
+        min_coverage=0.6,
+    )
+
+
+_MOMENTUM = (("momentum", +1), ("high_proximity", +1))
+_LOW_RISK = (("volatility", -1), ("max_return", -1))
+US_COMBINED_F2_RM = _combined_f2(
+    "us_combined_f2_rm@1", (("resid_momentum", +1), ("high_proximity", +1)), _LOW_RISK
+)
+US_COMBINED_F2_RM_ADD = _combined_f2(
+    "us_combined_f2_rm_add@1", (*_MOMENTUM, ("resid_momentum", +1)), _LOW_RISK
+)
+US_COMBINED_F2_IV = _combined_f2(
+    "us_combined_f2_iv@1", _MOMENTUM, (("volatility", -1), ("idio_vol", -1))
+)
+US_COMBINED_F2_IV1Y = _combined_f2(
+    "us_combined_f2_iv1y@1", _MOMENTUM, (("idio_vol_1y", -1), ("max_return", -1))
+)
+US_COMBINED_F2 = _combined_f2(
+    "us_combined_f2@1",
+    (("resid_momentum", +1), ("high_proximity", +1)),
+    (("idio_vol_1y", -1), ("max_return", -1)),
+)
+
 MODELS = {
     "price": US_PRICE,
     "combined": US_COMBINED,
     "f1_ic": F1_IC,
     "combined_f1": US_COMBINED_F1,
     "f1_only": F1_ONLY,
+    "f2_ic": F2_IC,
+    "combined_f2_rm": US_COMBINED_F2_RM,
+    "combined_f2_rm_add": US_COMBINED_F2_RM_ADD,
+    "combined_f2_iv": US_COMBINED_F2_IV,
+    "combined_f2_iv1y": US_COMBINED_F2_IV1Y,
+    "combined_f2": US_COMBINED_F2,
 }

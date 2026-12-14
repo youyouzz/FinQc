@@ -17,7 +17,7 @@ from finqc.features import fundamentals, macro, market, price, stock
 class FeatureSpec:
     id: str
     version: str
-    scope: Literal["market", "instrument", "fundamental"]
+    scope: Literal["market", "instrument", "cross_section", "fundamental"]
     fn: Callable[..., Any]
     description: str
 
@@ -128,6 +128,43 @@ _SPECS: tuple[FeatureSpec, ...] = (
         "instrument",
         stock.max_return,
         "largest daily return over 21 sessions",
+    ),
+    # F2: regressions on the panel's equal-weighted market return, so they depend on the universe
+    # (`stock.CROSS_SECTIONAL`); `docs/factor-loop/families/F2-残差动量和特质波动.md`.
+    FeatureSpec(
+        "resid_momentum",
+        "1",
+        "cross_section",
+        stock.resid_momentum,
+        "mean / sd of r - beta*m over sessions 21..251 back x sqrt(231); beta on 252 sessions",
+    ),
+    FeatureSpec(
+        "resid_momentum_raw",
+        "1",
+        "cross_section",
+        stock.resid_momentum_raw,
+        "mean of r - beta*m over sessions 21..251 back x 231 (unscaled residual momentum)",
+    ),
+    FeatureSpec(
+        "market_beta",
+        "1",
+        "cross_section",
+        stock.market_beta,
+        "slope of daily returns on the equal-weighted panel return over 252 sessions",
+    ),
+    FeatureSpec(
+        "idio_vol",
+        "1",
+        "cross_section",
+        stock.idio_vol,
+        "annualized residual sd of a 21-session market regression",
+    ),
+    FeatureSpec(
+        "idio_vol_1y",
+        "1",
+        "cross_section",
+        stock.idio_vol_1y,
+        "annualized residual sd of the 252-session market regression",
     ),
 )
 

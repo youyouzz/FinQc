@@ -57,8 +57,11 @@ def test_panel_matches_one_stock_at_a_time() -> None:
         columns=list("ABC"),
     )
     panel.iloc[rng.choice(300, 20, replace=False), 1] = np.nan
-    latest = stock.latest(panel, tuple(stock.FACTORS))
-    for name, fn in stock.FACTORS.items():
+    # Cross-sectional factors depend on the whole panel (tests/test_residual_factors.py).
+    names = tuple(n for n in stock.FACTORS if n not in stock.CROSS_SECTIONAL)
+    latest = stock.latest(panel, names)
+    for name in names:
+        fn = stock.FACTORS[name]
         for symbol in panel:
             expected = fn(panel[[symbol]]).to_numpy()[-1, 0]
             actual = latest[name].to_numpy()[list(latest.index).index(symbol)]
