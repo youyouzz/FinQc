@@ -32,6 +32,7 @@ columns. `macro()` reads the latest vintage, or the latest fetched on or before 
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -476,6 +477,64 @@ def fundamentals(
     ).reset_index(drop=True)
     out.attrs["vintage"] = vintages[-1][1].name
     out.attrs["availability"] = availability
+    return out
+
+
+SECTOR_LABELS_NOTE = "today, not point-in-time"
+_US_REFERENCE = "indexone*/raw/indexone/core_securities_reference/*.parquet"
+
+
+def us_sector_labels(*, root: Path = DATA) -> pd.DataFrame:
+    """Today's IndexOne sector and industry of every cleaned US instrument (`sector_label@1`).
+
+    Indexed by `instrument_id` with columns `sector` and `industry` (None where the vendor has
+    no label or an empty one). Read from every cached `core_securities_reference` download under
+    `market/us/indexone*/`, the latest fetch winning per security (the rule of
+    `finqc.ingest.tables.load_indexone`), and matched to instruments through the cleaned
+    instrument list's `source_id`.
+
+    **These are today's labels, not point-in-time ones** (Morningstar / Yahoo style sectors, not
+    GICS): a company is grouped as the vendor sees it now, whatever it was in the past, and
+    companies acquired long ago often have no label at all. `attrs["labels"]` says so;
+    `attrs["sha256"]` fingerprints the table for run records.
+    """
+    from finqc.ingest.tables import register_fetched
+
+    market_root = root / "market" / "us"
+    files = sorted(str(p) for p in market_root.glob(_US_REFERENCE))
+    if not files:
+        raise FileNotFoundError(f"no files match {market_root / _US_REFERENCE}")
+    with _duckdb() as con:
+        register_fetched(con, market_root)
+        ref = con.execute(
+            f"""SELECT r.id, r.sector, r.industry
+            FROM read_parquet({files}, filename=true, union_by_name=true) r
+            LEFT JOIN fetched f ON f.file = r.filename
+            QUALIFY row_number() OVER (
+                PARTITION BY r.id ORDER BY f.fetched_at DESC NULLS LAST, r.filename DESC) = 1"""
+        ).df()
+    instruments = pd.read_parquet(
+        market_root / "clean" / "instruments.parquet",
+        columns=["instrument_id", "source_id"],
+    )
+    out = instruments.merge(
+        ref.rename(columns={"id": "source_id"}), on="source_id", how="left"
+    )
+    out = out.drop_duplicates("instrument_id").set_index("instrument_id")[
+        ["sector", "industry"]
+    ]
+    for column in ("sector", "industry"):
+        text = out[column].astype(object)
+        blank = text.isna() | (text.astype(str).str.strip() == "")
+        out[column] = text.where(~blank, None)
+    out = out.sort_index()
+    digest = hashlib.sha256(
+        out.reset_index().to_csv(index=False, lineterminator="\n").encode()
+    ).hexdigest()
+    out.attrs["labels"] = SECTOR_LABELS_NOTE
+    out.attrs["source"] = "IndexOne core_securities_reference"
+    out.attrs["reference_files"] = len(files)
+    out.attrs["sha256"] = digest
     return out
 
 

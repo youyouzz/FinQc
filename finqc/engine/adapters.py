@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
@@ -36,6 +37,11 @@ from finqc.strategies.portfolio import (
     holding_weights,
     is_rebalance,
     select_universe,
+)
+from finqc.strategies.sector_tilt import (
+    SectorTilt,
+    SectorTiltParams,
+    sector_tilted_weights,
 )
 from finqc.strategies.tilt import TiltParams, tilt_multipliers, tilted_caps
 
@@ -256,6 +262,12 @@ class Universe(MonthlySelection):
     known at the session (`fundamentals.at`) and weights cap * multiplier instead of cap. Each
     rebalance appends its session and a frame (`LOG_COLUMNS` plus `market_cap`, `cap_weight`
     and `weight`) to `tilt_log`.
+
+    With `sector_tilt` (`cap_tilt_gpv_sn50@1`, `finqc.strategies.sector_tilt`; same conditions,
+    plus `sectors`, today's sector label per stock), each rebalance tilts ranks 51 and below
+    inside their sector on the statements known at the session. Its whole-share rule reads the
+    account equity and the unadjusted closes at the decision. Each rebalance appends its session
+    and the strategy's table to `tilt_log`, and its `SectorTilt` to `sector_tilt_log`.
     """
 
     window = 1  # Only today's close: is the stock trading?
@@ -272,17 +284,27 @@ class Universe(MonthlySelection):
         rebalance_on: frozenset[date] | None = None,
         tilt: TiltParams | None = None,
         fundamentals: FundamentalTable | None = None,
+        sector_tilt: SectorTiltParams | None = None,
+        sectors: Mapping[str, object] | None = None,
     ) -> None:
         super().__init__(exposure, vol_target, rebalance_on)
-        if tilt is not None and (
+        if (tilt is not None or sector_tilt is not None) and (
             weighting != "cap" or max_weight is not None or fundamentals is None
         ):
             raise ValueError(
                 "a tilt needs cap weighting without max_weight, and fundamentals"
             )
+        if tilt is not None and sector_tilt is not None:
+            raise ValueError("choose one tilt")
+        if sector_tilt is not None and sectors is None:
+            raise ValueError("a sector tilt needs sector labels")
         self.tilt = tilt
         self.fundamentals = fundamentals
+        self.sector_tilt = sector_tilt
+        self.sectors = sectors
         self.tilt_log: list[tuple[date, pd.DataFrame]] = []
+        self.sector_tilt_log: list[tuple[date, SectorTilt]] = []
+        self._day: BacktestDay | None = None
         if universe_size < 1 or universe_skip < 0:
             raise ValueError(
                 "universe_size must be positive, universe_skip nonnegative"
@@ -296,10 +318,16 @@ class Universe(MonthlySelection):
         self.max_weight = max_weight
         self.invested = invested
 
+    def on_close(self, day: BacktestDay) -> dict[str, Decimal] | None:
+        self._day = day  # The sector tilt's whole-share rule reads the account.
+        return super().on_close(day)
+
     def weights(self, session: date, closes: Closes, caps: Caps) -> dict[str, Decimal]:
         held = [s for s in caps if closes[s] and closes[s][-1] is not None]
         if not held:
             return {}
+        if self.sector_tilt is not None:
+            return self._sector_weights(session, held, caps)
         if self.tilt is None:
             return holding_weights(
                 held, caps, len(held), self.invested, self.weighting, self.max_weight
@@ -314,6 +342,29 @@ class Universe(MonthlySelection):
         table["weight"] = [float(weights.get(s, 0)) for s in table.index]
         self.tilt_log.append((session, table))
         return weights
+
+    def _sector_weights(
+        self, session: date, held: list[str], caps: Caps
+    ) -> dict[str, Decimal]:
+        assert self.fundamentals is not None and self.sector_tilt is not None
+        assert self.sectors is not None  # Checked in __init__.
+        equity, prices = None, None
+        day = self._day
+        if day is not None and day.session == session:
+            equity = day.account.equity
+            prices = {s: day.closes(s, adjusted=False, limit=1)[-1] for s in held}
+        result = sector_tilted_weights(
+            {s: caps[s] for s in held},
+            self.fundamentals.at(session, held),
+            {s: self.sectors.get(s) for s in held},
+            self.sector_tilt,
+            self.invested,
+            equity,
+            prices,
+        )
+        self.tilt_log.append((session, result.table))
+        self.sector_tilt_log.append((session, result))
+        return result.weights
 
 
 def check_weighting(weighting: str, max_weight: Decimal | None) -> None:

@@ -87,3 +87,66 @@ def buyback_score(items: pd.DataFrame) -> pd.Series:
     """`buyback_score@1` in [-1, 1]: shrinking share counts score high; missing scores 0."""
     scores = pct(-items["share_growth"].astype(float))
     return scores.reindex(items.index).fillna(0.0).rename(BUYBACK_SCORE)
+
+
+# --- D7: in-sector profitability + value (`docs/fundamental-loop/directions/D7-行业内盈利价值倾斜.md`)
+
+GP_VALUE_SCORE = "gp_value_score@1"
+MIN_SCORED = 3  # Fewer scorable stocks than this in a group: every z is 0.
+
+
+def gp_value_eligible(
+    items: pd.DataFrame,
+    caps: pd.Series,
+    ratio: float = DEFAULT_FINANCIALS_RATIO,
+) -> pd.Series:
+    """Stocks `gp_value_score@1` ranks: not `financial_proxy@1`, total assets > 0, book equity
+    > 0, finite gross profit and a positive finite market cap."""
+    cap = caps.reindex(items.index).astype(float)
+    assets = items["total_assets"].astype(float)
+    book = items["book_equity"].astype(float)
+    gross = items["gross_profit"].astype(float)
+    ok = (
+        ~financial_proxy(items, ratio)
+        & (assets > 0)
+        & (book > 0)
+        & np.isfinite(gross.to_numpy())
+        & np.isfinite(cap.to_numpy())
+        & (cap > 0)
+    )
+    return ok.astype(bool)
+
+
+def gp_value_score(
+    items: pd.DataFrame,
+    caps: pd.Series,
+    ratio: float = DEFAULT_FINANCIALS_RATIO,
+    min_scored: int = MIN_SCORED,
+) -> pd.DataFrame:
+    """`gp_value_score@1` of the stocks in `items` (one group at one decision), ranked against
+    each other only.
+
+    Among the `gp_value_eligible` stocks S: g = pct(gross profit / total assets), v = pct(book
+    equity / market cap), z = pct((g + v) / 2). Stocks outside S get z = 0 (g, v NaN); with
+    fewer than `min_scored` stocks in S every z is 0. Columns: eligible, gpa, bp, g, v, z.
+    Novy-Marx (2013) pairs gross profitability with value; ranking inside an industry follows
+    Asness, Porter & Stevens (2000).
+    """
+    cap = caps.reindex(items.index).astype(float)
+    eligible = gp_value_eligible(items, cap, ratio)
+    gpa = (
+        items["gross_profit"].astype(float) / items["total_assets"].astype(float)
+    ).where(eligible)
+    bp = (items["book_equity"].astype(float) / cap).where(eligible)
+    index = items.index
+    nan = pd.Series(np.nan, index=index)
+    if int(eligible.sum()) < min_scored:
+        g, v, z = nan, nan, pd.Series(0.0, index=index)
+    else:
+        g = pct(gpa[eligible]).reindex(index)
+        v = pct(bp[eligible]).reindex(index)
+        z = pct(((g + v) / 2)[eligible]).reindex(index).fillna(0.0)
+    return pd.DataFrame(
+        {"eligible": eligible, "gpa": gpa, "bp": bp, "g": g, "v": v, "z": z},
+        index=index,
+    )

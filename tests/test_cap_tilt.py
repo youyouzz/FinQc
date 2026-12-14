@@ -353,6 +353,7 @@ def test_registered_ids() -> None:
         "financial_proxy@1",
         "profitability_score@1",
         "buyback_score@1",
+        "gp_value_score@1",  # D7, tests/test_sector_tilt.py.
     }
 
 
