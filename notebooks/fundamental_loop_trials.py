@@ -97,7 +97,7 @@ def main() -> None:
         parser.error(f"{args.trials} header differs from the README columns")
     out = row(args)
     with args.trials.open("a", newline="") as fh:
-        csv.DictWriter(fh, fieldnames=COLUMNS).writerow(out)
+        csv.DictWriter(fh, fieldnames=COLUMNS, lineterminator="\n").writerow(out)
     print(
         f"{out['trial_id']}: CAGR {float(out['cagr']):.2%}, vs SPY "
         f"{float(out['excess_cagr']):+.2%} (lo90 {float(out['excess_lo90']):+.2%})"
