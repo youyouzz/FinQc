@@ -32,6 +32,44 @@ Modeling choices (also written into the snapshot's source evidence):
   membership spans and the delisting test see nothing later, so a stock still trading after
   `end` is not mistaken for a delisting. The snapshot is for research that must not see the
   years after `end`; `end` is recorded in the source evidence.
+- **Eligibility (opt-in, `--eligibility us_eligible@1`).** By default every stock-session that
+  passes the universe filters above enters the week-end market-cap ranking. `us_eligible@1`
+  removes three kinds of stock-sessions first, so the top `buffer` is ranked among the remaining
+  names only (`_eligible`; the flags stay in the work table `elig`):
+  1. *Domicile*: the instrument's ISIN is present and does not start with `US` (Canadian banks,
+     European and Cayman listings booked as "Common Stock"). A missing ISIN is eligible: many are
+     US companies acquired before the vendor recorded one, and dropping them would add
+     survivorship bias.
+  2. *Market-cap sanity*: implied shares `market_cap / split_adj_close` against the `shares` of
+     the latest IndexOne TTM statement known at the session (vendor `available_date` on or
+     before it; the statement with the latest `available_date`, then the latest period end;
+     ignored if that period ended more than 456 days earlier, as `FundamentalTable`). Outside
+     [1/5, 5] the stock-session is excluded; no statement, or no positive `shares`, is eligible.
+     The vendor restates `shares` to today's split basis, the same basis as `split_adj_close`
+     (checked on AAPL 2014 7:1, MA 2014 10:1, NFLX 2015 7:1, V 2015 4:1, GOOGL/GOOG 2014: the
+     ratio stays at 1.00 across each split, while `market_cap / close` jumps by the split
+     factor and, for AAPL and NFLX, is 4x and 10x off even after it because of their 2020 and
+     2025 splits). The ratio is scale-free, so the later split factor in both terms cancels and
+     carries no price information. Statements are joined by `source_id`, the issuer's id on
+     every daily row.
+  3. *Share classes*: the vendor's `market_cap` is the company's and is repeated, exactly or
+     nearly, on every class (GOOG/GOOGL, BRK-A/BRK-B, FOX/FOXA). At each week-end, two
+     instruments still eligible after 1-2 are the same company when (a) both have a US ISIN with
+     the same CUSIP issuer number (ISIN characters 3-8) and market caps within 2% of each other
+     (Liberty-style tracking stocks share an issuer number but not a cap, so they stay apart),
+     or (b) either has no ISIN and their market caps are exactly equal. An instrument is dropped
+     when a same-company instrument ranks ahead of it in a static order: earliest
+     `first_session` in the cleaned instrument list, then lowest `instrument_id`. The choice
+     does not depend on prices, so the kept class does not flip from week to week.
+  The statements vintage is recorded in the source evidence; with the default (no rule) the
+  output is unchanged.
+- **Halt exit (opt-in, `--halt-exit halt_exit@1`).** By default a member's span ends `tail`
+  sessions after its last top-`buffer` week even when that session is a halt (an imprecise row
+  or no close, e.g. CSC's frozen adjusted close from 2012-06-15). A position still held then
+  cannot be sold and the engine stops with missing data. With `halt_exit@1`, a span that ends
+  before the vendor history does, on a session where nothing can be sold (a halt, or a row with
+  zero volume or no open), gets `cashout` sell-only sessions at the last precise close up to its
+  end, like a delisting.
 """
 
 from __future__ import annotations
@@ -49,11 +87,23 @@ from zoneinfo import ZoneInfo
 from trademaster.backtest import DailyPrice, Feature, Instrument, SnapshotWriter
 
 from finqc.engine.adapters import MARKET_CAP
+from finqc.features.pit import VINTAGE_FORMAT
 from finqc.ingest.tables import connect
 
 NEW_YORK = ZoneInfo("America/New_York")
 VENUES = {"XNYS": "nyse", "XNAS": "nasdaq"}
 SNAPSHOT_VERSION = "2"  # 2: imprecise rows are halts, not prices
+US_ELIGIBLE = "us_eligible@1"
+ELIGIBILITY_RULES = (US_ELIGIBLE,)
+CAP_RATIO = 5.0  # us_eligible@1: implied / statement shares must lie in [1/5, 5].
+STATEMENT_MAX_AGE = 456  # Days after the period end, as `FundamentalTable`.
+CLASS_CAP_TOLERANCE = 0.02  # us_eligible@1: same-issuer cap gap of one company.
+HALT_EXIT = "halt_exit@1"
+HALT_EXIT_RULES = (HALT_EXIT,)
+HALT_EXIT_EVIDENCE = (
+    "synthetic sell-only session at the last precise close: the stock's snapshot span ended "
+    "in a halt (halt_exit@1)"
+)
 
 
 @dataclass(frozen=True)
@@ -67,6 +117,14 @@ class UniverseRules:
     cashout: int = (
         21  # Sell-only sessions at the last close after a vendor history ends.
     )
+    eligibility: str | None = None  # Opt-in rule from `ELIGIBILITY_RULES`.
+    halt_exit: str | None = None  # Opt-in rule from `HALT_EXIT_RULES`.
+
+    def evidence(self) -> str:
+        """The rules as recorded in the source evidence; opt-in rules left at their default
+        (None) are left out so snapshots built before they existed keep their ids."""
+        rules = {k: v for k, v in self.__dict__.items() if v is not None}
+        return json.dumps(rules, sort_keys=True)
 
 
 def _price(value: float | None) -> Decimal | None:
@@ -85,8 +143,103 @@ def _daily_source(clean: Path, end: date | None) -> str:
     return f"(SELECT * FROM {daily} WHERE session <= DATE '{end.isoformat()}')"
 
 
+def _statements(market: Path) -> Path:
+    """The latest vintage of the IndexOne TTM statements (`finqc.ingest.fundamentals`)."""
+    folder = market / "fundamentals" / "ttm"
+    vintages = []
+    for path in folder.glob("*.parquet"):
+        try:
+            vintages.append((datetime.strptime(path.stem, VINTAGE_FORMAT), path))
+        except ValueError:
+            continue
+    if not vintages:
+        raise SystemExit(f"no fundamentals vintage under {folder}")
+    return max(vintages)[1]
+
+
+def _eligible(
+    con: Any, daily: str, instruments: Path, universe: str, statements: Path
+) -> None:
+    """Table `elig`: every stock-session at a week-end that passes `universe`, with the
+    `us_eligible@1` flags (module docstring) and `eligible` when none of them is set."""
+    con.execute(f"""
+        CREATE OR REPLACE TABLE stmt AS
+        SELECT source_id, available_date, period_end, shares FROM (
+            SELECT source_id, available_date, period_end, shares,
+                   row_number() OVER (PARTITION BY source_id, available_date
+                                      ORDER BY period_end DESC, shares DESC NULLS LAST) AS k
+            FROM read_parquet('{statements}')
+            WHERE source_id IS NOT NULL AND available_date IS NOT NULL
+        ) WHERE k = 1
+    """)
+    con.execute(f"""
+        CREATE OR REPLACE TABLE elig AS
+        WITH base AS (
+            SELECT d.instrument_id, d.source_id, w.idx, w.session, d.market_cap,
+                   CASE WHEN d.split_adj_close > 0
+                        THEN d.market_cap / d.split_adj_close END AS implied_shares,
+                   coalesce(m.isin <> '' AND NOT starts_with(m.isin, 'US'), false)
+                       AS foreign_isin,
+                   coalesce(m.isin, '') = '' AS no_isin,
+                   CASE WHEN starts_with(m.isin, 'US') THEN substr(m.isin, 3, 6) END
+                       AS issuer,
+                   coalesce(m.first_session, DATE '9999-12-31') AS first_session
+            FROM {daily} d
+            JOIN read_parquet('{instruments}') m USING (instrument_id)
+            JOIN we w USING (session)
+            WHERE {universe}
+        ), known AS (
+            SELECT b.*,
+                   CASE WHEN s.shares > 0
+                         AND b.session - s.period_end <= {STATEMENT_MAX_AGE}
+                        THEN s.shares END AS statement_shares
+            FROM base b ASOF LEFT JOIN stmt s
+              ON b.source_id = s.source_id AND b.session >= s.available_date
+        )
+        SELECT *, implied_shares / statement_shares AS share_ratio,
+               coalesce(implied_shares / statement_shares NOT BETWEEN {1 / CAP_RATIO}
+                        AND {CAP_RATIO}, false) AS cap_mismatch,
+               false AS class_dup
+        FROM known
+    """)
+    # Share classes among the stock-sessions still eligible: a class is dropped when a class of
+    # the same company comes first in the static order (first_session, instrument_id).
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE pool AS
+        SELECT instrument_id, idx, market_cap, no_isin, issuer, first_session
+        FROM elig WHERE NOT foreign_isin AND NOT cap_mismatch
+    """)
+    ahead = """(b.first_session < a.first_session
+               OR (b.first_session = a.first_session AND b.instrument_id < a.instrument_id))"""
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE dominated AS
+        SELECT a.instrument_id, a.idx FROM pool a JOIN pool b
+          ON a.idx = b.idx AND a.issuer = b.issuer
+        WHERE greatest(a.market_cap, b.market_cap)
+              <= {1 + CLASS_CAP_TOLERANCE} * least(a.market_cap, b.market_cap)
+          AND {ahead}
+        UNION
+        SELECT a.instrument_id, a.idx FROM pool a JOIN pool b
+          ON a.idx = b.idx AND a.market_cap = b.market_cap
+        WHERE (a.no_isin OR b.no_isin) AND {ahead}
+    """)
+    con.execute("""
+        UPDATE elig SET class_dup = true FROM dominated d
+        WHERE elig.instrument_id = d.instrument_id AND elig.idx = d.idx
+    """)
+    con.execute("""
+        ALTER TABLE elig ADD COLUMN eligible BOOLEAN;
+        UPDATE elig SET eligible = NOT (foreign_isin OR cap_mismatch OR class_dup);
+    """)
+
+
 def _prepare(
-    con: Any, clean: Path, cal: list[str], rules: UniverseRules, end: date | None = None
+    con: Any,
+    clean: Path,
+    cal: list[str],
+    rules: UniverseRules,
+    end: date | None = None,
+    statements: Path | None = None,
 ) -> None:
     daily, instruments = _daily_source(clean, end), clean / "instruments.parquet"
     con.execute(f"""
@@ -99,19 +252,33 @@ def _prepare(
         SELECT s.session, s.idx FROM sess s LEFT JOIN sess n ON n.idx = s.idx + 1
         WHERE n.session IS NULL OR yearweek(s.session) <> yearweek(n.session)
     """)
-    con.execute(f"""
-        CREATE OR REPLACE TABLE top AS
-        SELECT * FROM (
-            SELECT d.instrument_id, w.idx, d.market_cap,
-                   row_number() OVER (PARTITION BY w.idx
-                                      ORDER BY d.market_cap DESC, d.instrument_id) AS rk
+    universe = f"""m.security_type = 'Common Stock' AND d.tradable
+              AND NOT d.price_imprecise AND NOT d.adj_imprecise
+              AND d.close >= {rules.min_price} AND d.market_cap > 0
+              AND d.adj_open IS NOT NULL AND d.adj_close IS NOT NULL"""
+    if rules.eligibility is None:
+        ranked = f"""
+            SELECT d.instrument_id, w.idx, d.market_cap
             FROM {daily} d
             JOIN read_parquet('{instruments}') m USING (instrument_id)
             JOIN we w USING (session)
-            WHERE m.security_type = 'Common Stock' AND d.tradable
-              AND NOT d.price_imprecise AND NOT d.adj_imprecise
-              AND d.close >= {rules.min_price} AND d.market_cap > 0
-              AND d.adj_open IS NOT NULL AND d.adj_close IS NOT NULL
+            WHERE {universe}"""
+    elif rules.eligibility == US_ELIGIBLE:
+        if statements is None:
+            raise ValueError(f"{US_ELIGIBLE} needs the fundamentals statements")
+        _eligible(con, daily, instruments, universe, statements)
+        ranked = "SELECT instrument_id, idx, market_cap FROM elig WHERE eligible"
+    else:
+        raise ValueError(
+            f"unknown eligibility rule {rules.eligibility!r}; use {ELIGIBILITY_RULES}"
+        )
+    con.execute(f"""
+        CREATE OR REPLACE TABLE top AS
+        SELECT * FROM (
+            SELECT instrument_id, idx, market_cap,
+                   row_number() OVER (PARTITION BY idx
+                                      ORDER BY market_cap DESC, instrument_id) AS rk
+            FROM ({ranked})
         ) WHERE rk <= {rules.buffer}
     """)
     con.execute(f"""
@@ -143,6 +310,30 @@ def _prepare(
                CASE WHEN hi = last_row AND last_row < {final}
                     THEN least({final}, hi + {rules.cashout}) ELSE hi END AS hi2
         FROM bounds b JOIN read_parquet('{instruments}') m USING (instrument_id)
+    """)
+    if rules.halt_exit is None:
+        return
+    if rules.halt_exit != HALT_EXIT:
+        raise ValueError(
+            f"unknown halt-exit rule {rules.halt_exit!r}; use {HALT_EXIT_RULES}"
+        )
+    # A span ending before the vendor history, on a session where a held position cannot be
+    # sold (halt or no trading), gets sell-only sessions at the last precise close up to `hi`.
+    con.execute("""
+        CREATE OR REPLACE TABLE halt_exits AS
+        SELECT m.instrument_id, m.hi,
+               (SELECT arg_max(p.adj_close, p.idx) FROM dm p
+                WHERE p.instrument_id = m.instrument_id AND p.idx <= m.hi
+                  AND p.adj_close IS NOT NULL) AS close_at_hi
+        FROM members m LEFT JOIN dm d ON d.instrument_id = m.instrument_id AND d.idx = m.hi
+        WHERE m.hi < m.last_row
+          AND NOT coalesce(NOT d.imprecise AND d.tradable
+                           AND d.adj_open IS NOT NULL AND d.adj_close IS NOT NULL, false)
+    """)
+    con.execute(f"""
+        UPDATE members SET hi2 = least({final}, members.hi + {rules.cashout}),
+                           last_close = h.close_at_hi
+        FROM halt_exits h WHERE members.instrument_id = h.instrument_id
     """)
 
 
@@ -192,7 +383,8 @@ def _features(con: Any, cal: list[date]) -> list[Feature]:
 def _daily(con: Any, cal: list[date]) -> Iterator[DailyPrice]:
     reader = con.sql("""
         SELECT s.idx, m.instrument_id, s.idx > m.hi AS cashout, m.last_close,
-               d.adj_open, d.adj_close, d.tradable, d.imprecise
+               d.adj_open, d.adj_close, d.tradable, d.imprecise,
+               m.hi < m.last_row AS halt_exit
         FROM members m JOIN sess s ON s.idx BETWEEN m.lo AND m.hi2
         LEFT JOIN dm d ON d.instrument_id = m.instrument_id AND d.idx = s.idx
         ORDER BY s.idx, m.instrument_id
@@ -208,6 +400,7 @@ def _daily(con: Any, cal: list[date]) -> Iterator[DailyPrice]:
             adj_close,
             tradable,
             imprecise,
+            halt_exit,
         ) in zip(*columns.values(), strict=True):
             session = cal[idx]
             if cashout:
@@ -215,7 +408,8 @@ def _daily(con: Any, cal: list[date]) -> Iterator[DailyPrice]:
                 yield DailyPrice(
                     session, sid, px, px,
                     buy_at_open="no", sell_at_open="yes", buy_reason="delisted",
-                    evidence="synthetic sell-only session at the last vendor close after the "
+                    evidence=HALT_EXIT_EVIDENCE if halt_exit else
+                    "synthetic sell-only session at the last vendor close after the "
                     "IndexOne history ends",
                 )  # fmt: skip
             elif imprecise:
@@ -292,11 +486,26 @@ def build(
     cal: list[date] = [r[0] for r in con.execute(
         f"SELECT DISTINCT session FROM {_daily_source(clean, end)} ORDER BY 1"
     ).fetchall()]  # fmt: skip
-    _prepare(con, clean, [d.isoformat() for d in cal], rules, end)
+    statements = None if rules.eligibility is None else _statements(market)
+    _prepare(con, clean, [d.isoformat() for d in cal], rules, end, statements)
     counts = con.execute("SELECT count(*), sum(hi2 - lo + 1) FROM members").fetchone()
     assert counts is not None
     n_members, n_rows = counts
     print(f"{n_members} instruments, {n_rows} daily rows, {len(cal)} sessions")
+    if statements is not None:
+        for flag in ("foreign_isin", "cap_mismatch", "class_dup"):
+            found = con.execute(
+                f"SELECT count(DISTINCT instrument_id), count(*) FROM elig WHERE {flag}"
+            ).fetchone()
+            assert found is not None
+            print(f"{rules.eligibility} {flag}: {found[0]} instruments, "
+                  f"{found[1]} week-end stock-sessions")  # fmt: skip
+    if rules.halt_exit is not None:
+        exits = con.execute(
+            "SELECT instrument_id FROM halt_exits ORDER BY 1"
+        ).fetchall()
+        print(f"{rules.halt_exit}: {len(exits)} spans end in a halt: "
+              f"{', '.join(r[0] for r in exits)}")  # fmt: skip
 
     prefix = f"us-top{rules.buffer}" if name_prefix is None else name_prefix
     out = out_root / f"{prefix}-{manifest['outputs']['daily.parquet'][:12]}"
@@ -310,11 +519,13 @@ def build(
         "clean_ruleset": manifest["ruleset_version"],
         "clean_daily_sha256": manifest["outputs"]["daily.parquet"],
         "clean_instruments_sha256": manifest["outputs"]["instruments.parquet"],
-        "universe_rules": json.dumps(rules.__dict__, sort_keys=True),
+        "universe_rules": rules.evidence(),
         "prices": "IndexOne split- and dividend-adjusted open/close; shares in adjusted units",
     }
     if end is not None:
         evidence["end"] = end.isoformat()
+    if statements is not None:
+        evidence["eligibility_statements"] = f"fundamentals/ttm/{statements.name}"
     with SnapshotWriter(
         out,
         sessions=cal,
@@ -345,12 +556,24 @@ def main() -> None:
     parser.add_argument(
         "--name-prefix", help="output directory prefix (default us-top<buffer>)"
     )
+    parser.add_argument(
+        "--eligibility",
+        choices=ELIGIBILITY_RULES,
+        help="rank only stock-sessions this rule admits (default: all)",
+    )
+    parser.add_argument(
+        "--halt-exit",
+        choices=HALT_EXIT_RULES,
+        help="cash out spans that end in a halt (default: off)",
+    )
     args = parser.parse_args()
     build(
         args.market,
         args.out,
         args.work,
-        UniverseRules(buffer=args.buffer),
+        UniverseRules(
+            buffer=args.buffer, eligibility=args.eligibility, halt_exit=args.halt_exit
+        ),
         end=args.end,
         name_prefix=args.name_prefix,
     )

@@ -1,12 +1,20 @@
-"""The fundamental loop's research snapshot holds nothing after 2019-12-31.
+"""The fundamental loop's research snapshots hold nothing after 2019-12-31.
 
 `docs/fundamental-loop/README.md` gives the loop free use of 2011-01-07..2019-12-31 only, through
 `data/snapshots/us-disc2019-b23b91a92c33`, built with
 
     python -m finqc.engine.snapshot --end 2019-12-31 --name-prefix us-disc2019
 
-and otherwise the same parameters as the full snapshot `us-top1000-b23b91a92c33`. These checks read
-the built files (not in git) and are skipped where they are absent.
+and otherwise the same parameters as the full snapshot `us-top1000-b23b91a92c33`, and through its
+eligible variant `data/snapshots/us-disc2019-elig2-b23b91a92c33`, built with
+
+    python -m finqc.engine.snapshot --end 2019-12-31 --eligibility us_eligible@1
+        --halt-exit halt_exit@1 --name-prefix us-disc2019-elig2
+
+(`us-disc2019-elig-b23b91a92c33` is an earlier build with a superseded share-class rule and no
+halt exit; nothing uses it.)
+
+These checks read the built files (not in git) and are skipped where they are absent.
 """
 
 from __future__ import annotations
@@ -20,9 +28,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
-SNAPSHOT = (
-    Path(__file__).resolve().parents[1] / "data/snapshots/us-disc2019-b23b91a92c33"
-)
+SNAPSHOTS = Path(__file__).resolve().parents[1] / "data/snapshots"
 END = date(2019, 12, 31)
 NEXT_SESSION = date(2020, 1, 2)
 # Source evidence of the full snapshot us-top1000-b23b91a92c33, apart from `end`.
@@ -34,25 +40,49 @@ FULL_EVIDENCE = {
     "prices": "IndexOne split- and dividend-adjusted open/close; shares in adjusted units",
     "universe_rules": '{"buffer": 1000, "cashout": 21, "min_price": 5.0, "tail": 63, "warmup": 300}',
 }
+# The eligible variant: the same plus the `us_eligible@1` and `halt_exit@1` rules and the
+# statements the first one read.
+ELIGIBLE_EVIDENCE = {
+    **FULL_EVIDENCE,
+    "universe_rules": '{"buffer": 1000, "cashout": 21, "eligibility": "us_eligible@1", '
+    '"halt_exit": "halt_exit@1", "min_price": 5.0, "tail": 63, "warmup": 300}',
+    "eligibility_statements": "fundamentals/ttm/20261130T144616Z.parquet",
+}
 DATE = re.compile(rb'"(\d{4}-\d{2}-\d{2})')
 
-pytestmark = pytest.mark.skipif(
-    not (SNAPSHOT / "manifest.json").exists(), reason="research snapshot not built here"
+
+@pytest.fixture(
+    params=[
+        ("us-disc2019-b23b91a92c33", FULL_EVIDENCE),
+        ("us-disc2019-elig2-b23b91a92c33", ELIGIBLE_EVIDENCE),
+    ],
+    ids=["disc2019", "disc2019-elig2"],
 )
+def research(request: pytest.FixtureRequest) -> tuple[Path, dict[str, str]]:
+    name, evidence = request.param
+    snapshot = SNAPSHOTS / name
+    if not (snapshot / "manifest.json").exists():
+        pytest.skip(f"research snapshot {name} not built here")
+    return snapshot, evidence
 
 
-def manifest() -> dict:
-    return json.loads((SNAPSHOT / "manifest.json").read_text())
+def manifest(snapshot: Path) -> dict:
+    return json.loads((snapshot / "manifest.json").read_text())
 
 
-def test_same_parameters_as_full_snapshot_except_end() -> None:
-    evidence = dict(manifest()["source_evidence"])
+def test_same_parameters_as_full_snapshot_except_end(
+    research: tuple[Path, dict[str, str]],
+) -> None:
+    snapshot, expected = research
+    evidence = dict(manifest(snapshot)["source_evidence"])
     assert evidence.pop("end") == END.isoformat()
-    assert evidence == FULL_EVIDENCE
+    assert evidence == expected
 
 
-def test_manifest_has_no_session_after_end() -> None:
-    m = manifest()
+def test_manifest_has_no_session_after_end(
+    research: tuple[Path, dict[str, str]],
+) -> None:
+    m = manifest(research[0])
     sessions = [date.fromisoformat(d) for d in m["close_times"]]
     assert max(sessions) == END
     assert sorted(m["cutoffs"]) == sorted(m["close_times"])
@@ -61,21 +91,27 @@ def test_manifest_has_no_session_after_end() -> None:
         assert last is None or date.fromisoformat(last) <= END
 
 
-def test_features_are_all_known_by_the_last_close() -> None:
-    m = manifest()
+def test_features_are_all_known_by_the_last_close(
+    research: tuple[Path, dict[str, str]],
+) -> None:
+    snapshot = research[0]
+    m = manifest(snapshot)
     cutoff = datetime.fromisoformat(m["cutoffs"][END.isoformat()]).astimezone(UTC)
-    table = pq.read_table(SNAPSHOT / m["features"]["file"], columns=["available_at"])
+    table = pq.read_table(snapshot / m["features"]["file"], columns=["available_at"])
     assert table.num_rows > 0
     latest = pc.max(table["available_at"]).as_py()
     assert latest <= cutoff
 
 
-def test_market_rows_and_calendar_stop_at_end() -> None:
+def test_market_rows_and_calendar_stop_at_end(
+    research: tuple[Path, dict[str, str]],
+) -> None:
     """Every date in the market file is on or before END, except the one `next_session`."""
-    m = manifest()
+    snapshot = research[0]
+    m = manifest(snapshot)
     late: dict[bytes, int] = {}
     tail = b""
-    with (SNAPSHOT / m["market"]["file"]).open("rb") as fh:
+    with (snapshot / m["market"]["file"]).open("rb") as fh:
         while chunk := fh.read(1 << 24):
             text = tail + chunk
             cut = max(0, len(text) - 16)  # Keep a partial date for the next chunk.
