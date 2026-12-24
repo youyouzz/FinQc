@@ -474,7 +474,7 @@ n < 5 时，p̂ 基本等于 p₀，简报里写"基率不可靠"。
 | `finqc/models/` | `macro_position.py`：支柱汇总（中位数）、共振计数、马氏距离与贡献、PCA 诊断、共享输入去重；`analogs.py`；`regime_hmm.py`（挑战者，numpy 实现）；跨因子警报（不寻常度、湍流） | features |
 | `finqc/research/` | `macro_position_eval.py`：基率与收缩、Brier / BSS / 可靠性、标签的实时对最终一致率、其他国家样本外；`forecast_log.py`：把规则生成的概率陈述确定性地写入 `ledger/forecasts/`，并追加评分 | models、features |
 | `finqc/ai/` | `briefs/macro_position.py`：把每周的确定性 JSON 渲染成一屏表格（确定性模板），再附 AI 叙述段，写入 `ledger/briefs/`；AI 自己的前瞻预测写入 `ledger/forecasts/`，标 `author: ai` | research 及以下 |
-| `jobs/` | 每周六在 `daily.sh` 之后跑一次 `weekly_macro_position.sh` | — |
+| `jobs/` | 每周六在 `daily.sh` 之后跑一次 `weekly_macro_position.sh`（后来没有做，现为按需运行） | — |
 | `strategies/`、`engine/` | **不涉及**。位置图不进入任何回测 | — |
 
 **每周快照**：确定性 JSON（全部读数、版本、数据 vintage、FinQc commit）作为 `ledger/briefs/YYYYMMDD-macro-position.md` 文件中的机器生成区块，与 AI 叙述分开，只追加。它依赖的外部模型输出（DKW、HLW、EBP、NFCI）以 vintage 形式存在 `data/macro/` 下，属于不可重建的原始数据，需要备份。

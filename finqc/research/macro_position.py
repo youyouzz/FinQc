@@ -757,7 +757,7 @@ def fetch(regions: Sequence[str], root: Path = pit.DATA, *, flows: bool = False)
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     today = datetime.now(LOCAL).date().isoformat()
-    parser.add_argument("--asof", default=today, help="YYYY-MM-DD")
+    parser.add_argument("--asof", "--as-of", dest="asof", default=today, help="YYYY-MM-DD")
     parser.add_argument("--regions", default=",".join(DEFAULT_REGIONS),
                         help="comma list of: " + ",".join(DEFAULT_REGIONS))
     parser.add_argument("--fetch", action="store_true", help="download inputs first")

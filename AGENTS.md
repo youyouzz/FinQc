@@ -19,7 +19,7 @@ FinQc 统一负责经济与金融研究、投资决策支持和个人财务分�
 - `trademaster.data` 的下载器：IndexOne、Tushare（含 A 股全市场下载 `tm-research-full-a` 及其限速客户端 `trademaster.research.tushare.RateLimitedTushareClient`）；
 - `trademaster.reporting` 的绩效指标函数。
 
-它的 `factors`、`signals`、`strategies`、`research`、`e2e` 是同事的参考实现，可以读、可以借鉴（Apache-2.0，重写时注明出处），但不作为 FinQc 的框架，也不 import。只有被引擎卡住时（bug、内存、缺少市场规则）才改 TradeMaster：单独开分支，按可被上游接受的标准写（英文文档、测试、spec），并在 `docs/engine-changes.md` 记一行原因。**绝不放策略、台账、AI 或任何私有内容**——fork 是公开的。
+它的 `factors`、`signals`、`strategies`、`research`、`e2e` 是同事的参考实现，可以读、可以借鉴（Apache-2.0，重写时注明出处），但不作为 FinQc 的框架，也不 import。只有被引擎卡住时（bug、内存、缺少市场规则）才改 TradeMaster：单独开分支，按可被上游接受的标准写（英文文档、测试、spec），原因写在提交说明里。**绝不放策略、台账、AI 或任何私有内容**——fork 是公开的。
 
 ## 目录
 
@@ -66,7 +66,7 @@ FinQc 统一负责经济与金融研究、投资决策支持和个人财务分�
 
 - `data/market/{cn,hk,us}`：行情与财务（Tushare：A 股；IndexOne：港股、美股，Tushare 补参考数据）。美股财报在 `market/us/fundamentals/<view>/`，每次抓取一个修订版本，每条报表带 `available_date`（可用日），按时点读取见 `features/fundamentals.py`。`data/macro/<source>/<series>/`：宏观与指数估值，每次抓取存一个修订版本（vintage）。`data/fx`：汇率。`data/text`：新闻与政策文本及索引。
 - 每日增量：`jobs/daily.sh` 依次更新美股、港股、A 股与宏观数据，跑 `quality`、`clean`；周六另外全量刷新美股财报。增量写入 `market/{us,hk}/indexone-updates/`、`eod_status-updates.jsonl`、`market/cn/full-a/updates/`，每次运行在各市场根目录的 `updates.jsonl` 追加一行；同一行情以最新一次抓取为准。
-- `market/*/raw`、增量目录与 `updates.jsonl`、`market/*/fundamentals/`、`macro/`、`text/` 不可重建，需备份；`market/*/clean`、`features/`、`models/`、`snapshots/`、`runs/` 可由原始数据重建，可清理。港股 / 美股的原始数据是 `indexone*/`、`tushare/` 和 `eod_status*.jsonl`。
+- `market/*/raw`、增量目录与 `updates.jsonl`、`market/*/fundamentals/`、`macro/`、`text/` 不可重建，需备份；`market/*/clean`、`features/`、`models/`、`runs/` 可由原始数据重建，可清理。`snapshots/` 不能清理：行情每次更新后清洗结果都会变，旧快照无法按原样重建，而回测记录引用它们。港股 / 美股的原始数据是 `indexone*/`、`tushare/` 和 `eod_status*.jsonl`。
 - 回测只用清洗后的数据：港股 / 美股读 `clean/`，A 股套用 `clean/exclusions.parquet`；`price_imprecise` / `adj_imprecise` 行不进入信号。
 - 密钥（`TUSHARE_TOKEN`、`INDEXONE_API_KEY`）只从环境变量读取，不写入代码、日志、manifest 或台账。
 - 私人资料只保存在 Git 忽略的 `data/private/`。不得将身份、家庭、账户、资产、持仓、交易或相关报告写入 Git、子模块、外部工具或定时任务提示词。不得强制添加被忽略的私有文件。定时研究只读公开研究面板，家庭复盘由本机程序独立处理，只返回状态和路径。见 [长期研究运行手册](docs/long-term-research.md)。

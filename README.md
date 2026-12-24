@@ -1,8 +1,5 @@
 # FinQc
 
-[跨市场资金与资产配置复核](docs/market-flows.md) · `.venv/bin/python -m finqc.research.market_flows` 只读公开数据。
-
-
 经济、投资与个人金融研究系统。覆盖中国经济公报、全球宏观位置、长期理财和 A 股、港股、美股量化研究。TradeMaster 负责回测执行。规则与目录说明见 [AGENTS.md](AGENTS.md)。
 
 ## 初始化
@@ -37,6 +34,7 @@ cd .. && git add TradeMaster && git commit -m "Bump TradeMaster"
 | 调整商品供需和资源股研究 | [大宗商品](skills/long-term-investment/references/assets/commodities.md) · [铝产业链](skills/long-term-investment/references/industries/aluminum.md) |
 | 给公报、因子和商品建立关联，引用专题报告并跟进同一问题 | [跨专题研究与复核](docs/shared-research.md) · [对象目录](finqc/features/subjects.py) · [报告索引](finqc/research/report_index.py) |
 | 调整复核条件或查旧判断 | [复核规则](finqc/research/reviews.py) · [跟踪记录](finqc/research/tracking.py) |
+| 跨市场资金、ETF 申赎与资产配置复核 | `.venv/bin/python -m finqc.research.market_flows` · [资金面板](docs/market-flows.md) |
 | 单独检查宏观位置 | [macro-position](skills/macro-position/SKILL.md) |
 | 中国经济公报、人口与债务专题、换汇情景、点预测复核 | [china-macro](skills/china-macro/SKILL.md) · [数据与计算口径](skills/china-macro/references/methodology.md) |
 

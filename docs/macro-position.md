@@ -175,7 +175,7 @@ NFCI、STLFSI4、KCFSI、OFR FSI 只作外部对照行，不计入汇总，以�
 | M5 附录层 | 两套类比、不寻常度、松紧网格、DKW/ACM/KW 分解 | 很小 |
 | M6 样本外 | 在英国、加拿大、澳大利亚、德国、日本上做一次性预注册检验 | 需用户批准 |
 
-调度：每周六在 `daily.sh` 之后运行 `jobs/weekly_macro_position.sh`，和美股财报全量刷新错开。预计 < 5 分钟、< 1GB。
+调度：没有做成定时任务。按需运行 `.venv/bin/python -m finqc.research.macro_position`（见 [macro-position](../skills/macro-position/SKILL.md)），长期研究的每期面板也会读取它的存档。
 
 ---
 

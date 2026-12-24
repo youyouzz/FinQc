@@ -1,15 +1,15 @@
 # 数据质量检查与清洗规则
 
 代码：`finqc/ingest/quality.py`（检查）、`finqc/ingest/clean.py`（清洗）、`finqc/ingest/tables.py`（共用加载）。
-原始数据永不修改；清洗产物可随时删除重建。
+原始数据永不修改；清洗产物可随时删除重建，但行情更新后重建的内容会变，按旧清洗结果建的快照要保留。
 
 ## 用法
 
-从仓库根目录运行（`PYTHONPATH=.`，用 TradeMaster/.venv 的 Python）。**一次只跑一个市场**：美股单次约 2–3 分钟、DuckDB 上限 4GB。
+从仓库根目录运行。**一次只跑一个市场**：美股全量清洗约 1 分钟、峰值约 10GB。DuckDB 默认上限 8GB、10 线程，可用 `FINQC_DUCKDB_MEMORY`、`FINQC_DUCKDB_THREADS` 调整。
 
 ```bash
-python -m finqc.ingest.quality cn     # 也可以是 hk / us；有未处理的 error 时退出码为 1
-python -m finqc.ingest.clean cn       # 写出清洗产物和 clean.json
+.venv/bin/python -m finqc.ingest.quality cn     # 也可以是 hk / us；有未处理的 error 时退出码为 1
+.venv/bin/python -m finqc.ingest.clean cn       # 写出清洗产物和 clean.json
 ```
 
 | 产物 | 位置 | 内容 |
