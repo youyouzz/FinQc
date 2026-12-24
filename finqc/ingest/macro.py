@@ -367,14 +367,14 @@ def fetch_shiller(series: str) -> Fetched:
 POSITION_FRED = (
     # rates, policy, curve
     "DGS10", "DGS2", "DGS3MO", "DGS1MO", "DFII10", "T5YIFR",
-    "DFF", "DFEDTARU", "DFEDTARL", "DFEDTAR", "FEDFUNDS", "GS10", "THREEFYTP10",
+    "DFF", "DFEDTARU", "DFEDTARL", "DFEDTAR", "FEDFUNDS", "DGS30", "THREEFYTP10",
     "FEDTARMDLR", "EXPINF1YR", "EXPINF10YR", "REAINTRATREARAT10Y",
     # inflation
     "CPIAUCSL", "CPILFESL", "PCEPILFE", "MICH",
     # growth and labour
     "PAYEMS", "SAHMREALTIME", "ICSA", "CFNAIMA3", "INDPRO",
     # credit, stress, volatility
-    "BAA10Y", "BAA", "VXVCLS", "GVZCLS", "NFCI",
+    "DBAA", "BAA", "VXVCLS", "GVZCLS", "NFCI",
     # dollar, liquidity, funding
     "DTWEXBGS", "DEXJPUS", "SOFR", "IORB", "WALCL", "WDTGAL", "RRPONTSYD",
     # commodities

@@ -68,7 +68,6 @@ INPUTS: tuple[Input, ...] = (
     _fred("effr", "DFF", D1, "A"),
     Input.of("dgs2", mi.UST2, "A"),
     Input.of("dgs10", mi.UST10, "A"),
-    _fred("gs10", "GS10", R("M", 1), "A"),
     Input.of("tips10", mi.TIPS10, "A"),
     _fred("curve", "T10Y3M", D1, "A"),
     _fred("be5y5y", "T5YIFR", D1, "A"),
@@ -103,7 +102,9 @@ INPUTS: tuple[Input, ...] = (
     _fred("cfnai", "CFNAIMA3", R("M", 25), "B", "history is revised data"),
     _fred("indpro", "INDPRO", R("M", 16), "B", "history is revised data"),
     # credit and stress
-    _fred("baa10y", "BAA10Y", D1, "A"),
+    _fred("dbaa", "DBAA", D1, "A"),
+    _fred("dgs30", "DGS30", D1, "A",
+          "discontinued 2002-02-18 to 2006-02-09; FRED still has values, source not stated"),
     _fred("baa", "BAA", R("M", 1), "A"),
     _fred("vix", "VIXCLS", D1, "A"),
     _fred("vix3m", "VXVCLS", D1, "A"),
@@ -155,8 +156,9 @@ def rstar(ctx: Context) -> Known:
 
 
 def baa_spread(ctx: Context) -> Known:
-    monthly = ctx.known("baa") - ctx.known("gs10")
-    return kcoalesce(ctx.known("baa10y"), monthly)
+    """Moody's BAA minus the 30Y Treasury: both long, so the curve's slope stays out of it."""
+    monthly = combine(ctx.obs("baa"), ctx.obs("dgs30").monthly("mean"), lambda a, b: a - b)
+    return kcoalesce(ctx.known("dbaa") - ctx.known("dgs30"), ctx.known(monthly))
 
 
 def _rrp_daily(ctx: Context) -> Obs:
@@ -272,8 +274,9 @@ FACTORS: tuple[Factor, ...] = (
     F("mp_gro_indpro", "gro", "工业产出同比", "%", ("indpro",),
       lambda c: c.known(c.obs("indpro").pct(12))),
     # -- credit and financial stress (high = more stress)
-    F("mp_cred_baa10y", "cred", "BAA − 10Y 信用利差", "pp", ("baa10y", "baa", "gs10"),
-      baa_spread, note="1986 前用月度 BAA − GS10"),
+    F("mp_cred_baa30y", "cred", "BAA − 30Y 信用利差", "pp", ("dbaa", "dgs30", "baa"),
+      baa_spread, note="1977 年起，1986 前用月均值。2002-02 至 2006-02 财政部停编 30 年期"
+      "利率，FRED 这段仍有值但未注明来源"),
     F("mp_cred_vix", "cred", "VIX", "", ("vix",), lambda c: c.known("vix"), decimals=1),
     F("mp_cred_vix_ts", "cred", "VIX / VIX3M（期限结构）", "x", ("vix", "vix3m"),
       lambda c: c.known(_ratio(c.obs("vix"), c.obs("vix3m"))),
@@ -350,9 +353,9 @@ CHECKS: tuple[Check, ...] = (
     Check("mp_chk_curve_inverted", "10Y−3M 倒挂", "mp_pol_curve", "<=", 0.0),
     Check("mp_chk_sahm", "实时 Sahm ≥ 0.3", "mp_gro_sahm", ">=", 0.3),
     Check("mp_chk_claims", "初请趋势上行 ≥ 10%", "mp_gro_claims", ">=", 10.0),
-    Check("mp_chk_credit_tight", "信用利差在历史低 10%（周期后段特征）", "mp_cred_baa10y", "<=",
+    Check("mp_chk_credit_tight", "信用利差在历史低 10%（周期后段特征）", "mp_cred_baa30y", "<=",
           10.0, on="pct"),
-    Check("mp_chk_credit_stress", "信用利差在历史高 10%（压力）", "mp_cred_baa10y", ">=", 90.0,
+    Check("mp_chk_credit_stress", "信用利差在历史高 10%（压力）", "mp_cred_baa30y", ">=", 90.0,
           on="pct"),
     Check("mp_chk_val_rich", "CAPE 在历史高 10%", "mp_val_cape", ">=", 90.0, on="pct"),
     Check("mp_chk_core_infl", "核心 PCE ≥ 3%（infl_regime@1）", "mp_inf_core_pce_yoy", ">=", 3.0),

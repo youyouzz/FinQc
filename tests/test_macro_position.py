@@ -355,6 +355,25 @@ def test_stale_reading_gives_no_verdict(tmp_path: Path, monkeypatch: pytest.Monk
     assert "无法判断 alert" in text and "无法判断的警报：alert" in text
 
 
+def test_credit_spread_is_monthly_until_the_daily_series_starts() -> None:
+    days = pd.bdate_range("1984-01-02", "1987-06-30")
+    months = pd.date_range("1984-01-01", "1987-05-01", freq="MS")
+
+    def monthly(asof: pd.Timestamp) -> mp.Obs:
+        out = pd.Series(12.0, index=months)
+        pub = pd.Series(months + pd.offsets.MonthEnd(1), index=months)
+        return mp.Obs(out[pub <= asof], pub[pub <= asof], "M")
+
+    loaders = {"dgs30": _loader(pd.Series(10.0, index=days)), "baa": monthly,
+               "dbaa": _loader(pd.Series(11.5, index=days[days >= "1986-01-02"]))}
+    f = next(f for f in report.region("us").factors if f.id == "mp_cred_baa30y")
+    full = f.compute(mp.Context((), "1987-06-30", loaders=loaders)).v
+    assert full.iloc[-1] == pytest.approx(1.5)
+    assert full[pd.Timestamp("1985-12-31")] == pytest.approx(2.0)
+    then = f.compute(mp.Context((), "1985-12-31", loaders=loaders)).v
+    assert then.iloc[-1] == pytest.approx(2.0)  # same answer before the daily series existed
+
+
 def test_us_factor_set_is_consistent() -> None:
     fs = report.region("us")
     ids = [f.id for f in fs.factors]
