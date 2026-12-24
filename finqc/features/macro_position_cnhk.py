@@ -286,101 +286,79 @@ FACTORS: tuple[Factor, ...] = (
     # --- cn_mkt: China markets (+ = hotter / dearer / more crowded)
     F("mp_cn_mkt_erp", "1", "cn_mkt", "沪深 300 股权溢价（1/PE − 中债 10Y）", "pp",
       ("cn_csi300_pe", "cn_cgb10"), _erp, direction=-1,
-      note="Tushare index_dailybasic pe_ttm (2005-04+) and Eastmoney CGB 10Y; existing id "
-           "cn_val_erp_dom@1 uses the CSI index PE (2011+). Record-low CGB yields make it look "
-           "cheap while 1/PE alone is mid-range; PE TTM point-in-time not verifiable."),
+      note="国债收益率在历史低位时，溢价高不等于市盈率低，看构成表"),
     F("mp_cn_mkt_breadth200", "1", "cn_mkt", "全 A 站上 200 日线占比", "%",
       ("cn_breadth200",), _pct100("cn_breadth200"), anchor=Anchor(50.0, "一半个股"),
       decimals=1,
-      note="Local Tushare full-A (2010+), adjusted closes, clean/exclusions applied; existing "
-           "id cn_breadth200@1."),
+      note="按股票家数计，不按市值；2010 年起"),
     F("mp_cn_mkt_turnover", "1", "cn_mkt", "全 A 换手率（20 日均）", "%",
       ("cn_turnover",), _mean20_pct("cn_turnover"),
-      note="Traded value / free-float market value per day, local full-A; drifts up "
-           "structurally as the free float and retail share change."),
+      note="成交额 ÷ 流通市值，2010 年起；流通股比例上升会抬高长期水平"),
     F("mp_cn_mkt_margin", "1", "cn_mkt", "融资余额 / 流通市值", "%",
       ("cn_margin", "cn_circ_mv"), _cn_margin,
-      note="Tushare margin (SSE + SZSE, 2010-03+) over local full-A free-float value."),
+      note="沪深两市融资余额，2010-03 起"),
     # --- hk_fund: HKD funding and the peg (+ = tighter)
     F("mp_hk_fund_hibor_usd", "1", "hk_fund", "1M HIBOR − 美元短端利率", "pp",
       ("hk_hibor1m", "hk_sofr", "hk_bill1m"), _hibor_usd, anchor=Anchor(0.0, "无利差"),
-      note="HKMA 1M HIBOR minus SOFR from 2018-04-03, the 1-month T-bill (DGS1MO, or DGS3MO "
-           "when not stored) before: the splice and tenor mismatch are not adjusted. Negative "
-           "= carry trade pushes HKD to the weak side. Part of hk_peg_state@1."),
+      note="美元端 2018-04 起为 SOFR，之前为 1 个月国库券，接缝未调整；负值时套息使港元偏向弱方"),
     F("mp_hk_fund_usdhkd", "2", "hk_fund", "美元兑港元（7.75–7.85 区间）", "HKD",
       ("hk_usdhkd",), _usdhkd, direction=-1, anchor=Anchor(7.85, "弱方兑换保证"), decimals=4,
-      note="Fed H.10 noon rate since the two-sided band (2005-05-18); @1 used the HKMA close, "
-           "which its API posts up to a month late. Near 7.85 = loose HKD "
-           "liquidity (weak side); the HKMA then drains the aggregate balance. Part of "
-           "hk_peg_state@1."),
+      note="H.10 正午价，每周公布，2005-05 起；接近 7.85 为弱方，触及后金管局买入港元、总结余下降"),
     F("mp_hk_fund_aggbal_6m", "1", "hk_fund", "总结余 6 个月对数变化", "%",
       ("hk_aggbal",), lambda ctx: ctx.known(
           ctx.obs("hk_aggbal").map(np.log).diff(6).map(lambda s: s * 100.0)),
       direction=-1, decimals=1,
-      note="HKMA closing aggregate balance (2002+). The level itself spans different regimes "
-           "(before 2008-09, after 2022) and is not ranked."),
+      note="2002 年起；2008 年前后和 2022 年后的水平不可比，所以只看变化"),
     F("mp_hk_fund_hibor_3m", "1", "hk_fund", "1M HIBOR 3 个月变化", "pp",
       ("hk_hibor1m",), lambda ctx: ctx.known(ctx.obs("hk_hibor1m").diff(3)),
       anchor=Anchor(0.0, "不变"),
-      note="Funding can tighten fast while the level still looks loose (2022-06, 2026-11): "
-           "read with mp_hk_fund_hibor_usd, not averaged away."),
+      note="年末含跨年资金因素，1 月通常回落；水平仍松时也可能上升很快，与 HIBOR − 美元利率一起看"),
     # --- hk_mkt: Hong Kong markets (+ = hotter)
     F("mp_hk_mkt_breadth200", "1", "hk_mkt", "港股前 200 大站上 200 日线占比", "%",
       ("hk_breadth200",), _pct100("hk_breadth200"), anchor=Anchor(50.0, "一半个股"),
       decimals=1,
-      note="Local IndexOne HK data (2010+): top 200 by market value at the previous month "
-           "end, adjusted closes. Moves with the HSI 200-day deviation (0.92), kept instead."),
+      note="按上月末市值取前 200 家，2010 年起"),
     F("mp_hk_mkt_southbound", "2", "hk_mkt", "南向 20 日净买入 / 港股市值", "%",
       ("hk_southbound", "hk_mcap", "cn_circ_mv"), _southbound, decimals=3,
-      note="Eastmoney Connect southbound net buying (2014-11+) over local HK market value, both "
-           "HKD; existing id hk_southbound@1. @2 corrects the unit label (values unchanged) and "
-           "leaves 20-day sums over a missing trading day empty."),
+      note="分母是本地市值，H 股按 A+H 总股本计，约为港交所口径的 1.3–1.65 倍，水平不可外比；2014-11 起"),
     F("mp_hk_mkt_turnover", "1", "hk_mkt", "港股换手率（20 日均）", "%",
       ("hk_turnover",), _mean20_pct("hk_turnover"), decimals=3,
-      note="Volume × close over market value of tradable HK securities (local IndexOne, "
-           "2010+). Not in the probe; added to give the pillar a crowding member."),
+      note="分母是本地市值，H 股按 A+H 总股本计，约为港交所口径的 1.3–1.65 倍，水平不可外比；2010 年起"),
     # --- cn_macro: China macro and policy (checklist; + = hotter or tighter)
     F("mp_cn_macro_pmi", "1", "cn_macro", "官方制造业 PMI", "",
       ("cn_pmi",), _level("cn_pmi"), anchor=Anchor(50.0, "荣枯线"), decimals=1,
-      note="NBS via Tushare (2005+), published on the month's last day."),
+      note="国家统计局，2005 年起"),
     F("mp_cn_macro_ppi", "1", "cn_macro", "PPI 同比", "%",
       ("cn_ppi",), _level("cn_ppi"), anchor=Anchor(0.0, "零"), decimals=1,
-      note="NBS via Tushare (1990-12+). Oil-driven in 2026: read with CPI and credit."),
+      note="国家统计局，1990-12 起；上游价格权重大，油价会带动，要和 CPI、信用一起看"),
     F("mp_cn_macro_cpi", "1", "cn_macro", "CPI 同比", "%",
       ("cn_cpi",), _level("cn_cpi"), anchor=Anchor(2.0, "约 2% 目标"), decimals=1,
-      note="NBS via Tushare (1990+). Target ~2% from 2025, 3% before (from memory, "
-           "unverified)."),
+      note="国家统计局，1990 年起；政府目标 2025 年起约 2%，之前多为约 3%"),
     F("mp_cn_macro_m1m2", "1", "cn_macro", "M1 − M2 同比", "pp",
       ("cn_m1", "cn_m2"), _m1_m2, anchor=Anchor(0.0, "持平"), decimals=1,
-      note="PBoC via Tushare. M1 widened from 2025-01 (personal demand deposits, payment "
-           "reserves): a level break, not spliced. Kept instead of M1 growth (0.94)."),
+      note="M1 自 2025-01 起按新口径公布（加入个人活期存款和支付机构备付金），所存序列从 2024-12 起为新口径；"
+           "前后水平不可比，未拼接"),
     F("mp_cn_macro_tsf", "1", "cn_macro", "社融存量同比", "%",
       ("cn_tsf_stock", "cn_tsf_flow"), _tsf,
-      note="PBoC via Tushare. 2017-01 definition jump bridged: direct growth from 2018-01, "
-           "flow / earlier stock through 2016, 2017 empty; later widenings (2018, 2019) "
-           "unadjusted. Kept instead of the credit impulse (0.86)."),
+      note="2018 年起为存量直接同比，2016 年及以前按流量 ÷ 上年存量，2017 年口径跳变留空；"
+           "2018、2019 年的扩口径已回溯到 2017-01"),
     F("mp_cn_macro_cgb10", "1", "cn_macro", "中债 10Y", "%",
       ("cn_cgb10",), _level("cn_cgb10"), decimals=2,
-      note="Eastmoney CGB 10Y (2002+); existing id cn_rates_state@1. Shared with the ERP, "
-           "r − g and the China–US spread: one fact counted in several rows."),
+      note="2002 年起；股权溢价、r − g、中美利差都含它，同一件事会在几行里出现"),
     F("mp_cn_macro_r_g", "1", "cn_macro", "r − g（中债 10Y − 名义 GDP 同比）", "pp",
       ("cn_cgb10", "cn_gdp_cum"), _r_minus_g, anchor=Anchor(0.0, "r = g"),
-      note="Nominal GDP from year-to-date totals (Tushare cn_gdp); GDP is revised without "
-           "vintages, so grade C."),
+      note="名义 GDP 由累计值换算单季同比；GDP 会修订且没有历史版本，所以是 C 级"),
     F("mp_cn_macro_cn_us10", "1", "cn_macro", "中美 10Y 利差（中债 − 美债）", "pp",
       ("cn_cgb10", "cn_ust10"), _cn_us10,
-      note="Both from the Eastmoney yield table. Transmission item: + = China rates high "
-           "relative to US."),
+      note="正值 = 中国利率高于美国"),
     F("mp_cn_macro_cny_6m", "1", "cn_macro", "人民币中间价 6 个月变化（+ = 贬值）", "%",
       ("cn_fixing",), lambda ctx: ctx.known(ctx.obs("cn_fixing").pct(6)), direction=0,
       decimals=2,
-      note="SAFE USD/CNY central parity (1994+; unified rate). Shown, not scored: "
-           "depreciation is neither clearly hotter nor tighter."),
+      note="1994 年起；只展示，贬值本身不等于偏热或偏紧"),
     F("mp_cn_macro_cny_usd_corr", "2", "cn_macro", "人民币中间价与美元周度相关（26 周）", "",
       ("cn_fixing", "cnhk_usd_broad"), _cny_dollar_corr, direction=0, decimals=2, period="W",
-      note="Correlation of weekly log changes of the central parity and the broad dollar "
-           "(DTWEXBGS, 2006+). Low = the fixing is managed against the dollar's moves "
-           "(relationship break candidate; no frozen threshold yet)."),
+      headline=False,
+      note="低 = 中间价没有跟随美元波动；26 周相关的样本误差约 ±0.2，即期汇率的相关可能正常"),
 )
 
 
@@ -392,18 +370,18 @@ CHECKS: tuple[Check, ...] = (
     Check("mp_chk_cn_pmi_contraction", "官方制造业 PMI 低于 50", "mp_cn_macro_pmi", "<=", 49.95),
     Check("mp_chk_cn_cpi_low", "CPI 同比 ≤ 1%", "mp_cn_macro_cpi", "<=", 1.0),
     Check("mp_chk_cn_ppi_deflation", "PPI 同比 ≤ 0（工业通缩）", "mp_cn_macro_ppi", "<=", 0.0),
-    Check("mp_chk_cn_m1_below_m2", "M1 增速低于 M2（货币活化不足）", "mp_cn_macro_m1m2", "<=", 0.0),
+    Check("mp_chk_cn_m1_below_m2", "M1 增速低于 M2", "mp_cn_macro_m1m2", "<=", 0.0),
 )
 
 ALERTS: tuple[AlertRule, ...] = (
     AlertRule("mp_alert_hk_weak_side", "港元接近弱方兑换保证", "mp_hk_fund_usdhkd",
               (">=", 7.845), (">=", 7.835),
-              note="HKMA buys HKD at 7.85, draining the aggregate balance (2018, 2022-23)."),
+              note="金管局在 7.85 买入港元，总结余随之下降"),
     AlertRule("mp_alert_hk_hibor_jump", "1M HIBOR 3 个月上升 ≥ 1pp", "mp_hk_fund_hibor_3m",
-              (">=", 1.0), (">=", 0.5)),
+              (">=", 1.0), (">=", 0.5), note="年末含跨年资金因素，1 月通常回落"),
     AlertRule("mp_alert_hk_carry", "HIBOR 低于美元利率 ≥ 1pp（套息压力）",
               "mp_hk_fund_hibor_usd", ("<=", -1.0), ("<=", -0.5)),
-    AlertRule("mp_alert_cn_breadth_washout", "A 股宽度投降区（站上 200 日线 ≤ 15%）",
+    AlertRule("mp_alert_cn_breadth_washout", "A 股宽度极低（站上 200 日线 ≤ 15%）",
               "mp_cn_mkt_breadth200", ("<=", 15.0), ("<=", 25.0)),
 )
 
@@ -424,8 +402,7 @@ def erp_decomposition(ctx: Context) -> Decomposition:
     return Decomposition(
         "mp_cn_erp_parts", "沪深 300 股权溢价的构成", ["时点", "盈利收益率 %", "中债 10Y %",
                                                       "股权溢价 pp"], rows,
-        note="Cheapness from a falling CGB yield and from a falling PE look the same in the "
-             "premium; this table separates them.",
+        note="国债收益率下降和市盈率下降都会让溢价变高，这张表把两者分开。",
     )
 
 

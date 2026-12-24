@@ -297,7 +297,7 @@ def test_factor_set_is_consistent() -> None:
         assert item.factor in ids
     for code in ("ea", "jp", "uk"):
         assert fs.pillars[f"{code}_pol"].kind == "checklist"  # members do not move together
-        assert fs.pillars[f"{code}_inf"].kind == "pillar"
+        assert fs.pillars[f"{code}_inf"].kind == "checklist"  # one scored member is no vote
     assert {i.key[:3] for i in fs.inputs} <= {"ea_", "jp_", "uk_", "xc_"}
 
 

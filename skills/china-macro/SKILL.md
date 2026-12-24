@@ -1,6 +1,6 @@
 ---
 name: china-macro
-description: 在 FinQc 更新、分析和离线复盘中国宏观公报，覆盖居民收入、就业消费、房地产、货币信用、财政税收、地方债、贸易外汇、人口结构与老龄化情景。也用于美元或港元的人民币回报测算、历史机械预测核对。全球市场位置用 macro-position，长期配置周报用 long-term-investment。
+description: 在 FinQc 更新、分析和离线复盘中国宏观公报，覆盖 GDP、物价、居民收入、就业消费、房地产、货币信用、财政税收、地方债、贸易外汇、人口结构与老龄化情景。也用于美元或港元的人民币回报测算、历史机械预测核对。PMI、历史分位和全球市场位置用 macro-position，长期配置周报用 long-term-investment。
 ---
 
 # 中国宏观分析

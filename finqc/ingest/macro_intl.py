@@ -34,8 +34,8 @@ Sources and series:
   1982, IUDMRZC from 1985; the real curve is RPI-linked).
 - ``ons`` (Office for National Statistics time-series CSV), column ``value``: ``cpi_uk`` (CPI
   12-month rate, D7G7), ``core_uk`` (CPI 12-month rate excluding energy, food, alcohol and
-  tobacco, DKO8), ``unemp_uk`` (unemployment rate 16+, seasonally adjusted, three months ending
-  in the month, MGSX).
+  tobacco, DKO8), ``unemp_uk`` (unemployment rate 16+, seasonally adjusted, three months centred
+  on the month, MGSX).
 
 Network: all hosts are abroad; they answer without a proxy from the user's network today.
 """

@@ -27,6 +27,7 @@ sample is tiny (docs/macro-position/methodology.md §1.3).
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -54,7 +55,7 @@ MIN_HISTORY = 36  # month-end points needed before a window's percentile is repo
 EPISODE_GAP = 12  # months: runs closer than this count as one episode
 
 #: Default staleness caps (days from the observation's period end to the as-of day).
-MAX_AGE_DAYS = {"D": 10, "W": 21, "M": 80, "Q": 200}
+MAX_AGE_DAYS = {"D": 12, "W": 21, "M": 80, "Q": 200}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -151,6 +152,7 @@ class Factor:
     decimals: int = 2
     period: str | None = None  # observation period if the factor resamples (e.g. daily → "M")
     headline: bool = True  # False: shown in the table only, never in the extremes list
+    relative: bool = False  # size a one-month change in logs: a level that has grown many times over
 
     @property
     def key(self) -> str:
@@ -183,6 +185,7 @@ class AlertRule:
     enter: tuple[Literal[">=", "<="], float]
     stay: tuple[Literal[">=", "<="], float]
     note: str = ""
+    beside: Callable[[Context], str] | None = None  # a reading the open alert must be read with
 
 
 @dataclass(frozen=True)
@@ -356,10 +359,13 @@ class Obs:
         last_obs = dates.groupby(months).max()
         last_pub = pd.Series(self.pub.to_numpy(), index=self.values.index).groupby(months).max()
         # A month counts only once it is over and its last day is published: a partial month
-        # never stands in for the full one (same answer in real time and in history).
+        # never stands in for the full one (same answer in real time and in history), nor does a
+        # month whose data stop more than a long weekend before its end.
         month_end = pd.Series(
             pd.DatetimeIndex(last_obs.index.to_timestamp(how="end")).normalize(), index=last_obs.index
         )
+        values = values[(month_end - last_obs).dt.days <= 5]
+        last_obs, last_pub, month_end = (x[values.index] for x in (last_obs, last_pub, month_end))
         pub = pd.concat([last_pub, month_end + (last_pub - last_obs)], axis=1).max(axis=1)
         start = pd.DatetimeIndex(values.index.to_timestamp(how="start"))
         values.index, pub.index = start, start
@@ -400,19 +406,31 @@ class Context:
         loaders: Mapping[str, MarketColumn | Callable[[pd.Timestamp], Obs]] | None = None,
     ) -> None:
         self.asof = pd.Timestamp(asof).normalize()  # type: ignore[arg-type]
+        self.cutoff = self.asof  # inputs are read as of this day, also when seen from `at` a day
         self.root = root
-        ends = pd.date_range(start, self.asof, freq="ME")
-        # Month ends (history), the as-of day, and the days exactly 1 and 3 months earlier (so
-        # "1-month change" spans one month whatever the day of the month).
-        back = [self.asof - pd.DateOffset(months=m) for m in (1, 3)]
-        grid = sorted(set(ends) | {self.asof} | {pd.Timestamp(b) for b in back if b >= pd.Timestamp(start)})
-        self.times = pd.DatetimeIndex(grid, name="time")
+        self.start = pd.Timestamp(start)
+        self.times = self._grid()
         self.inputs = {i.key: i for i in inputs}
         self.loaders = dict(loaders or {})
         self._obs: dict[str, Obs] = {}
         self._daily: dict[str, pd.DataFrame] = {}
         self.meta: dict[str, dict[str, object]] = {}
         self.errors: dict[str, str] = {}
+
+    def _grid(self) -> pd.DatetimeIndex:
+        """Month ends (history), the as-of day, and the days exactly 1, 3 and 12 months earlier (so
+        "1-month change" spans one month whatever the day of the month)."""
+        ends = pd.date_range(self.start, self.asof, freq="ME")
+        back = [self.asof - pd.DateOffset(months=m) for m in (1, 3, 12)]
+        return pd.DatetimeIndex(
+            sorted(set(ends) | {self.asof} | {b for b in back if b >= self.start}), name="time")
+
+    def at(self, day: pd.Timestamp) -> Context:
+        """The same inputs and vintages, as known on an earlier day (nothing is read twice)."""
+        earlier = copy.copy(self)
+        earlier.asof = day
+        earlier.times = earlier._grid()
+        return earlier
 
     # -- inputs
 
@@ -455,13 +473,13 @@ class Context:
                 read = pit.cn_market_daily if spec.market == "cn" else pit.hk_market_daily
                 self._daily[spec.market] = read(root=self.root)
             series = self._daily[spec.market][spec.column]
-        values = pit.asof(series, self.asof).dropna()
+        values = pit.asof(series, self.cutoff).dropna()
         return Obs(values, pd.Series(values.index, index=values.index), "D")
 
     def _load(self, key: str) -> Obs:
         if key in self.loaders:
             loader = self.loaders[key]
-            obs = self._market(loader) if isinstance(loader, MarketColumn) else loader(self.asof)
+            obs = self._market(loader) if isinstance(loader, MarketColumn) else loader(self.cutoff)
             self.meta[key] = {"vintage": "local", "hindsight": False, "last": _last(obs)}
             return obs
         if key not in self.inputs:
@@ -472,7 +490,7 @@ class Context:
             spec.series,
             spec.column,
             release=spec.release,
-            asof=self.asof,
+            asof=self.cutoff,
             root=self.root,
             revised=bool(spec.revised),
         )
@@ -626,12 +644,8 @@ def read_factor(factor: Factor, ctx: Context) -> Reading:
     current = float(v.iloc[-1])
     if math.isnan(current):
         return _missing(factor, ctx, "no value known at the as-of day")
-    cap, adjust = _age_rule(factor, ctx, history=True)
-    # History: month ends only, and only values whose observation was fresh at that time (a
-    # gap in the data must not be filled by carrying one old value forward for years).
-    ages = (pd.Series(v.index, index=v.index) - adjust(d)).dt.days
-    history = v.where(ages <= cap).iloc[:-1]
-    history = history[history.index.is_month_end].dropna()
+    history = _fresh(known, factor, ctx).iloc[:-1]
+    history = history[history.index.is_month_end].dropna()  # month ends only
     grade = factor.grade or ctx.grade(factor.inputs)
     windows: list[WindowReading] = []
     for name, start, months in WINDOWS:
@@ -662,16 +676,33 @@ def read_factor(factor: Factor, ctx: Context) -> Reading:
     stale = _stale(factor, ctx, date)
     ch1 = current - _value_months_back(v, ctx, 1)
     ch3 = current - _value_months_back(v, ctx, 3)
-    diffs = history.diff().dropna()
-    z = ch1 / float(diffs.std()) if len(diffs) > 24 and float(diffs.std()) > 0 else float("nan")
+    diffs, step = history.diff().dropna(), ch1
+    if factor.relative:
+        diffs, step = np.log(history).diff().dropna(), math.log(current / (current - ch1))
+    z = step / float(diffs.std()) if len(diffs) > 24 and float(diffs.std()) > 0 else float("nan")
     return Reading(
         factor, current, data_date, grade, windows, eps, extremity, side, signed,
         ch1, ch3, z, stale, history=history, episode_spans=spans,
-        notes=_notes(factor, ctx, data_date),
+        notes=_notes(factor, ctx, data_date, d),
     )
 
 
-def _notes(factor: Factor, ctx: Context, data_date: str | None) -> list[str]:
+def _fresh(known: Known, factor: Factor, ctx: Context) -> pd.Series:
+    """Values whose observation was fresh at that time (a gap in the data must not be filled by
+    carrying one old value forward for years)."""
+    cap, adjust = _age_rule(factor, ctx, history=True)
+    ages = (pd.Series(known.v.index, index=known.v.index) - adjust(known.d)).dt.days
+    return known.v.astype(float).where(ages <= cap)
+
+
+def daily_path(factor: Factor, ctx: Context) -> pd.Series:
+    """The factor as known on every calendar day up to the as-of day (inputs are not reloaded)."""
+    days = copy.copy(ctx)
+    days.times = pd.date_range(ctx.times[0], ctx.asof, name="time")
+    return _fresh(factor.compute(days), factor, ctx)
+
+
+def _notes(factor: Factor, ctx: Context, data_date: str | None, dates: pd.Series) -> list[str]:
     """Flags for the reader, e.g. a newer observation whose transform cannot be computed."""
     notes = []
     if len(factor.inputs) == 1 and data_date:
@@ -680,6 +711,11 @@ def _notes(factor: Factor, ctx: Context, data_date: str | None) -> list[str]:
         last = ctx.meta.get(key, {}).get("last")
         if spec is not None and spec.release.period in ("M", "Q") and last and str(last) > data_date:
             notes.append(f"最新一期（{last}）无法计算，沿用 {data_date}（如同比基期缺失）")
+        back = dates[dates.index <= ctx.asof - pd.DateOffset(months=1)].dropna()
+        if spec is not None and spec.release.period == "M" and len(back):
+            now, then = pd.Period(data_date, "M"), back.iloc[-1].to_period("M")
+            if (now - then).n > 1:
+                notes.append(f"“1 个月变化”实为 {then} 到 {now}")
     return notes
 
 
@@ -736,33 +772,29 @@ def _missing(factor: Factor, ctx: Context, why: str) -> Reading:
     )
 
 
-def alert_state(
-    history: pd.Series, current: float, rule: AlertRule, asof: object = None
-) -> tuple[bool, str | None, float, int]:
-    """Run an alert's hysteresis over month-end history plus the current value (at `asof`).
-
-    Returns (on now, day it last turned on, share of past months on, past on-episodes)."""
-    when_now = pd.Timestamp(asof) if asof is not None else (  # type: ignore[arg-type]
-        history.index[-1] + pd.Timedelta(days=1) if len(history) else None
-    )
-    on, since, states = False, None, []
-    points = list(history.items()) + [(when_now, current)]
-    for when, x in points:
-        if math.isnan(x):
-            states.append(on)
-            continue
-        if not on and _holds(x, rule.enter):
-            on, since = True, when
-        elif on and not _holds(x, rule.stay):
-            on = False
+def alert_on(values: pd.Series, rule: AlertRule) -> pd.Series:
+    """The alert's state at each point: on once `enter` holds, then while `stay` holds."""
+    on, states = False, []
+    for x in values:
+        if not math.isnan(x):
+            on = _holds(x, rule.stay if on else rule.enter)
         states.append(on)
-    past = np.array(states[:-1], dtype=bool)
-    turned_on = int(np.sum(past[1:] & ~past[:-1]) + (1 if len(past) and past[0] else 0))
-    share = float(past.mean()) if len(past) else float("nan")
-    since_s = (
-        pd.Timestamp(since).date().isoformat() if on and since is not None else None  # type: ignore[arg-type]
-    )
-    return on, since_s, share, turned_on
+    return pd.Series(states, index=values.index, dtype=bool)
+
+
+def alert_state(
+    path: pd.Series, rule: AlertRule
+) -> tuple[bool, tuple[str, str] | None, float, int]:
+    """(on now, first and last day of the latest run, share of days on, number of runs).
+
+    Everything follows `path`, day by day from its first value, so a run inside one month is seen
+    and no date or count depends on when the report runs."""
+    days = alert_on(path[path.first_valid_index():], rule)
+    starts = days.index[days & ~days.shift(fill_value=False)]
+    run = None
+    if len(starts):
+        run = starts[-1].date().isoformat(), days.index[days][-1].date().isoformat()
+    return bool(days.iloc[-1]), run, float(days.mean()), len(starts)
 
 
 def _holds(x: float, cond: tuple[str, float]) -> bool:

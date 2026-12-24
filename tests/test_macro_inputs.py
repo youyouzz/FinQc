@@ -54,7 +54,7 @@ def test_every_catalog_entry_is_shared() -> None:
 def test_monitor_and_map_share_the_expected_columns() -> None:
     map_keys = {f"{i.source}/{i.series}/{i.column}" for i in INPUTS}
     shared = {s.key for s in MONITOR} & map_keys
-    assert len(shared) == 21
+    assert len(shared) == 22
     assert {
         mi.UST10.key,
         mi.WB_GOLD.key,

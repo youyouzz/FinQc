@@ -10,7 +10,7 @@ from finqc.features import subjects
 from finqc.research import report_index as index
 from finqc.research.archive import LOCAL
 
-VERSION = "research-events@1"
+VERSION = "research-events@2"
 # Expiry of a saved interpretation, separate from freshness checks on its underlying inputs.
 MAX_DAYS = {index.POSITION: 7, index.CHINA: 35}
 
@@ -59,7 +59,7 @@ def position(data: dict) -> tuple[list[str], list[dict]]:
             events.append(
                 dict(
                     details,
-                    id=f"alert:{key}:{alert['id']}:{alert.get('since')}",
+                    id=f"alert:{key}:{alert['id']}",
                     label=alert["label"],
                 )
             )

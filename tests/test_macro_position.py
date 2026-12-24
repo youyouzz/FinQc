@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,7 @@ import pandas as pd
 import pytest
 
 from finqc.features import macro_position as mp
+from finqc.features import macro_position_us as us
 from finqc.features import pit
 from finqc.ingest import macro as ingest_macro
 from finqc.research import macro_position as report
@@ -91,6 +93,16 @@ def test_macro_known_picks_vintage_by_fetch_time(tmp_path: Path) -> None:
         "fred", "TEST", release=rel, asof="2026-11-10", root=tmp_path, revised=False
     )
     assert list(cut.index) == [pd.Timestamp("2026-09-01")]  # October published 11-15
+
+
+def test_vintages_and_publication_follow_the_shanghai_day(tmp_path: Path) -> None:
+    _write_vintage(tmp_path, "20261224T120000Z", {"2026-12-22": 1.0})
+    _write_vintage(tmp_path, "20261224T162000Z", {"2026-12-22": 9.0, "2026-12-24": 2.0})  # 00:20 on the 25th
+    daily = pit.Release("D", 1)
+    replay = pit.macro_known("fred", "TEST", release=daily, asof="2026-12-24", root=tmp_path)
+    assert replay.to_list() == [1.0]
+    night = datetime(2026, 12, 25, 0, 22, tzinfo=pit.SHANGHAI)
+    assert pit.released("fred", "TEST", daily, night, root=tmp_path).to_list() == [9.0, 2.0]
 
 
 def test_known_at_never_looks_ahead() -> None:
@@ -185,7 +197,10 @@ def test_monthly_waits_for_the_month_to_end() -> None:
     s = pd.Series(1.0, index=pd.bdate_range("2026-10-01", "2026-12-03"))
     monthly = mp.Obs(s, pd.Series(s.index, index=s.index), "D").monthly("mean")
     assert monthly.pub[pd.Timestamp("2026-11-01")] == pd.Timestamp("2026-11-30")
-    assert monthly.pub[pd.Timestamp("2026-12-01")] == pd.Timestamp("2026-12-31")  # partial month
+    assert monthly.values.index[-1] == pd.Timestamp("2026-11-01")  # data stop on 12-03
+    closed = s[:"2026-11-27"]  # a holiday and a weekend before the month end still make a full month
+    assert mp.Obs(closed, pd.Series(closed.index, index=closed.index), "D").monthly().values.index[-1] == (
+        pd.Timestamp("2026-11-01"))
 
 
 def test_monthly_history_matches_a_run_on_that_day() -> None:
@@ -213,19 +228,51 @@ def test_yoy_by_observation_date_leaves_gaps() -> None:
 
 
 def test_alert_hysteresis_enters_and_stays() -> None:
-    idx = pd.date_range("2020-01-31", periods=6, freq="ME")
-    hist = pd.Series([0.0, 1.2, 0.5, -0.5, 0.5, 1.5], index=idx)
     rule = mp.AlertRule("a", "a", "f", (">=", 1.0), (">=", 0.0))
-    on, since, share, count = mp.alert_state(hist, 0.2, rule, "2020-07-10")
-    assert on and since == "2020-06-30"  # turned on in June, still above the stay level
-    assert count == 2  # Feb–Mar, then June
-    assert share == pytest.approx(3 / 6)
-    off = mp.alert_state(hist, -0.1, rule)
-    assert not off[0] and off[1] is None
-    quiet = pd.Series([0.0, 0.0], index=idx[:2])
-    assert mp.alert_state(quiet, 5.0, rule, "2020-03-12")[:2] == (True, "2020-03-12")  # today
-    empty = mp.alert_state(pd.Series(dtype=float), 5.0, rule, "2020-03-12")
-    assert empty[1] == "2020-03-12" and math.isnan(empty[2])
+    days = pd.Series(-1.0, index=pd.date_range("2020-01-31", "2020-07-10"))
+    days["2020-03-03":"2020-03-05"] = 1.2  # a run no month end ever saw
+    days["2020-06-18":] = [1.1] + [0.2] * 22
+    blank = pd.Series(np.nan, index=pd.date_range("2019-01-01", "2020-01-30"))  # before the data start
+    on, run, share, count = mp.alert_state(pd.concat([blank, days]), rule)
+    assert on and run == ("2020-06-18", "2020-07-10")  # still above the stay level
+    assert count == 2 and share == pytest.approx((3 + 23) / len(days))
+    later = mp.alert_state(pd.concat([days, pd.Series([0.3], [pd.Timestamp("2020-07-11")])]), rule)
+    assert later[1] == ("2020-06-18", "2020-07-11")  # the first day does not move with the run date
+    days["2020-06-25":] = -0.1
+    off = mp.alert_state(days, rule)
+    assert not off[0] and off[1] == ("2020-06-18", "2020-06-24")
+
+
+def test_relative_change_is_sized_in_logs() -> None:
+    idx = pd.date_range("1990-01-31", "2020-12-31", freq="ME")
+    rng = np.random.default_rng(3)
+    price = pd.Series(np.exp(np.cumsum(rng.normal(0.01, 0.03, len(idx)))), index=idx)
+    price.iloc[-1] = price.iloc[-2] * 0.94  # two standard deviations of a monthly return
+    ctx = mp.Context((), idx[-1], loaders={"x": _loader(price)})
+    z = [mp.read_factor(mp.Factor("t", "1", "p", "t", "", ("x",), lambda c: c.known("x"),
+                                  relative=relative), ctx).change_z for relative in (False, True)]
+    assert z[1] == pytest.approx(-2.0, abs=0.35)
+    assert z[0] < -4  # against changes from when the level was a tenth of today's
+
+
+def test_change_over_a_gap_names_its_months(tmp_path: Path) -> None:
+    cpi = {f"2025-{m:02d}-01": 300.0 + m for m in range(1, 13) if m != 10}
+    _write_vintage(tmp_path, "20251226T000000Z", cpi)
+    known = mp.Input("m", "fred", "TEST", pit.Release("M", 15), "B")
+    ctx = mp.Context((known,), "2025-12-26", root=tmp_path)
+    r = mp.read_factor(mp.Factor("t", "1", "p", "t", "", ("m",), lambda c: c.known("m")), ctx)
+    assert r.data_date == "2025-11-01" and r.notes == ["“1 个月变化”实为 2025-09 到 2025-11"]
+
+
+def test_an_earlier_day_reads_the_same_inputs() -> None:
+    series = _walk(3000)
+    fs = _toy_set(series)
+    ctx = mp.Context((), series.index[-1], loaders=fs.loaders)
+    day = series.index[-40]
+    then = mp.read_factor(fs.factors[1], ctx.at(day))  # first use of the input is from the past
+    alone = mp.read_factor(fs.factors[1], mp.Context((), day, loaders=fs.loaders))
+    assert then.value == alone.value and then.signed == pytest.approx(alone.signed)
+    assert mp.read_factor(fs.factors[0], ctx).value == series.iloc[-1]
 
 
 def test_episodes_leave_out_the_current_run() -> None:
@@ -270,7 +317,7 @@ def test_pillar_label_needs_all_windows() -> None:
     assert report.pillar_state(PILLAR, tight).label == "偏紧"
     mixed = [_reading(signed=[10, 30, 22], fid="a"), _reading(signed=[15, 40, 35], fid="b")]
     state = report.pillar_state(PILLAR, mixed)
-    assert state.label == "中性" and state.note == "窗口敏感"
+    assert state.label == "中性" and state.note == "1990 起偏紧、近 10 年偏紧"
 
 
 def test_pillar_divergence_overrides_direction() -> None:
@@ -355,6 +402,38 @@ def test_stale_reading_gives_no_verdict(tmp_path: Path, monkeypatch: pytest.Monk
     assert "无法判断 alert" in text and "无法判断的警报：alert" in text
 
 
+def test_first_screen_lists_what_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    idx = pd.bdate_range("2000-01-03", "2015-06-17")
+    level = pd.Series(np.sin(np.arange(len(idx)) / 9.0), index=idx)
+    level["2015-05-01":"2015-06-05"] = 5.0  # a record high, and the alert, until 06-05
+    level["2015-06-08":] = 0.0
+    fs = _toy_set(level - 0.5)
+    trend = mp.Factor("t_ev", "1", "e", "trend", "", ("x",), lambda c: c.known("x"), direction=0,
+                      anchor=mp.Anchor(0.0, "zero"))
+    rule = mp.AlertRule("t_beside", "beside", "t_level", ("<=", -0.4), ("<=", 0.0), note="a note",
+                        beside=lambda c: f"as of {c.asof.date()}")
+    monkeypatch.setitem(report.REGIONS, "toy", mp.FactorSet(
+        (), (fs.factors[0], trend), alerts=(*fs.alerts, rule), loaders=fs.loaders,
+        pillars=dict(fs.pillars) | {"e": mp.Pillar("e", "ev", "evidence", "", "")}))
+    rep = report.build("2015-06-17", ["toy"], root=tmp_path)
+    assert rep.recent == [
+        "toy high → 中性（06-08 起）", "trend 4.50 → -0.50（zero）",
+        "新开的警报：beside（06-08）", "已关闭的警报：alert（开到 06-07）",
+    ]
+    assert "开启的警报：beside（as of 2015-06-17）。" in rep.sentence
+    assert "。as of 2015-06-17。a note" in report.to_markdown(rep)
+
+
+def test_dollar_alert_shows_the_yuan_over_the_same_months() -> None:
+    days = pd.bdate_range("2026-01-01", "2026-12-24")
+    usd = pd.Series(100.0, index=days[days <= "2026-12-18"])
+    cny = pd.Series(7.0, index=days)
+    cny["2026-12-18"], cny["2026-12-24"] = 6.93, 9.9  # after the dollar's last day: not used
+    ctx = mp.Context((), "2026-12-24", loaders={"usd": _loader(usd), "usdcny": _loader(cny)})
+    assert us.dollar_in_yuan(ctx) == "同期美元对人民币中间价 -1.0%"
+    assert us.dollar_in_yuan(mp.Context((), "2026-12-24", loaders={"usd": _loader(usd)})) == ""
+
+
 def test_credit_spread_is_monthly_until_the_daily_series_starts() -> None:
     days = pd.bdate_range("1984-01-02", "1987-06-30")
     months = pd.date_range("1984-01-01", "1987-05-01", freq="MS")
@@ -374,6 +453,15 @@ def test_credit_spread_is_monthly_until_the_daily_series_starts() -> None:
     assert then.iloc[-1] == pytest.approx(2.0)  # same answer before the daily series existed
 
 
+def test_reverse_repos_keep_their_balance_over_a_holiday() -> None:
+    days = pd.DatetimeIndex(["2013-09-18", "2013-09-20", "2024-03-28", "2024-04-01"])
+    rrp = pd.Series([1.0, 2.0, 594.0, 442.0], index=days)
+    ctx = mp.Context((), "2024-04-02", loaders={"rrp": _loader(rrp)})
+    known = ctx.known(us._rrp_daily(ctx)).v
+    assert known["2024-03-31"] == 594.0  # Good Friday
+    assert us._rrp_daily(ctx).values["2013-09-19"] == 0.0  # no operation in the early years
+
+
 def test_us_factor_set_is_consistent() -> None:
     fs = report.region("us")
     ids = [f.id for f in fs.factors]
@@ -388,7 +476,7 @@ def test_us_factor_set_is_consistent() -> None:
     # (since macro_position_report@2; notebooks/macro_position_coherence.py).
     assert fs.pillars["pol"].kind == "checklist"
     assert [c for c, p in fs.pillars.items() if p.kind == "pillar"] == ["inf", "gro", "cred", "val"]
-    assert report.VERSION == "macro_position_report@4"
+    assert report.VERSION == "macro_position_report@5"
 
 
 # ---------------------------------------------------------------------------------------------

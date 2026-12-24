@@ -17,10 +17,10 @@ Each economy gets the same three blocks, with the same definitions where the dat
   pairwise correlation of the signed levels 0.00 / −0.15 / 0.02 for the euro area / Japan / UK,
   of 3-month changes −0.11 / −0.16 / −0.15: the path and the curve share the policy rate with
   opposite signs, −0.8 to −0.95), so by the rule of docs/macro-position.md it is a checklist.
-- ``{ea,jp,uk}_inf`` inflation (pillar, + = hotter): core inflation (excluding energy, food,
-  alcohol and tobacco everywhere) is the one voting member, so the pillar label is that
-  reading's position; headline is shown, as in the US block.
-- ``{ea,jp,uk}_mkt`` growth, funding and markets (checklist): unemployment and its 12-month
+- ``{ea,jp,uk}_inf`` inflation (checklist, + = hotter): core inflation (excluding energy, food,
+  alcohol and tobacco everywhere) is the one scored member, so there is no vote to take; the
+  report sets it against the 2% target beside the US reading. Headline is shown.
+- ``{ea,jp,uk}_mkt`` jobs, funding and markets (checklist): unemployment and its 12-month
   change, the central bank's balance sheet (euro area, Japan), the currency against the dollar,
   the local equity market seen through its US-listed ETF, and for the euro area the BTP–Bund
   spread.
@@ -35,7 +35,7 @@ days (2); Bank of England fitted yields and Bank Rate three days (3); euro area 
 start of the next month, at most a week after it ends (8, revised later: grade B); euro area
 unemployment about five weeks (35); the ECB weekly statement the following Tuesday (6 after the
 Friday); the BoJ balance sheet early in the next month (10); Japan CPI on the third or fourth
-Friday (25); UK CPI on the third Wednesday (23); UK unemployment (three months to the month) as
+Friday (25); UK CPI on the third Wednesday (23); UK unemployment (three months centred on the month) as
 late as ~11 weeks while the ONS Labour Force Survey runs late (80, staleness cap 115 days);
 Japan's unemployment via the OECD copy on FRED about ten weeks (70, cap 110); OECD monthly
 long-term rates about six weeks (40); H.10 dollar rates weekly (7, cap 17). Local ETF closes are
@@ -122,7 +122,7 @@ INPUTS: tuple[Input, ...] = (
     _in("uk_core", "ons", "core_uk", R("M", 23), "B",
         "CPI excl. energy, food, alcohol and tobacco 12-month rate (1989+)"),
     Input.of("uk_unemp", mi.UK_UNEMP, "B",
-             "unemployment rate 16+, SA, three months to the month; LFS published late",
+             "unemployment rate 16+, SA, three months centred on the month; LFS published late",
              max_age=115),
     Input.of("uk_gbpusd", mi.GBPUSD, "A", "USD per GBP, H.10", max_age=17),
     # --- United States, for the cross-country rows (same FRED series as the US region,
@@ -233,7 +233,9 @@ def _level(key: str) -> Callable[[Context], Known]:
 
 
 def _btp_bund(ctx: Context) -> Known:
-    return ctx.known("ea_it10_m") - ctx.known("ea_de10_m")
+    """From 1999: before the euro the spread was mostly lira risk."""
+    known = ctx.known("ea_it10_m") - ctx.known("ea_de10_m")
+    return Known(known.v.where(known.d >= pd.Timestamp("1999-01-01")), known.d)
 
 
 #: Policy moves of at least this size over six months count as hiking / cutting. Bank Rate, the
@@ -284,21 +286,23 @@ FACTORS: tuple[Factor, ...] = (
       _change6(ea_policy), direction=0, note="政策阶段：>0 加息、<0 降息"),
     F("mp_ea_pol_real", "1", "ea_pol", "实际政策利率（存款利率 − 核心 HICP 同比）", "pp",
       EA_POL + EA_CORE, lambda c: ea_policy(c) - ea_core(c), anchor=Anchor(0.0, "零实际利率"),
-      note="核心 HICP 2000-12 起；最新月为快报"),
+      note="2008-10 前的政策利率是主再融资利率，比存款利率高 1pp，全样本分位偏高；核心 HICP 2000-12 起；"
+      "最新月在次月中旬终值公布前为快报"),
     F("mp_ea_pol_path_2y", "1", "ea_pol", "德国 2Y − 存款利率（市场定价的路径）", "pp",
       ("ea_bund2",) + EA_POL, lambda c: c.known("ea_bund2") - ea_policy(c),
       anchor=Anchor(0.0, "0 = 不加不减"),
-      note="德国国债而非欧元区 €STR 互换：含德债稀缺溢价（2022 年前后明显）"),
+      note="德国国债而非欧元区 €STR 互换：含德债稀缺溢价（2022 年前后明显）；2008-10 前的政策利率是"
+      "主再融资利率，比存款利率高 1pp，全样本分位偏低"),
     F("mp_ea_pol_bund10", "1", "ea_pol", "德国 10Y", "%", EA_10, bund10,
       note="1997-08 起为德银 Svensson 日度 10Y，之前为 OECD 月均（1956 起）"),
     F("mp_ea_pol_curve", "1", "ea_pol", "德国 10Y − 存款利率", "pp", EA_10 + EA_POL,
       lambda c: bund10(c) - ea_policy(c), direction=-1, anchor=Anchor(0.0, "0 = 倒挂线")),
     # --- euro area: inflation (+ = hotter)
     F("mp_ea_inf_core", "1", "ea_inf", "核心 HICP 同比", "%", EA_CORE, ea_core, anchor=TARGET,
-      decimals=1, note="欧元区（成员可变口径），COICOP 2018 表 prc_hicp_minr；最新月为快报"),
+      decimals=1, note="欧元区（成员可变口径），COICOP 2018 表 prc_hicp_minr；最新月在次月中旬终值公布前为快报"),
     F("mp_ea_inf_hicp", "1", "ea_inf", "HICP 同比（整体）", "%", ("ea_hicp",),
       _level("ea_hicp"), direction=0, anchor=TARGET, decimals=1, note="只展示；打分用核心"),
-    # --- euro area: growth, funding and markets (checklist)
+    # --- euro area: jobs, funding and markets (checklist)
     F("mp_ea_mkt_unemp", "1", "ea_mkt", "欧元区失业率", "%", ("ea_unemp",), _level("ea_unemp"),
       direction=-1, decimals=1, note="Eurostat une_rt_m，geo EA21（按现成员回溯），2000 起"),
     F("mp_ea_mkt_unemp_chg12", "1", "ea_mkt", "失业率 12 个月变化", "pp", ("ea_unemp",),
@@ -309,8 +313,8 @@ FACTORS: tuple[Factor, ...] = (
     F("mp_ea_mkt_eur_6m", "1", "ea_mkt", "欧元兑美元 6 个月变化（+ = 欧元升值）", "%",
       ("ea_eurusd",), _fx_vs_usd("ea_eurusd", invert=False), decimals=1,
       note="本币走强 = 本地金融条件偏紧"),
-    F("mp_ea_mkt_btp_bund", "1", "ea_mkt", "意大利 − 德国 10Y 利差", "pp",
-      ("ea_it10_m", "ea_de10_m"), _btp_bund, note="OECD 月均（1991 起），比日度晚约 6 周"),
+    F("mp_ea_mkt_btp_bund", "2", "ea_mkt", "意大利 − 德国 10Y 利差", "pp",
+      ("ea_it10_m", "ea_de10_m"), _btp_bund, note="OECD 月均，取 1999 年起（此前含里拉汇率风险），比日度晚约 6 周"),
     F("mp_ea_mkt_fez_dd", "1", "ea_mkt", "FEZ（欧洲斯托克 50，美元计）距 252 日高点", "%",
       ("ea_fez",), _drawdown("ea_fez"), decimals=1, note="本地 IndexOne，2010 年起；含汇率"),
     # --- Japan: policy and rates
@@ -335,7 +339,7 @@ FACTORS: tuple[Factor, ...] = (
       note="美式核心口径（日本常说的「核心」只除生鲜食品）；2021 前为 OECD 指数同比；含消费税跳升"),
     F("mp_jp_inf_cpi", "1", "jp_inf", "CPI 同比（整体）", "%", ("jp_cpi", "jp_cpi_oecd"),
       jp_headline, direction=0, anchor=TARGET, decimals=1, note="只展示；打分用核心"),
-    # --- Japan: growth, funding and markets (checklist)
+    # --- Japan: jobs, funding and markets (checklist)
     F("mp_jp_mkt_unemp", "1", "jp_mkt", "日本失业率", "%", ("jp_unemp",), _level("jp_unemp"),
       direction=-1, decimals=1, note="OECD 在 FRED 的副本，比总务省首发晚约 5 周"),
     F("mp_jp_mkt_unemp_chg12", "1", "jp_mkt", "失业率 12 个月变化", "pp", ("jp_unemp",),
@@ -361,7 +365,8 @@ FACTORS: tuple[Factor, ...] = (
       note="英央行拟合曲线 5Y 即期（1982 起）；比 2Y 多含期限溢价"),
     F("mp_uk_pol_real10", "1", "uk_pol", "英国 10Y 实际利率（RPI 挂钩）", "%", ("uk_real10",),
       _level("uk_real10"),
-      note="英央行拟合实际曲线（1985 起）；RPI 比 CPI 高约 1pp，CPI 口径实际利率更高"),
+      note="英央行拟合实际曲线（1985 起）。RPI 比 CPI 高约 0.9pp，2030-02 起按 CPIH 编制后约 0.4pp（OBR），"
+      "10 年期要按剩余年限加权"),
     F("mp_uk_pol_gilt10", "1", "uk_pol", "英国 10Y 名义", "%", ("uk_gilt10",),
       _level("uk_gilt10"), direction=0, note="只展示；投票用实际利率"),
     F("mp_uk_pol_curve", "1", "uk_pol", "英国 10Y − 基准利率", "pp", ("uk_gilt10",) + UK_POL,
@@ -372,9 +377,9 @@ FACTORS: tuple[Factor, ...] = (
       decimals=1, note="ONS DKO8：除能源、食品、酒类和烟草"),
     F("mp_uk_inf_cpi", "1", "uk_inf", "CPI 同比（整体）", "%", ("uk_cpi",), _level("uk_cpi"),
       direction=0, anchor=TARGET, decimals=1, note="只展示；打分用核心"),
-    # --- UK: growth, funding and markets (checklist)
-    F("mp_uk_mkt_unemp", "1", "uk_mkt", "英国失业率", "%", ("uk_unemp",), _level("uk_unemp"),
-      direction=-1, decimals=1, note="ONS MGSX，截至该月的三个月；劳动力调查样本问题，发布偏晚"),
+    # --- UK: jobs, funding and markets (checklist)
+    F("mp_uk_mkt_unemp", "1", "uk_mkt", "英国失业率（以该月为中心的三个月）", "%", ("uk_unemp",), _level("uk_unemp"),
+      direction=-1, decimals=1, note="ONS MGSX，以该月为中心的三个月（9 月 = 8–10 月）；劳动力调查样本问题，短期波动大"),
     F("mp_uk_mkt_unemp_chg12", "1", "uk_mkt", "失业率 12 个月变化", "pp", ("uk_unemp",),
       _diff12("uk_unemp"), direction=-1, decimals=1),
     F("mp_uk_mkt_gbp_6m", "1", "uk_mkt", "英镑兑美元 6 个月变化（+ = 英镑升值）", "%",
@@ -395,7 +400,7 @@ FACTORS: tuple[Factor, ...] = (
       note="短端利差是欧元兑美元的常用解释变量（只展示）"),
     F("mp_xc_uk_us_real10", "1", "xc", "英 − 美 10Y 实际利率", "pp", ("uk_real10", "xc_tips10"),
       lambda c: c.known("uk_real10") - c.known("xc_tips10"), direction=0,
-      note="英国按 RPI、美国按 CPI 挂钩：RPI 口径使英国实际利率低约 1pp。2003 起"),
+      note="RPI 口径使英国偏低，10 年期不到 1pp（见 mp_uk_pol_real10），不要按 1pp 调整。2003 起"),
     F("mp_xc_policy_breadth", "1", "xc", "四大央行 6 个月净加息家数（美、欧、日、英）", "家",
       US_POL + EA_POL + JP_POL + UK_POL, policy_breadth, decimals=0,
       anchor=Anchor(0.0, "加息与降息家数相同"),
@@ -436,7 +441,7 @@ CHECKS: tuple[Check, ...] = (
 ALERTS: tuple[AlertRule, ...] = (
     AlertRule("mp_alert_ea_btp_bund", "意大利 − 德国 10Y 利差 ≥ 2.5pp", "mp_ea_mkt_btp_bund",
               (">=", 2.5), (">=", 2.0),
-              note="2011–12 主权债危机、2018 意大利预算、2020-03；月均数据，滞后约 6 周"),
+              note="2011–12 主权债危机、2018 意大利预算；月均数据，滞后约 6 周"),
 )
 
 
@@ -464,7 +469,7 @@ def policy_table(ctx: Context) -> Decomposition:
         rows.append([
             name,
             _value_at(pol, ctx),
-            _value_at(lambda c, p=pol: kchange(p(c), p(c, 6)), ctx),
+            *(_value_at(lambda c, p=pol, m=m: kchange(p(c), p(c, m)), ctx) for m in (6, 12)),
             _value_at(short, ctx),
             _value_at(long, ctx),
             _value_at(core, ctx),
@@ -472,25 +477,26 @@ def policy_table(ctx: Context) -> Decomposition:
         ])
     return Decomposition(
         "mp_xc_policy_table", "四大经济体政策利率、收益率与核心通胀",
-        ["经济体", "政策利率 %", "6 个月变化 pp", "2Y %", "10Y %", "核心通胀 %", "实际政策利率 pp"],
+        ["经济体", "政策利率 %", "6 个月变化 pp", "12 个月变化 pp", "2Y %", "10Y %", "核心通胀 %", "实际政策利率 pp"],
         rows,
-        note="美国核心为 CPI（美国区投票用核心 PCE）；欧元区核心 HICP 最新月为快报；日本为除食品和能源；"
-             "英国短端为 5Y。各列为 as-of 时已公布的最新值，日期不完全一致。",
+        note="美国核心为 CPI（美国区投票用核心 PCE）；欧元区核心 HICP 最新月在次月中旬终值公布前为快报；日本为除食品和能源；"
+             "英国短端为 5Y。各列为 as-of 时已公布的最新值，日期不完全一致。变化按生效日算，是滚动窗口，不是本轮累计；"
+             "美国为目标区间中点，日本为拆借利率均值。加息家数只数方向，不计幅度。",
     )
 
 
 PILLARS: dict[str, Pillar] = {
     "ea_pol": Pillar("ea_pol", "政策与利率", "checklist", "偏紧", "偏松", region="ea"),
-    "ea_inf": Pillar("ea_inf", "通胀", "pillar", "偏热", "偏冷", region="ea"),
-    "ea_mkt": Pillar("ea_mkt", "增长、资金与市场", "checklist", "偏热/偏紧", "偏冷/偏松",
+    "ea_inf": Pillar("ea_inf", "通胀", "checklist", "偏热", "偏冷", region="ea"),
+    "ea_mkt": Pillar("ea_mkt", "就业、资金与市场", "checklist", "偏热/偏紧", "偏冷/偏松",
                      region="ea"),
     "jp_pol": Pillar("jp_pol", "政策与利率", "checklist", "偏紧", "偏松", region="jp"),
-    "jp_inf": Pillar("jp_inf", "通胀", "pillar", "偏热", "偏冷", region="jp"),
-    "jp_mkt": Pillar("jp_mkt", "增长、资金与市场", "checklist", "偏热/偏紧", "偏冷/偏松",
+    "jp_inf": Pillar("jp_inf", "通胀", "checklist", "偏热", "偏冷", region="jp"),
+    "jp_mkt": Pillar("jp_mkt", "就业、资金与市场", "checklist", "偏热/偏紧", "偏冷/偏松",
                      region="jp"),
     "uk_pol": Pillar("uk_pol", "政策与利率", "checklist", "偏紧", "偏松", region="uk"),
-    "uk_inf": Pillar("uk_inf", "通胀", "pillar", "偏热", "偏冷", region="uk"),
-    "uk_mkt": Pillar("uk_mkt", "增长、资金与市场", "checklist", "偏热/偏紧", "偏冷/偏松",
+    "uk_inf": Pillar("uk_inf", "通胀", "checklist", "偏热", "偏冷", region="uk"),
+    "uk_mkt": Pillar("uk_mkt", "就业、资金与市场", "checklist", "偏热/偏紧", "偏冷/偏松",
                      region="uk"),
     "xc": Pillar("xc", "跨国利差与政策同步", "checklist", "偏紧", "偏松", region="xc"),
 }

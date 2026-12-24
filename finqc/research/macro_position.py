@@ -25,6 +25,8 @@ Rules (docs/macro-position/audit_design.md §A.2):
   "分歧"; otherwise "中性". Grade-C (model, no vintages) and stale members never vote.
 - checklist panels only count extreme members (headline factors, as in the extremes list);
   nothing is summed across them.
+- the credit spreads do not vote; the first screen shows them, and core inflation against 2%, in
+  lines of their own. "近 30 天变化" replays the labels day by day on today's data.
 - the extremes list holds A/B readings extreme in every window (E ≥ 40), with "since" and the
   number of earlier episodes at least as extreme.
 - `--fetch` downloads the inputs first (`finqc.ingest.macro`), archiving a new vintage only when
@@ -48,10 +50,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pandas as pd
+
 from finqc.features import instruments, macro_inputs, pit, subjects
 from finqc.features import macro_watch as watch_inputs
 from finqc.features.macro_position import (
     NOT_YET,
+    WINDOWS,
     Context,
     Decomposition,
     Factor,
@@ -61,6 +67,7 @@ from finqc.features.macro_position import (
     Reading,
     alert_state,
     check_state,
+    daily_path,
     read_factor,
 )
 from finqc.research import (
@@ -76,7 +83,9 @@ from finqc.research.archive import LOCAL
 #: non-headline factors as the extremes list does; intl region.
 #: @3: optional separately versioned flow appendix. It has no vote.
 #: @4 (2026-12-24): a stale reading gives no verdict in the checks and alerts.
-VERSION = "macro_position_report@4"
+#: @5: alerts follow the days, not the month ends; stale and unrefreshed data show on the first
+#: screen, with the credit spreads (no longer voting), core inflation and the last 30 days' changes.
+VERSION = "macro_position_report@5"
 REGIONS: dict[str, FactorSet] = {name: module.FACTOR_SET for name, module in subjects.FACTOR_SETS}
 DEFAULT_REGIONS = tuple(REGIONS)
 
@@ -95,6 +104,10 @@ REGION_NAMES = {
 LABEL_THRESHOLD = 20.0  # median signed score for a pillar label
 EXTREME = 40.0  # conservative extremity E for "extreme" (top / bottom 10% in every window)
 CHANGE_Z = 2.0  # one-month change, in standard deviations of monthly changes
+RECENT_DAYS = 30
+CREDIT_SPREADS = {"mp_cred_baa30y": "投资级（BAA − 30Y）", "mp_cred_hy_oas": "高收益（OAS）"}
+CORE_INFLATION = {"mp_inf_core_pce_yoy": "美国 PCE", "mp_ea_inf_core": "欧元区 HICP",
+                  "mp_jp_inf_core": "日本 CPI", "mp_uk_inf_core": "英国 CPI"}
 WINDOW_NAMES = {"full": "全样本", "since1990": "1990 起", "last10y": "近 10 年"}
 
 
@@ -166,9 +179,16 @@ class Report:
     decompositions: list[Decomposition]
     freshness: dict[str, Any]
     sentence: list[str]
+    recent: list[str]  # what changed over RECENT_DAYS
     hindsight: set[str] = field(default_factory=set)
     flows: dict | None = None
     watch: dict | None = None
+
+
+def pillar_name(p: Pillar) -> str:
+    """The pillar with its region, unless the name already starts with it."""
+    region = REGION_NAMES.get(p.region, p.region)
+    return p.name if p.name.startswith(region) else region + p.name
 
 
 def pct5(p: float) -> int | None:
@@ -180,11 +200,10 @@ def tier(r: Reading) -> str:
     """Three-tier wording used on the first screen (none for short histories)."""
     if r.short:
         return ""
-    if r.extremity >= 45:
-        return "最高 5%" if r.side > 0 else "最低 5%"
-    if r.extremity >= EXTREME:
-        return "最高 10%" if r.side > 0 else "最低 10%"
-    return ""
+    if r.extremity < EXTREME:
+        return ""
+    share = "5%" if r.extremity >= 45 else "10%"
+    return ("最高 " if r.side > 0 else "最低 ") + share + ("，陈旧" if r.stale else "")
 
 
 def fmt(r: Reading) -> str:
@@ -216,6 +235,8 @@ def pillar_state(
     note = ""
     if not voting or not known:
         label = "无数据"
+        if any(not r.missing for r in members):
+            note = "有读数但不投票：过期、事后或历史太短"
     elif hi and lo:
         label = "分歧"
     elif all(m >= LABEL_THRESHOLD for m in known):
@@ -224,8 +245,9 @@ def pillar_state(
         label = p.low
     else:
         label = "中性"
-        if max(known) >= LABEL_THRESHOLD or min(known) <= -LABEL_THRESHOLD:
-            note = "窗口敏感"
+        note = "、".join(
+            f"{WINDOW_NAMES[name]}{p.high if m > 0 else p.low}"
+            for (name, *_), m in zip(WINDOWS, medians) if abs(m) >= LABEL_THRESHOLD)
     return PillarState(p.code, p.name, p.region, label, medians, [r.factor.id for r in voting],
                        hi, lo, note)
 
@@ -256,6 +278,42 @@ def freshness(ctx: Context) -> dict[str, Any]:
     }
 
 
+def recent_changes(
+    ctx: Context, fs: FactorSet, hindsight: set[str], alerts: list[dict[str, Any]]
+) -> list[str]:
+    """Labels, alerts and evidence readings that changed in the last 30 days.
+
+    Labels are replayed day by day: today's data as known on each day, not that day's report."""
+    days = pd.date_range(ctx.asof - pd.Timedelta(days=RECENT_DAYS), ctx.asof)
+    views = [ctx.at(day) for day in days]
+    labels, crossed = [], []
+    for code, p in fs.pillars.items():
+        members = [f for f in fs.factors if f.pillar == code]
+        if p.kind == "pillar":
+            voting = [f for f in members if f.direction]
+            seen = pd.Series(
+                [pillar_state(p, [read_factor(f, v) for f in voting], hindsight).label
+                 for v in views], index=days)
+            moved = days[seen != seen.shift()][1:]
+            if not len(moved):
+                continue
+            first, last = seen.iloc[0], seen.iloc[-1]
+            text = f"{first} → {last}" if first != last else (
+                f"仍为{last}，中间曾为{'、'.join(x for x in seen.unique() if x != last)}")
+            times = f"，变了 {len(moved)} 次" if len(moved) > 1 else ""
+            labels.append(f"{pillar_name(p)} {text}（{moved[-1]:%m-%d} 起{times}）")
+        elif p.kind == "evidence":
+            for f in members:
+                then, now = read_factor(f, views[0]), read_factor(f, ctx)
+                if f.anchor and not then.missing and not now.missing and (
+                        np.sign(then.value - f.anchor.value) != np.sign(now.value - f.anchor.value)):
+                    crossed.append(f"{f.label} {fmt(then)} → {fmt(now)}（{f.anchor.label}）")
+    start = days[0].date().isoformat()
+    opened = [f"{a['label']}（{a['since'][5:]}）" for a in alerts if a["on"] and a["since"] >= start]
+    closed = [f"{a['label']}（开到 {a['last_run'][1][5:]}）" for a in alerts
+              if a["on"] is False and a["last_run"] and a["last_run"][1] >= start]
+    return labels + crossed + [f"{what}：{'、'.join(rows)}" for what, rows in (
+        ("新开的警报", opened), ("已关闭的警报", closed)) if rows]
 
 
 def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = pit.DATA) -> Report:
@@ -292,7 +350,7 @@ def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = p
                 anchor = f"；{r.factor.anchor.label}" if r.factor.anchor else ""
                 evidence.append(
                     f"`{r.factor.id}` {r.factor.label} = {fmt(r)}（数据 {r.data_date}{anchor}）"
-                    + (f"。{r.factor.note}" if r.factor.note else "")
+                    + noted(r.factor.note)
                 )
     describe = [r for r in readings.values() if fs.pillars.get(r.factor.pillar, None) is None
                 or fs.pillars[r.factor.pillar].kind != "evidence"]
@@ -305,9 +363,9 @@ def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = p
         start = r.windows[0].start[:4] if r.windows and r.windows[0].start else "?"
         eps = (f"；此前同样极端：{'、'.join(r.episode_spans)}" if r.episode_spans
                else "；此前没有同样极端的时期")
-        flag = "（陈旧）" if r.stale else ""
         extreme_ids.append(r.factor.id)
-        extremes.append(f"`{r.factor.id}` {r.factor.label} {fmt(r)}：{tier(r)}（自 {start}{eps}）{flag}")
+        extremes.append(f"`{r.factor.id}` {r.factor.label} {fmt(r)}：{tier(r)}（自 {start}{eps}）"
+                        + noted(r.factor.note))
 
     sensitive = []
     for r in describe:
@@ -317,11 +375,12 @@ def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = p
             f"{WINDOW_NAMES.get(w.name, w.name)} P{pct5(w.pct)}" for w in r.windows
             if not math.isnan(w.pct)
         )
-        sensitive.append(f"`{r.factor.id}` {r.factor.label} {fmt(r)}：{parts}")
+        sensitive.append(f"`{r.factor.id}` {r.factor.label} {fmt(r)}：{parts}" + noted(r.factor.note))
 
     changes = []
     for r in sorted(describe, key=lambda r: -abs(r.change_z) if not math.isnan(r.change_z) else 0):
-        if r.missing or r.grade == "C" or math.isnan(r.change_z) or abs(r.change_z) < CHANGE_Z:
+        if (r.missing or r.stale or r.grade == "C" or math.isnan(r.change_z)
+                or abs(r.change_z) < CHANGE_Z):
             continue
         changes.append(
             f"`{r.factor.id}` {r.factor.label}：1 个月 {r.change_1m:+.{r.factor.decimals}f}"
@@ -350,11 +409,12 @@ def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = p
         if r is None or unusable(r):
             alerts.append({"id": a.id, "label": a.label, "on": None, "why": unusable(r)})
             continue
-        on, since, share, count = alert_state(r.history, r.value, a, ctx.asof)
-        alerts.append({"id": a.id, "label": a.label, "on": on, "since": since,
+        on, run, share, count = alert_state(daily_path(r.factor, ctx), a)
+        alerts.append({"id": a.id, "label": a.label, "on": on,
+                       "since": run[0] if on and run else None, "last_run": run,
                        "base_rate": share, "past_episodes": count, "factor": a.factor,
                        "value": r.value, "enter": list(a.enter), "stay": list(a.stay),
-                       "note": a.note})
+                       "note": a.note, "beside": a.beside(ctx) if on and a.beside else ""})
 
     decomps, skipped = [], []
     for fn in fs.decompositions:
@@ -369,10 +429,20 @@ def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = p
     report = Report(
         ctx.asof.date().isoformat(), list(regions), readings, factors, pillars, panels, checks,
         alerts, extremes, extreme_ids, sensitive, changes, evidence, hindsight_values, decomps,
-        freshness(ctx) | {"skipped_tables": skipped}, [], hindsight,
+        freshness(ctx) | {"skipped_tables": skipped}, [],
+        recent_changes(ctx, fs, hindsight, alerts), hindsight,
     )
     report.sentence = sentence(report)
     return report
+
+
+def noted(note: str) -> str:
+    return f"。{note}" if note else ""
+
+
+def shown(rep: Report, names: dict[str, str]) -> list[tuple[str, Reading]]:
+    return [(name, rep.readings[fid]) for fid, name in names.items()
+            if fid in rep.readings and not rep.readings[fid].missing]
 
 
 def sentence(rep: Report) -> list[str]:
@@ -384,6 +454,18 @@ def sentence(rep: Report) -> list[str]:
             for p in rep.pillars if p.region == region
         )
         lines.append(f"{REGION_NAMES.get(region, region)}支柱：{chips}。")
+    spreads = [
+        f"{name} {fmt(r)}（3 个月 {r.change_3m:+.2f}"
+        + ("，历史太短，没有长期分位" if r.short else f"，全样本 P{pct5(r.windows[0].pct)}")
+        + ("，陈旧" if r.stale else "") + "）"
+        for name, r in shown(rep, CREDIT_SPREADS)
+    ]
+    if spreads:
+        lines.append("美国信用利差（不投票）：" + "、".join(spreads) + "。")
+    core = [f"{name} {fmt(r)}（{str(r.data_date)[:7]}{'，陈旧' if r.stale else ''}）"
+            for name, r in shown(rep, CORE_INFLATION)]
+    if core:
+        lines.append("核心通胀同比，对照 2% 目标：" + "、".join(core) + "。")
     held = [c for c in rep.checks if c["holds"]]
     if held:
         lines.append("周期清单成立：" + "、".join(f"{c['label']}（自 {c['since']}）" for c in held) + "。")
@@ -395,8 +477,14 @@ def sentence(rep: Report) -> list[str]:
         lines.append("所有窗口都极端的：" + "、".join(top) + "。")
     on = [a for a in rep.alerts if a["on"]]
     lines.append(
-        ("开启的警报：" + "、".join(a["label"] for a in on) + "。") if on else "没有开启的警报。"
+        ("开启的警报：" + "、".join(
+            a["label"] + (f"（{a['beside']}）" if a["beside"] else "") for a in on) + "。")
+        if on else "没有开启的警报。"
     )
+    lines.append(f"近 {RECENT_DAYS} 天变化（今天的数据逐日重算，和当时存档可能不同）："
+                 + ("；".join(rep.recent) or "签、警报和有证据的读数都没有变") + "。")
+    if unknown := [c["label"] for c in rep.checks if c["holds"] is None]:
+        lines.append("无法判断的清单项：" + "、".join(unknown) + "。")
     if unknown := [a["label"] for a in rep.alerts if a["on"] is None]:
         lines.append("无法判断的警报：" + "、".join(unknown) + "。")
     return lines
@@ -414,7 +502,8 @@ def to_markdown(rep: Report) -> str:
         f"# 宏观位置 as-of {rep.asof}",
         "",
         (f"`{VERSION}` · 区域 {', '.join(rep.regions)} · 数据新鲜 {fr['fresh']}/{fr['inputs']}"
-        f" · **描述当前位置，不是预测**"),
+        + (f"（本次 {len(fr['failed'])} 项未能刷新，沿用旧值）" if fr.get("failed") else "") +
+        " · **描述当前位置，不是预测**"),
         "",
         "## 一句话",
         "",
@@ -442,10 +531,6 @@ def to_markdown(rep: Report) -> str:
             f"- **{REGION_NAMES.get(c.region, c.region)} · {c.name}**：{len(c.extreme)}/{c.total} 项极端"
             + (f"：{'；'.join(c.extreme)}" if c.extreme else "")
         )
-    if rep.watch:
-        out += ["", macro_watch.render(rep.watch, compact=True, preview=True)]
-    if rep.flows:
-        out += ["", market_flows.render(rep.flows, compact=True)]
     out += ["", "## 所有窗口都极端（A/B 级，E ≥ 40）", ""]
     out += [f"- {e}" for e in rep.extremes] or ["- 无"]
     out += ["", "## 窗口敏感（窗口不同，结论相反）", ""]
@@ -461,17 +546,23 @@ def to_markdown(rep: Report) -> str:
         if a["on"] is None:
             out.append(f"- 无法判断 {a['label']} `{a['id']}`：{a.get('why', '')}")
             continue
-        state = f"**开启**（自 {a['since']}）" if a["on"] else "未开启"
+        state = f"**开启**（自 {a['since']}）" if a["on"] else (
+            "未开启" + (f"（最近一次 {' 至 '.join(a['last_run'])}）" if a["last_run"] else ""))
         out.append(
             f"- {state} {a['label']} `{a['id']}`：当前 {a['value']:.2f}；进入 {a['enter'][0]} "
             f"{a['enter'][1]}，保持 {a['stay'][0]} {a['stay'][1]}；"
             + ("没有历史可比" if a["base_rate"] is None or math.isnan(a["base_rate"]) else
-               f"历史上 {a['base_rate']:.0%} 的月份开启，共 {a['past_episodes']} 段")
+               f"历史上 {a['base_rate']:.0%} 的日子开启，共 {a['past_episodes']} 段（含最近一段）")
+            + "".join(noted(x) for x in (a["beside"], a["note"]))
         )
     out += ["", f"## 一个月内的大变化（|Δ| ≥ {CHANGE_Z:.0f}σ）", ""]
     out += [f"- {c}" for c in rep.changes] or ["- 无"]
     out += ["", "## 有预注册证据的读数（和上面的描述分开）", ""]
     out += [f"- {e}" for e in rep.evidence] or ["- 无"]
+    if rep.watch:
+        out += ["", macro_watch.render(rep.watch, compact=True, preview=True)]
+    if rep.flows:
+        out += ["", market_flows.render(rep.flows, compact=True)]
     out += ["", "## 分解", ""]
     for d in rep.decompositions:
         out += [f"### {d.title}", ""]
@@ -514,6 +605,8 @@ def to_markdown(rep: Report) -> str:
             f"{r.episodes if r.episodes is not None else '—'} | {ch} | {'、'.join(notes)} |"
         )
     out += ["", "## 数据", ""]
+    if fr.get("failed"):
+        out.append("- 本次未能刷新，沿用旧值：" + "，".join(fr["failed"]))
     if fr["stale"]:
         out.append("- 陈旧输入（最后观测）：" + "，".join(f"{k} {v}" for k, v in fr["stale"].items()))
     if fr["missing"]:
@@ -561,6 +654,7 @@ def to_dict(rep: Report) -> dict[str, Any]:
         }
     return _clean({
         "version": VERSION, "asof": rep.asof, "regions": rep.regions, "sentence": rep.sentence,
+        "recent": rep.recent,
         "pillars": [vars(p) for p in rep.pillars], "panels": [vars(c) for c in rep.panels],
         "checks": rep.checks, "alerts": rep.alerts, "extremes": rep.extremes,
         "extreme_ids": rep.extreme_ids,
@@ -753,14 +847,15 @@ def fetch(regions: Sequence[str], root: Path = pit.DATA, *, flows: bool = False)
         pairs.extend((r.source, r.series) for r in watch_inputs.INPUTS)
     planned, unknown = macro.plan(pairs)
     results = macro.run_plan(root / "macro", planned)
+    errors = dict.fromkeys(unknown, "input unavailable")
     if flows:
         from finqc.ingest import etf
 
-        unknown.extend(etf.update_cn(root / "macro", instruments.fund_symbols()))
-        unknown.extend(china_macro.refresh_due(root))
-    for key in unknown:
+        errors |= etf.update_cn(root / "macro", instruments.fund_symbols())
+        errors |= dict.fromkeys(china_macro.refresh_due(root), "input unavailable")
+    for key, error in errors.items():
         source, _, series = key.partition("/")
-        results.append({"ok": False, "source": source, "series": series, "error": "input unavailable"})
+        results.append({"ok": False, "source": source, "series": series, "error": error})
     return results
 
 
@@ -778,6 +873,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         regions = list(normalize_regions(args.regions))
+        if pd.Timestamp(args.asof) > pd.Timestamp(today):
+            raise ValueError("--asof is in the future")
     except ValueError as error:
         parser.error(str(error))
     bad = []
@@ -788,9 +885,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         for r in bad:
             print(f"  {r['source']}/{r['series']}: {r['error'][:120]}")
     rep = build(args.asof, regions, args.root)
+    used = {f"{i.source}/{i.series}" for r in regions for i in region(r).inputs}
+    rep.freshness["failed"] = [k for r in bad if (k := f"{r['source']}/{r['series']}") in used]
     if args.flows:
         end = datetime.fromisoformat(rep.asof + "T23:59:59.999999").replace(tzinfo=LOCAL)
-        failed = tuple(f"{r['source']}/{r['series']}".rstrip("/") for r in bad)
+        failed = {f"{r['source']}/{r['series']}".rstrip("/"): r["error"] for r in bad}
         cutoff = min(end, datetime.now(LOCAL))
         rep.flows = market_flows.build(cutoff, args.root, failed=failed)
         rep.watch = macro_watch.build(cutoff, args.root, failed=failed)
