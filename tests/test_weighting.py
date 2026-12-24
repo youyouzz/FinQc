@@ -423,9 +423,7 @@ def test_us_combined_and_model_keys_are_unchanged() -> None:
         ("reversal", 0.0, -1),
     ]
     existing = {
-        "price", "combined", "f1_ic", "combined_f1", "f1_only", "f2_ic", "combined_f2_rm",
-        "combined_f2_rm_add", "combined_f2_iv", "combined_f2_iv1y", "combined_f2", "f3_ic",
-        "combined_f3", "f3_only",
+        "price", "combined", "f1_ic", "combined_f1", "f1_only",
     }  # fmt: skip
     assert not set(WEIGHTED_MODELS) & set(MODELS)
     assert not set(WEIGHTED_MODELS) & existing

@@ -1,7 +1,7 @@
 """Multi-factor stock selection: as-of market caps and adjusted closes -> target weights.
 
 Pure functions with no engine dependency. At each monthly rebalance: take the largest stocks by
-market cap, compute the price factors from the trailing closes they need (`finqc.features.stock`),
+market cap, compute the price factors from the trailing closes (`finqc.features.stock`),
 add the fundamental factors known at the decision (`finqc.features.fundamentals`, computed by the
 caller), combine them into one cross-sectional score (`finqc.models.combine`), and hold the top
 names equally weighted. A stock without a close today is never scored.
@@ -30,9 +30,7 @@ class MultiFactorParams:
         0  # Skip the largest N first (500: ranks 501 to 500 + universe_size).
     )
     model: Composite = field(default=US_PRICE)
-    # Closes per stock handed to the factors; 0 (the default): what the model's price factors
-    # need (`stock.window_for`), 253 for one-year factors and 5041 with seasonal ones.
-    window: int = 0
+    window: int = stock.WINDOW  # Closes per stock handed to the factors.
 
     def __post_init__(self) -> None:
         if not 0 < self.holdings <= self.universe_size:
@@ -46,14 +44,8 @@ class MultiFactorParams:
         )
         if unknown:
             raise ValueError(f"unknown stock factors: {sorted(unknown)}")
-        if self.window < 0:
-            raise ValueError("window must be nonnegative")
-        if self.window == 0:
-            object.__setattr__(self, "window", stock.window_for(self.price_factors))
-
-    @property
-    def price_factors(self) -> tuple[str, ...]:
-        return tuple(f for f in self.model.factors if f in stock.FACTORS)
+        if self.window < 1:
+            raise ValueError("window must be positive")
 
     @property
     def fundamental_factors(self) -> tuple[str, ...]:

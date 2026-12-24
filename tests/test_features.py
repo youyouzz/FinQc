@@ -113,35 +113,6 @@ CASES: dict[str, Callable[[pd.Series, pd.Series], pd.Series]] = {
     "volatility": lambda s, _: stock.volatility(s, 30, 20),
     "high_proximity": lambda s, _: stock.high_proximity(s, 30, 20),
     "max_return": lambda s, _: stock.max_return(s, 10, 7),
-    # Cross-sectional factors: the stock and the other series as a two-stock panel.
-    "resid_momentum": lambda s, b: stock.resid_momentum(
-        pd.DataFrame({"s": s, "b": b}), 40, 5, 30, 25, min_stocks=1
-    )["s"],
-    "resid_momentum_raw": lambda s, b: stock.resid_momentum_raw(
-        pd.DataFrame({"s": s, "b": b}), 40, 5, 30, 25, min_stocks=1
-    )["s"],
-    "market_beta": lambda s, b: stock.market_beta(
-        pd.DataFrame({"s": s, "b": b}), 40, 30, min_stocks=1
-    )["s"],
-    "idio_vol": lambda s, b: stock.idio_vol(
-        pd.DataFrame({"s": s, "b": b}), 10, 7, min_stocks=1
-    )["s"],
-    "idio_vol_1y": lambda s, b: stock.idio_vol_1y(
-        pd.DataFrame({"s": s, "b": b}), 40, 30, min_stocks=1
-    )["s"],
-    # Seasonal factors with 30-session "years" and 3-session "months": values from row 90.
-    "seasonal_same_month": lambda s, _: stock.seasonal_same_month(
-        s, years=6, month=3, year=30, min_years=3
-    ),
-    "seasonal_same_month_ex1": lambda s, _: stock.seasonal_same_month_ex1(
-        s, years=6, month=3, year=30, min_years=3
-    ),
-    "seasonal_other_month": lambda s, _: stock.seasonal_other_month(
-        s, years=6, month=3, year=30, min_years=3
-    ),
-    "seasonal_diff": lambda s, _: stock.seasonal_diff(
-        s, years=6, month=3, year=30, min_years=3
-    ),
 }
 
 

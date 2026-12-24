@@ -17,12 +17,7 @@ from finqc.features import fundamentals, macro, market, price, stock
 class FeatureSpec:
     id: str
     version: str
-    scope: Literal[
-        "market",
-        "instrument",
-        "cross_section",
-        "fundamental",
-    ]
+    scope: Literal["market", "instrument", "fundamental"]
     fn: Callable[..., Any]
     description: str
 
@@ -133,73 +128,6 @@ _SPECS: tuple[FeatureSpec, ...] = (
         "instrument",
         stock.max_return,
         "largest daily return over 21 sessions",
-    ),
-    # F2: regressions on the panel's equal-weighted market return, so they depend on the universe
-    # (`stock.CROSS_SECTIONAL`); `docs/factor-loop/families/F2-残差动量和特质波动.md`.
-    FeatureSpec(
-        "resid_momentum",
-        "1",
-        "cross_section",
-        stock.resid_momentum,
-        "mean / sd of r - beta*m over sessions 21..251 back x sqrt(231); beta on 252 sessions",
-    ),
-    FeatureSpec(
-        "resid_momentum_raw",
-        "1",
-        "cross_section",
-        stock.resid_momentum_raw,
-        "mean of r - beta*m over sessions 21..251 back x 231 (unscaled residual momentum)",
-    ),
-    FeatureSpec(
-        "market_beta",
-        "1",
-        "cross_section",
-        stock.market_beta,
-        "slope of daily returns on the equal-weighted panel return over 252 sessions",
-    ),
-    FeatureSpec(
-        "idio_vol",
-        "1",
-        "cross_section",
-        stock.idio_vol,
-        "annualized residual sd of a 21-session market regression",
-    ),
-    FeatureSpec(
-        "idio_vol_1y",
-        "1",
-        "cross_section",
-        stock.idio_vol_1y,
-        "annualized residual sd of the 252-session market regression",
-    ),
-    # F3: a stock's own returns in the same stretch of past years, 252 * k sessions back, k <= 20,
-    # at least 3 years; `docs/factor-loop/families/F3-季节性.md`.
-    FeatureSpec(
-        "seasonal_same_month",
-        "1",
-        "instrument",
-        stock.seasonal_same_month,
-        "mean log return over sessions 252k..252k-21 back, k = 1..20, at least 3 years",
-    ),
-    FeatureSpec(
-        "seasonal_same_month_ex1",
-        "1",
-        "instrument",
-        stock.seasonal_same_month_ex1,
-        "seasonal_same_month over k = 2..20 (without the year inside momentum), at least 3",
-    ),
-    FeatureSpec(
-        "seasonal_other_month",
-        "1",
-        "instrument",
-        stock.seasonal_other_month,
-        "mean monthly log return over sessions 252k-21..252(k-1) back, k = 2..20, at least 3",
-    ),
-    FeatureSpec(
-        "seasonal_diff",
-        "1",
-        "instrument",
-        stock.seasonal_diff,
-        "mean of same-month minus other-month log return over k = 2..20, at least 3 years",
     ),
 )
 

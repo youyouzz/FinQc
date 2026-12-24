@@ -82,9 +82,7 @@ def cross_section(
     """Direction-adjusted factors, composite and forward return per stock at one rebalance."""
     day = snapshot.day(session)
     universe = select_universe(day.scores(MARKET_CAP), universe_size)
-    # Closes per stock as `MultiFactorParams.window` decides them (253, or 5041 if seasonal).
-    limit = stock.window_for(model.factors)
-    closes = {s: day.closes(s, adjusted=True, limit=limit) for s in universe}
+    closes = {s: day.closes(s, adjusted=True, limit=stock.WINDOW) for s in universe}
     caps = day.scores(MARKET_CAP)
     fundamental = fundamental_values(table, session, {s: caps[s] for s in universe})
     values = factor_values(closes, model.factors, fundamental)
