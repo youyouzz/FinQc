@@ -76,7 +76,7 @@ def test_map_inputs_take_the_revision_rule_from_the_catalog() -> None:
         "USDCNY", "EURUSD", "GBPUSD", "CGB2", "CGB10", "UST10_MATCHED",
         "SOUTHBOUND", "CN_MARGIN", "HIBOR_1M", "ECB_DFR", "JP_CALL", "UK_BANK_RATE",
     }
-    assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@5"
+    assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@6"
 
 
 def test_pink_sheet_columns_share_one_release() -> None:
@@ -120,7 +120,7 @@ def test_display_units_that_switch_monitor_logic_are_unchanged() -> None:
     # "倍" turns on the valuation percentile in macro_panel.
     assert {s.code for s in MONITOR if s.unit == "倍"} == {"csi300_pe_ttm", "ie_data"}
     assert {s.unit for s in monitor.MONTHLY if s.yoy} == {"%"}
-    assert monitor.VERSION == "monitor@4"
+    assert monitor.VERSION == "monitor@5"
 
 
 def test_a_reading_is_not_stale_before_the_next_one_is_due() -> None:

@@ -1,4 +1,4 @@
-"""Raw macro series shared by several panels (macro_inputs@5).
+"""Raw macro series shared by several panels (macro_inputs@6).
 
 One definition per stored column: `data/macro/<source>/<series>/` column `column`, its
 publication rule, the unit of the stored value and whether the source revises published values.
@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 from finqc.features import pit
 
-VERSION = "macro_inputs@5"
+VERSION = "macro_inputs@6"
 R = pit.Release
 D0 = R("D", 0)
 D1 = R("D", 1)  # daily market series posted the next morning
@@ -85,7 +85,7 @@ UST10 = fred("DGS10", D1, revised=False)
 TIPS10 = fred("DFII10", D1, revised=False)
 
 HY_OAS = fred("BAMLH0A0HYM2", D1)
-US_M2 = fred("M2SL", R("M", 30), "十亿美元")
+US_M2 = fred("M2SL", R("M", 22), "十亿美元")  # H.6, fourth Tuesday
 US_DEBT_GDP = fred("GFDEGDQ188S", R("Q", 60))
 US_NET_LENDING = fred("AD01RC1Q027SBEA", R("Q", 60), "十亿美元/年")
 US_INTEREST = fred("A091RC1Q027SBEA", R("Q", 60), "十亿美元/年")

@@ -1,4 +1,4 @@
-"""Forward-only observation panels for long-horizon research (monitor@4).
+"""Forward-only observation panels for long-horizon research (monitor@5).
 
 Series shared with other panels come from `finqc.features.macro_inputs`.
 """
@@ -22,7 +22,7 @@ from finqc.features.basic_stats import (
     relative_change,
 )
 
-VERSION = "monitor@4"
+VERSION = "monitor@5"
 R = pit.Release
 DAY = mi.D1
 H10 = mi.H10
@@ -98,8 +98,8 @@ MONTHLY = (
     Series.of(mi.US_CPI, "美国 CPI 同比", yoy=True),
     Series("美国失业率", "UNRATE", R("M", 7)),
     Series.of(mi.US_PAYROLLS, "美国非农就业同比", yoy=True),
-    Series("美国实际可支配收入同比", "DSPIC96", R("M", 31), yoy=True),
-    Series("美国实际消费同比", "PCEC96", R("M", 31), yoy=True),
+    Series("美国实际可支配收入同比", "DSPIC96", R("M", 22), yoy=True),
+    Series("美国实际消费同比", "PCEC96", R("M", 22), yoy=True),
     Series.of(mi.US_M2, "美国 M2 同比", yoy=True),
     Series("非农企业劳动份额", "PRS85006173", QUARTER, "2017=100"),
     Series("非农企业每小时产出同比", "OPHNFB", QUARTER, yoy=True),

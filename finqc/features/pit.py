@@ -51,6 +51,7 @@ Market = Literal["us", "cn"]
 DATA = Path("data")
 LAGS: dict[str, int] = {"fred": 1, "csindex": 1, "eastmoney": 1}
 VINTAGE_FORMAT = "%Y%m%dT%H%M%SZ"
+SHANGHAI = ZoneInfo("Asia/Shanghai")  # as-of days and publication days are Shanghai days
 MEMORY_LIMIT = (
     "2GB"  # Reads here touch one or two columns of one symbol; keep DuckDB small.
 )
@@ -320,7 +321,7 @@ def macro_known(
     the latest vintage is then read whatever its fetch time, still cut at `asof` by publication
     day, because a later fetch only adds observations.
 
-    Reads the latest vintage fetched on or before `asof` (end of that day, UTC). When no vintage
+    Reads the latest vintage fetched on or before `asof` (end of that day, Shanghai). When no vintage
     is that old, the earliest vintage is used and `attrs["hindsight"]` is True: the values are
     then today's revised history, not what was published at the time. Observations published
     after `asof` are dropped. The result is indexed by observation date; `attrs["published"]`
@@ -332,8 +333,7 @@ def macro_known(
         raise FileNotFoundError(f"no vintages under {folder}")
     hindsight = False
     if asof is not None and revised:
-        cutoff = (pd.Timestamp(asof) + pd.Timedelta(days=1)).to_pydatetime()  # type: ignore[arg-type]
-        cutoff = cutoff.replace(tzinfo=UTC)
+        cutoff = (pd.Timestamp(asof) + pd.Timedelta(days=1)).tz_localize(SHANGHAI)  # type: ignore[arg-type]
         eligible = [v for v in vintages if v[0] < cutoff]
         if eligible:
             vintages = eligible
@@ -689,7 +689,8 @@ def released_frame(
         raise ValueError(f"{source}/{series} repeats an observation date")
     frame.index = index
     days = published(index, release)
-    result = frame[days <= pd.Timestamp(cutoff.date())].sort_index()
+    today = pd.Timestamp(cutoff.astimezone(SHANGHAI).date())
+    result = frame[days <= today].sort_index()
     result.attrs["vintage"] = versions[-1][1].name
     result.attrs["fetched_at"] = versions[-1][0].isoformat()
     return result
