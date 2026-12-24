@@ -15,11 +15,11 @@ from . import nbs
 URL = nbs.URL
 _FIELDS = {
     "exports": ("出口额", "亿元"),
-    "exports_yoy": ("出口同比", "%"),
+    "exports_yoy": ("人民币计价出口同比", "%"),
     "imports": ("进口额", "亿元"),
-    "imports_yoy": ("进口同比", "%"),
+    "imports_yoy": ("人民币计价进口同比", "%"),
     "trade_total": ("进出口总额", "亿元"),
-    "trade_total_yoy": ("进出口总额同比", "%"),
+    "trade_total_yoy": ("人民币计价进出口总额同比", "%"),
     "trade_balance": ("贸易差额", "亿元"),
 }
 FEEDS: dict[str, dict[str, Any]] = {

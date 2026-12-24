@@ -324,7 +324,7 @@ def test_cross_feed_uses_latest_common_period() -> None:
     # mof_fiscal latest 2026-10, nbs_month latest 2026-11 → compare 2026-10.
     assert "2026-10 累计税收按两期原值计算同比 +2.0%，同期社零名义同比 +3.0%" in text
     assert (
-        "2026-10 商品房销售额累计同比 -5.0%，土地出让收入累计同比 -20.0%。地产回款与地方卖地收入同时承压"
+        "2026-10 商品房销售额累计同比 -5.0%，土地出让收入累计同比 -20.0%。商品房销售额与土地出让收入同时下降"
         in text
     )
     # customs 2026-11 & flows 2026-11.

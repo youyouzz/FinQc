@@ -14,8 +14,9 @@ import pandas as pd
 from finqc.features import instruments, monitor, pit
 from finqc.features import macro_inputs as mi
 
-VERSION = "market_flows@1"
+VERSION = "market_flows@2"
 WINDOWS = (5, 20)
+YEAR = 252  # sessions
 CURRENCY = {"cn": "CNY", "us": "USD", "hk": "HKD"}
 BRK = "BRK-B.US"
 
@@ -82,6 +83,22 @@ def group_window(frames: dict[str, pd.DataFrame], dates: pd.DatetimeIndex) -> di
     return result
 
 
+def _from_high(closes: pd.Series) -> float | None:
+    """Last close against the highest of the last 252. None for a shorter history."""
+    window = closes.iloc[-YEAR:]
+    return float(window.iloc[-1] / window.max() - 1) if len(window) == YEAR else None
+
+
+def _us_from_high(when: datetime, root: Path) -> dict[str, float | None]:
+    """`prices_panel` measures its drawdown from the whole stored history instead."""
+    symbols = sorted(s for s in instruments.fund_symbols() | {BRK} if s.endswith(".US"))
+    try:
+        frame = pit.watch_prices("us", symbols, when, root=root)
+    except FileNotFoundError:
+        return {}
+    return {str(s): _from_high(g.adjusted) for s, g in frame.groupby("symbol")}
+
+
 def _calendar(market: pit.Market, root: Path) -> pd.DatetimeIndex:
     try:
         return pit.sessions(market, root=root)
@@ -125,6 +142,7 @@ def _quote(
             if len(values) > n and values.iloc[-n - 1] > 0:
                 quote[key] = float(values.iloc[-1] / values.iloc[-n - 1] - 1)
                 quote[key + "_start"] = str(values.index[-n - 1].date())
+        quote["from_high"] = _from_high(values)
     else:
         available = [s for s in group["symbols"] if prices.get(s, {}).get("day")]
         if not available:
@@ -132,7 +150,7 @@ def _quote(
         symbol = max(available, key=lambda s: prices[s]["day"])
         q = prices[symbol]
         quote = {"source": symbol, "day": q["day"], "vintage": q.get("clean")}
-        for k in ("week", "week_start", "twenty", "twenty_start"):
+        for k in ("week", "week_start", "twenty", "twenty_start", "from_high"):
             if k in q:
                 quote[k] = q[k]
     market = instruments.security_market(group["symbols"][0])
@@ -188,6 +206,8 @@ def _funds(
             "refresh_failed": refresh_failed,
             "status": "ok",
         }
+        if df.nav.notna().any():
+            info["nav_day"] = str(df.index[df.nav.notna()][-1].date())
         if _stale(day, closed, calendar):
             info["status"] = "stale"
         elif df.index[-1] not in calendar:
@@ -290,6 +310,8 @@ def panel(
             root,
             financials=False,
         )
+    highs = _us_from_high(when, root)
+    prices = {s: dict(q, from_high=highs.get(s)) for s, q in prices.items()}
     calendars = {"us": _calendar("us", root), "cn": _calendar("cn", root)}
     errors = set(failed)
     rows = {}
@@ -346,7 +368,7 @@ CHANNELS = {
     "沪深融资余额": mi.CN_MARGIN,
     "美国商业银行存款余额": mi.fred("DPSACBW027SBOG", R("W", 10), "十亿美元"),
     "其中大额定存": mi.fred("LTDACBW027SBOG", R("W", 10), "十亿美元"),
-    "美国零售货基月均余额": mi.fred("RMFNS", R("M", 30), "十亿美元"),
+    "美国零售货基月均余额": mi.fred("RMFNS", R("M", 22), "十亿美元"),
     "美国货基月末投资": mi.Raw("ofr_mmf", "holdings", R("M", 20), "total", "美元"),
     "美国券商客户应收（含融资）": mi.fred("BOGZ1FL663067003Q", R("Q", 80), "百万美元"),
     "外资净买美国长期证券": mi.Raw(
@@ -391,13 +413,25 @@ def _channels() -> dict[str, mi.Raw]:
         actor = "管理基金" if source == "cftc_disagg" else "杠杆基金"
         for code, name in contracts.items():
             specs[name + " " + actor + "净多仓"] = mi.Raw(
-                source, code, R("W", 4), "net", "手"
+                source, code, R("W", 0), "net", "手"
             )
     return specs
 
 
 def channel_inputs() -> list[tuple[str, str]]:
     return list(dict.fromkeys((r.source, r.series) for r in _channels().values()))
+
+
+def _daily_window(series: pd.Series, n: int, *, flow: bool) -> dict:
+    """The sum of the last n daily flows, or the change of a balance over n sessions."""
+    if flow:
+        part = series.iloc[-n:]
+        return {"start": str(part.index[0].date()), "sum": float(part.sum())}
+    base = series.iloc[-n - 1]
+    return {
+        "start": str(series.index[-n - 1].date()),
+        "change": float(series.iloc[-1] / base - 1),
+    }
 
 
 def channels(when: datetime, root: Path, failed: set[str]) -> dict:
@@ -417,6 +451,7 @@ def channels(when: datetime, root: Path, failed: set[str]) -> dict:
                 if source in CONTRACTS:
                     prefix = "mm" if source == "cftc_disagg" else "lev"
                     df["net"] = df[prefix + "_long"] - df[prefix + "_short"]
+                    df["oi_share"] = df["net"] / df["oi"]
             except (FileNotFoundError, KeyError):
                 df = pd.DataFrame()
             frames[key] = df
@@ -435,4 +470,15 @@ def channels(when: datetime, root: Path, failed: set[str]) -> dict:
             row.update(
                 prior=float(series.iloc[-2]), prior_day=str(series.index[-2].date())
             )
+        if source in CONTRACTS:
+            shares = df.oi_share[series.index]
+            row["oi_share"] = float(shares.iloc[-1])
+            if len(series) > 1:
+                row["prior_oi_share"] = float(shares.iloc[-2])
+        if rule.period == "D":
+            row["windows"] = {
+                str(n): _daily_window(series, n, flow=raw == mi.SOUTHBOUND)
+                for n in WINDOWS
+                if len(series) > n
+            }
     return result

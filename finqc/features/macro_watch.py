@@ -15,7 +15,7 @@ from finqc.features import pit
 from finqc.features.basic_stats import percent_change
 from finqc.ingest.china import FEEDS, storage
 
-VERSION = "macro-watch@2"
+VERSION = "macro-watch@3"
 FX, MONEY, RATES = "topic:cn_forex", "topic:cn_money", "topic:global_rates"
 FISCAL, TAX, DEBT = "topic:cn_fiscal", "topic:cn_tax", "topic:cn_debt"
 US_FISCAL = "topic:us_fiscal"
@@ -75,6 +75,18 @@ FIELDS = {
     ),
     "nbs_quarter": ("gdp_yoy", "income", "income_median", "consumption"),
     "customs_trade": ("exports_yoy", "imports_yoy", "trade_balance", "trade_balance_ytd"),
+}
+
+# Year-to-date rows also shown for the latest month alone, and the cumulative amount behind
+# each. Single taxes stay out: their collection dates move between months.
+SINGLE_MONTHS = {
+    "cn:mof_fiscal.fiscal_revenue": "fiscal_revenue",
+    "cn:mof_fiscal.fiscal_spending": "fiscal_spending",
+    "cn:mof_fiscal.tax_revenue": "tax_revenue",
+    "cn:mof_fiscal.land_revenue": "land_revenue",
+    "cn:pbc_money.household_loans_ytd": "household_loans_ytd",
+    "cn:nbs_month.investment_yoy": "investment",
+    "cn:nbs_month.home_sales_yoy": "home_sales",
 }
 
 
@@ -293,6 +305,51 @@ def _base(row: dict, record: dict, value: float) -> None:
     row["base"]["value"] = value
 
 
+def _year_ago(period: str) -> str:
+    return str(int(period[:4]) - 1) + period[4:]
+
+
+def _single(
+    records: dict, period: str, amount: str, rate: str | None
+) -> tuple[float, float] | None:
+    """One month's amount this year and last, from consecutive year-to-date totals.
+
+    January and February are published together. NBS growth is on a comparable basis that
+    the stored totals lack, so `rate` backs last year's totals out of the published growth."""
+    if period[5:] in ("01", "02"):
+        return None
+    pairs = []
+    for p in (period, _previous(period, "M")):
+        values = records.get(p, {}).get("values", {})
+        total = values.get(amount)
+        if rate is None:
+            base = records.get(_year_ago(p), {}).get("values", {}).get(amount)
+        else:
+            growth = values.get(rate)
+            base = growth if None in (total, growth) else total / (1 + growth / 100)
+        if total is None or base is None:
+            return None
+        pairs.append((total, base))
+    (total, base), (total_before, base_before) = pairs
+    return total - total_before, base - base_before
+
+
+def _latest_month(records: dict, period: str, key: str, unit: str) -> dict:
+    """The newest month and the one before it, since one month alone is noisy."""
+    rate = key.rpartition(".")[2] if unit == "%" else None
+    result: dict[str, Any] = {}
+    for name, p in (("value", period), ("prior", _previous(period, "M"))):
+        pair = _single(records, p, SINGLE_MONTHS[key], rate)
+        if pair is None:
+            break
+        # Net new loans can be negative, which leaves no growth rate.
+        if key == "cn:pbc_money.household_loans_ytd":
+            result.update({name: pair[0], name + "_year": pair[1], "unit": unit})
+        elif (change := percent_change(*pair)) is not None:
+            result.update({name: change, "unit": "%"})
+    return dict(result, estimated=rate is not None) if "value" in result else {}
+
+
 def _official(data: dict, when: datetime, rows: dict) -> None:
     for feed, fields in FIELDS.items():
         records = data.get(feed, {})
@@ -305,7 +362,7 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
         if period and freq != "D":
             previous = _previous(period, freq)
             prior = records.get(previous, {}).get("values", {})
-            annual = str(int(period[:4]) - 1) + period[4:]
+            annual = _year_ago(period)
             year = records.get(annual, {}).get("values", {})
         for field in fields:
             key = f"cn:{feed}.{field}"
@@ -318,6 +375,12 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
                 continue
             value = latest[field]
             row["value"] = value
+            if (
+                period
+                and key in SINGLE_MONTHS
+                and (single := _latest_month(records, period, key, unit))
+            ):
+                row["single"] = single
             if freq == "D":
                 quotes = {
                     pd.Timestamp(p): r["values"][field]

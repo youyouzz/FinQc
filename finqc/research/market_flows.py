@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import defaultdict
+from collections.abc import Callable, Collection, Mapping
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from finqc.features import instruments, pit
@@ -28,6 +31,26 @@ STATUS = {
 MIN_TURN = 0.005
 INTENSITY_MOVE = 0.02
 ISSUER_FUNDS = frozenset(us_etf.SYMBOLS)
+ONE_DAY = 0.8  # share of the 20-day net amount
+UNITS = {
+    "十亿美元": (10, "亿美元"),
+    "百万美元": (0.01, "亿美元"),
+    "美元": (1e-8, "亿美元"),
+    "百万港元": (0.01, "亿港元"),
+    "元": (1e-8, "亿元"),
+    "吨": (1, "吨"),
+}
+# (channels in one row, whether they are flows). Balances show their change instead.
+CHANNEL_ROWS = (
+    (("南向当日净买入",), True),
+    (("沪深融资余额",), False),
+    (("美国商业银行存款余额", "其中大额定存"), False),
+    (("美国货基月末投资",), False),
+    (("外资净买美国长期证券", "其中美国国债", "其中美国股票"), True),
+    (("外资持有美国短债的变化",), True),
+    (("美国居民净买海外长期证券",), True),
+    (("英格兰银行黄金托管量",), False),
+)
 
 
 def inputs(selection: str = "all") -> list[tuple[str, str]]:
@@ -47,15 +70,15 @@ def inputs(selection: str = "all") -> list[tuple[str, str]]:
     return pairs
 
 
-def refresh(root: Path, selection: str) -> list[str]:
-    planned, failed = macro.plan(inputs(selection))
-    failed.extend(
-        f"{r['source']}/{r['series']}"
-        for r in macro.run_plan(root / "macro", planned)
-        if not r["ok"]
-    )
+def refresh(root: Path, selection: str) -> dict[str, str]:
+    """Why each ``source/series`` was not refreshed."""
+    planned, unknown = macro.plan(inputs(selection))
+    failed = dict.fromkeys(unknown, "no registered source")
+    for r in macro.run_plan(root / "macro", planned):
+        if not r["ok"]:
+            failed[f"{r['source']}/{r['series']}"] = r["error"]
     if selection in ("all", "cn"):
-        failed.extend(etf.update_cn(root / "macro", instruments.fund_symbols()))
+        failed |= etf.update_cn(root / "macro", instruments.fund_symbols())
     return failed
 
 
@@ -82,9 +105,10 @@ def build(
     *,
     prices: dict | None = None,
     previous: dict | None = None,
-    failed: tuple[str, ...] = (),
+    failed: Collection[str] = (),
 ) -> dict:
-    packet = flows.panel(when, root, prices=prices, failed=failed)
+    """`failed` lists ``source/series`` keys, or maps them to the reasons."""
+    packet = flows.panel(when, root, prices=prices, failed=tuple(failed))
     changes = {}
     prior = (previous or {}).get("groups", {})
     for key, row in packet["groups"].items():
@@ -104,6 +128,8 @@ def build(
         if reason := _change(prior.get(key, {}).get("20", {}), row.get("20", {})):
             changes[key] = reason
     packet.update(changes=changes, failed=list(failed))
+    if isinstance(failed, Mapping):
+        packet["failed_reasons"] = dict(failed)
     return packet
 
 
@@ -118,35 +144,204 @@ def covered_benchmarks(packet: dict) -> list[str]:
 
 
 def _pct(v: float | None) -> str:
-    return "—" if v is None else f"{v:+.2%}"
+    return "—" if v is None else f"{v:+.1%}"
 
 
 def _money(row: dict, key: str = "net") -> str:
-    return f"{row[key] / 1e8:+,.2f}" if key in row else "—"
+    return f"{row[key] / 1e8:+,.1f}" if key in row else "—"
+
+
+def _usual(days: list[str]) -> str:
+    return max(sorted(set(days)), key=days.count, default="—")
+
+
+def _dated(day: str | None, usual: str) -> str:
+    return "" if day in (None, usual) else f"（{day[5:]}）"
+
+
+def _failures(packet: dict) -> str:
+    """One sentence on the inputs of this panel that kept their older values."""
+    reasons = packet.get("failed_reasons", {})
+    used = {f"{source}/{series}" for source, series in inputs()}
+    nav_days = {
+        symbol: item.get("nav_day")
+        for row in packet["groups"].values()
+        for symbol, item in row.get("sources", {}).items()
+    }
+    failed: dict[tuple, list[str]] = defaultdict(list)
+    for key in packet["failed"]:
+        kind, _, name = key.partition("/")
+        why = " ".join(reasons.get(key, "").split())[:100]
+        if kind in ("etf", "nav"):
+            failed[kind, nav_days.get(name) if kind == "nav" else None, why].append(
+                name
+            )
+        elif key in used:
+            failed["", None, why].append(key)
+    parts = []
+    for (kind, day, why), names in failed.items():
+        text = "、".join(names) + {"etf": " 份额", "nav": " 净值"}.get(kind, "")
+        if day:
+            text = f"{len(names)} 只 ETF 净值停在 {day}，之后的份额变化未计入"
+        parts.append(text + (f"（{why}）" if why else ""))
+    return "未更新：" + "；".join(parts) + "。" if parts else ""
+
+
+def _state(row: dict, symbol: str) -> str:
+    item = row.get("20", {}).get("products", {}).get(symbol, {})
+    flag = item.get("status", row["sources"][symbol]["status"])
+    return STATUS.get(flag, "可用" if item else "窗口不完整")
+
+
+def _returns(quote: dict, usual: str) -> tuple[str, str, str]:
+    """5 and 20 day returns and the distance from the 252-day high."""
+    twenty = _pct(quote["twenty"]) if "twenty" in quote else STATUS[quote["status"]]
+    return (
+        _pct(quote.get("week")),
+        twenty + _dated(quote.get("day"), usual),
+        _pct(quote.get("from_high")),
+    )
+
+
+def _group_line(row: dict, products: list[str], price_day: str, cash_day: str) -> str:
+    five, full = row.get("5", {}), row.get("20", {})
+    net, largest = "、".join(sorted({_state(row, s) for s in products})), "—"
+    if "net" in full:
+        day = full["net"] - full["excluding_largest"]
+        star = "＊" if abs(day) >= ONE_DAY * abs(full["net"]) else ""
+        net = _money(full) + star + _dated(full["end"], cash_day)
+        largest = f"{full['largest_day'][5:]} {day / 1e8:+,.1f}"
+    counts = [
+        f"{len(w.get('members', []))}/{len(row['expected'])}" for w in (five, full)
+    ]
+    cells = [
+        row["name"],
+        *_returns(row["quote"], price_day),
+        _money(five),
+        net,
+        _pct(full.get("intensity")),
+        largest,
+        " · ".join(dict.fromkeys(counts)),
+    ]
+    return f"|{'|'.join(cells)}|"
+
+
+def _reading(item: dict, flow: bool) -> str:
+    if "value" not in item:
+        return STATUS[item["status"]]
+    scale = UNITS[item["unit"]][0]
+    windows = item.get("windows", {})
+    if flow:
+        text = f"{item['value'] * scale:+,.1f}"
+        more = [f"{n} 日合计 {w['sum'] * scale:+,.1f}" for n, w in windows.items()]
+        if not windows and "prior" in item:
+            more = [f"前期 {item['prior'] * scale:+,.1f}"]
+    else:
+        text = f"{item['value'] * scale:,.0f}"
+        more = [f"{n} 日 {w['change']:+.1%}" for n, w in windows.items()]
+        if not windows and "prior" in item:
+            more = [f"较前期 {item['value'] / item['prior'] - 1:+.1%}"]
+    return text + (f"（{'，'.join(more)}）" if more else "")
+
+
+def _position(item: dict) -> str:
+    if "value" not in item:
+        return STATUS[item["status"]]
+    if "oi_share" not in item:
+        return f"{item['value']:+,.0f}"
+    prior = (
+        f"（前期 {item['prior_oi_share']:+.1%}）" if "prior_oi_share" in item else ""
+    )
+    return f"{item['oi_share']:+.1%}{prior}"
+
+
+def _channel_lines(channels: dict) -> list[str]:
+    lines = ["|渠道|观察期|读数|", "|---|---|---|"]
+
+    def add(title: str, items: dict[str, dict], read: Callable, width: int = 10):
+        day = next(iter(items.values())).get("day", "—")
+        text = "；".join(
+            f"{name} {read(item)}{_dated(item.get('day'), day)}".lstrip()
+            for name, item in items.items()
+        )
+        lines.append(f"|{title}|{day[:width]}|{text}|")
+
+    for labels, flow in CHANNEL_ROWS:
+        first = labels[0]
+        add(
+            f"{first}（{UNITS[channels[first]['unit']][1]}）",
+            {"" if label == first else label: channels[label] for label in labels},
+            partial(_reading, flow=flow),
+            7 if flows.CHANNELS[first].release.period == "M" else 10,
+        )
+    futures: dict[str, dict[str, dict]] = defaultdict(dict)
+    for item in channels.values():
+        source, _, code = item["source"].partition("/")
+        if source not in flows.CONTRACTS:
+            continue
+        title = "商品期货管理基金净多仓"
+        if source == "cftc_tff":
+            title = "股指期货杠杆基金净多仓，季月合约到期前后不可直接比"
+            if code.startswith("ust"):
+                title = "美债期货杠杆基金净多仓，含期现基差交易，不含 Ultra 合约"
+        futures[title][flows.CONTRACTS[source][code]] = item
+    for title, items in futures.items():
+        # Snapshots before market_flows@2 hold the number of contracts only.
+        shares = any("oi_share" in item for item in items.values())
+        add(f"{title}（{'占持仓量' if shares else '手'}）", items, _position)
+    return lines
+
+
+def _product_lines(rows: dict) -> list[str]:
+    details, others = [], []
+    for row in rows.values():
+        full = row.get("20", {})
+        group = row["name"] + " " + row["currency"]
+        for symbol, other in row.get("other_quotes", {}).items():
+            others.append(
+                f"|{group}|{symbol}|{other.get('day', '—')}|{'|'.join(_returns(other, other.get('day', '')))}|"
+            )
+        for symbol, source in row.get("sources", {}).items():
+            if source["status"] == "quote_only":
+                continue
+            item = full.get("products", {}).get(symbol, {})
+            state = _state(row, symbol)
+            if source.get("refresh_failed"):
+                state += "，本次更新失败"
+            details.append(
+                f"|{symbol}|{source.get('day', '—')}|{source.get('nav_day', '—')}|"
+                f"{_pct(item.get('share_change'))}|{_money(item)}|{state}|"
+            )
+    lines = [
+        "",
+        "|产品|份额日|净值日|20 日份额变化|20 日净额（亿当地货币）|校验|",
+        "|---|---|---|---:|---:|---|",
+        *details,
+    ]
+    if others:
+        lines += [
+            "",
+            "|同基准的其他产品|代码|行情日|5 日回报|20 日回报|距高点|",
+            "|---|---|---|---:|---:|---:|",
+            *others,
+        ]
+    return lines
 
 
 def render(packet: dict, *, compact: bool = False) -> str:
+    """`compact` leaves out the table of single products."""
     rows = packet["groups"]
-    eligible = sum(len(r.get("20", {}).get("members", [])) for r in rows.values())
-    expected = sum(len(r.get("expected", [])) for r in rows.values())
-    quote_only = [
-        s
-        for row in rows.values()
-        for s, item in row.get("sources", {}).items()
-        if item["status"] == "quote_only"
-    ]
     lines = [
         "## 跨市场资金与配置复核",
         "",
         (
-            f"截至 {packet['as_of']}。登记 {expected} 只 ETF，其中 {expected - len(quote_only)} 只已接入份额来源，"
-            f"{eligible} 只可估算 20 日净创设。"
-            "仅代表所列产品。各渠道有重叠，不能相加推断全市场净买入。"
+            f"截至 {datetime.fromisoformat(packet['as_of']):%Y-%m-%d %H:%M %z}。"
+            "只代表所列产品。各渠道有重叠，不能相加推断全市场净买入。"
         ),
         "",
     ]
-    if packet["failed"]:
-        lines += ["未能刷新 " + "、".join(packet["failed"]), ""]
+    if failures := _failures(packet):
+        lines += [failures, ""]
     ici = packet["ici"]
     if ici["status"] == "ok":
         lines += [
@@ -159,17 +354,49 @@ def render(packet: dict, *, compact: bool = False) -> str:
         ]
     else:
         lines += ["ICI 长期基金周估计" + STATUS[ici["status"]] + "，需查当期公告。", ""]
-    sectors = [r for r in rows.values() if r["tag"] == "美股行业"]
-    covered = [r["20"] for r in sectors if "net" in r.get("20", {})]
-    if covered and len({(r["start"], r["end"]) for r in covered}) == 1:
-        lines += [
-            (
-                f"美股行业截至 {covered[0]['end']} 的 20 日样本覆盖 {len(covered)}/{len(sectors)} 组，"
-                f"{sum(r['net'] > 0 for r in covered)} 组净创设，"
-                f"{sum(r['flips'] for r in covered)} 组剔除最大单日后方向反转。"
-            ),
-            "",
+    # Products with an issuer or exchange share count, by group.
+    funds = {
+        key: [
+            s for s, x in row.get("sources", {}).items() if x["status"] != "quote_only"
         ]
+        for key, row in rows.items()
+    }
+    price_day = _usual(
+        [r["quote"]["day"] for r in rows.values() if "day" in r["quote"]]
+    )
+    cash_day = _usual(
+        [r["20"]["end"] for r in rows.values() if "net" in r.get("20", {})]
+    )
+    lines += [
+        (
+            f"行情日 {price_day}，资金日 {cash_day}，不同的另注。中证用全收益指数，其余用复权行情，"
+            "高点取最近 252 个交易日的最高收盘。金额为亿当地货币，净额是净创设估计，含实物申赎，"
+            "强度为净额占期初规模。＊ 表示最大单日的金额达到净额的八成，不作方向判断。"
+            "覆盖为可估金额的产品数，5 日与 20 日不同时分列。"
+        ),
+        "",
+        "|组别|5 日回报|20 日回报|距高点|5 日净额|20 日净额|强度|最大单日|覆盖|",
+        "|---|---:|---:|---:|---:|---:|---:|---|---|",
+        *(
+            _group_line(rows[key], products, price_day, cash_day)
+            for key, products in funds.items()
+            if products
+        ),
+        "",
+    ]
+    for key, products in funds.items():
+        if len(products) > 1:
+            items = rows[key].get("20", {}).get("products", {})
+            amounts = (
+                f"{s.partition('.')[0]} "
+                + (
+                    _money(items[s])
+                    if "net" in items.get(s, {})
+                    else _state(rows[key], s)
+                )
+                for s in products
+            )
+            lines.append(f"- {rows[key]['name']} 20 日净额：{'，'.join(amounts)}。")
     for row in rows.values():
         if "method_change" in row:
             lines.append(
@@ -177,112 +404,32 @@ def render(packet: dict, *, compact: bool = False) -> str:
             )
     for key, reason in packet["changes"].items():
         lines.append(f"- {rows[key]['name']} · {reason}。")
-    lines += ["", "同币种、同起止日的 20 日回报差（百分点）", ""]
+    quotes: dict[str, list[str]] = defaultdict(list)
+    for key, row in rows.items():
+        # Neither prices nor shares of the Hong Kong funds are stored yet.
+        if funds[key] or (row["currency"] == "HKD" and "day" not in row["quote"]):
+            continue
+        shown = " / ".join(_returns(row["quote"], price_day))
+        quotes[row["tag"]].append(f"{row['name']} {shown}")
+    lines += ["", "只有行情的组别，依次为 5 日回报、20 日回报、距高点。", ""]
+    lines += [f"- {tag}：{'；'.join(items)}。" for tag, items in quotes.items()]
+    gaps = []
     for pair, gap in packet["comparisons"].items():
         if "twenty" in gap:
-            a, b = pair.split("/")
-            lines.append(
-                f"- {rows[a]['name']} 相对 {rows[b]['name']} {gap['twenty']:+.2f}（{gap['day']}）。"
-            )
-    if not any("twenty" in gap for gap in packet["comparisons"].values()):
-        lines.append("缺少可比收益。")
-    if compact:
-        lines += ["", "<details><summary>跨境、存款、货基、黄金托管与杠杆</summary>"]
-    lines += [
-        "",
-        "单列交易、余额和期货净仓，仓位用两期实报日。英格兰银行托管量仅覆盖该行金库。",
-        "",
-        "|渠道|观察日|读数|前一期|来源|",
-        "|---|---|---:|---:|---|",
-    ]
-    for label, item in packet["channels"].items():
-        unit = item["unit"]
-        value = (
-            f"{item['value']:,.2f} {unit}"
-            if "value" in item
-            else STATUS[item["status"]]
-        )
-        prior = (
-            f"{item['prior']:,.2f}（{item['prior_day']}）" if "prior" in item else "—"
-        )
-        lines.append(
-            f"|{label}|{item.get('day', '—')}|{value}|{prior}|{item['source']}|"
-        )
-    if compact:
-        lines += ["", "</details>"]
-        lines += ["", "<details><summary>各组收益、净创设及产品覆盖</summary>"]
-    lines += [
-        "",
-        (
-            "金额为亿当地货币。组内只加总同基准、同币种、同窗口的金额。强度为净额占期初规模比例。"
-            "剔除额为去掉组内绝对净额最大的一天后重算，＊表示方向反转。"
-        ),
-        "",
-        "|组别与行情来源|行情日|5 日回报|20 日回报|资金日|5 日净额|20 日净额|强度|剔除额|5 日 / 20 日覆盖|",
-        "|---|---|---:|---:|---|---:|---:|---:|---:|---|",
-    ]
-    details = []
-    other_quotes = []
-    for row in rows.values():
-        q = row["quote"]
-        five, full = row.get("5", {}), row.get("20", {})
-        status = STATUS.get(q["status"], "")
-        group = row["name"] + " " + row["currency"]
-        cover = (
-            " · ".join(
-                f"{len(w.get('members', []))}/{len(row['expected'])}"
-                for w in (five, full)
-            )
-            if "expected" in row
-            else "企业"
-        )
-        lines.append(
-            f"|{group} · {q.get('source', '')}|{q.get('day', '')} {status}|{_pct(q.get('week'))}|"
-            f"{_pct(q.get('twenty'))}|{full.get('end', five.get('end', '—'))}|{_money(five)}|"
-            f"{_money(full)}|{_pct(full.get('intensity'))}|{_money(full, 'excluding_largest')}"
-            f"{'＊' if full.get('flips') else ''}|{cover}|"
-        )
-        for symbol, other in row.get("other_quotes", {}).items():
-            other_quotes.append(
-                f"|{group}|{symbol}|{other.get('day', '—')} {STATUS.get(other['status'], '')}|"
-                f"{_pct(other.get('week'))}|{_pct(other.get('twenty'))}|"
-            )
-        for symbol, source in row.get("sources", {}).items():
-            if source["status"] == "quote_only":
-                continue
-            item = full.get("products", {}).get(symbol, {})
-            flag = item.get("status", source["status"])
-            state = STATUS.get(flag, "可用" if item else "窗口不完整")
-            if source.get("refresh_failed"):
-                state += "，本次更新失败"
-            details.append(
-                f"|{symbol}|{source.get('day', '—')}|{full['end'] if 'net' in item else '—'}|{_pct(item.get('share_change'))}|"
-                f"{_money(item)}|{state}|"
+            a, b = (rows[key]["name"] for key in pair.split("/"))
+            gaps.append(
+                f"{a} 相对 {b} {gap['twenty']:+.2f}{_dated(gap['day'], price_day)}"
             )
     lines += [
         "",
-        (
-            "中证使用全收益指数，证券使用复权行情。净创设估计含实物申赎。企业股票不计算基金申赎。"
-            "价格、借款和持仓的变化各有含义，不能代替申赎。"
-        ),
+        "同币种、同起止日的 20 日回报差（百分点）："
+        + ("；".join(gaps) or "缺少可比收益")
+        + "。",
         "",
-        "暂未接入份额，仅跟踪可用报价的产品有 " + "、".join(quote_only) + "。"
-        if quote_only
-        else "",
-        "",
-        "|产品|份额日|资金日|20 日份额变化|净额（亿本币）|校验|",
-        "|---|---|---|---:|---:|---|",
-        *details,
+        *_channel_lines(packet["channels"]),
     ]
-    if other_quotes:
-        lines += [
-            "",
-            "|同基准的其他产品|代码|行情日|5 日回报|20 日回报|",
-            "|---|---|---|---:|---:|",
-            *other_quotes,
-        ]
-    if compact:
-        lines += ["", "</details>"]
+    if not compact:
+        lines += _product_lines(rows)
     return "\n".join(lines)
 
 
@@ -303,11 +450,11 @@ def main() -> int:
             etf.record_ici(
                 args.root / "macro", week, published, float(mutual), float(issuance)
             )
-        failed = refresh(args.root, args.fetch) if args.fetch else []
+        failed = refresh(args.root, args.fetch) if args.fetch else {}
         when = datetime.fromisoformat(args.as_of) if args.as_of else datetime.now(LOCAL)
         if when.utcoffset() is None or when > datetime.now(LOCAL):
             parser.error("use a past or current cutoff with timezone")
-        packet = build(when, args.root, failed=tuple(failed))
+        packet = build(when, args.root, failed=failed)
     except ValueError as error:
         parser.error(str(error))
     print(

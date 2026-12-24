@@ -100,8 +100,43 @@ def test_nav_lag_failure_and_mixed_coverage_preserve_the_visible_sample(
     assert group["20"]["members"] == ["SPY.US"] and group["20"]["net"] == 40
     assert group["5"]["members"] == ["SPY.US", "SPYM.US"]
     assert group["sources"]["VOO.US"]["status"] == "quote_only"
-    assert "2/4 · 1/4" in report.render(packet)
+    text = report.render(packet)
+    assert "2/4 · 1/4" in text and "SPYM 仅份额" in text
+    assert "未更新：SPY.US 份额。" in text
     assert not packet["changes"]
+
+
+def test_failures_say_where_nav_stopped_and_why(tmp_path, calendar):
+    frame = history()
+    frame.loc[DAYS[-1], "nav"] = float("nan")
+    for symbol in ("510300.SH", "510310.SH"):
+        store(tmp_path, "etf", symbol, frame)
+    token = "TUSHARE_TOKEN is not set"
+    failed = {
+        "nav/510300.SH": token,
+        "nav/510310.SH": token,
+        "etf/159919.SZ": "SZSE 159919: rows for another fund or day",
+        "tushare/cpi_yoy": token,  # not an input of this panel
+    }
+    packet = report.build(NOW, tmp_path, prices={}, failed=failed)
+    assert packet["failed"] == list(failed) and packet["failed_reasons"] == failed
+    assert (
+        "未更新：2 只 ETF 净值停在 2026-12-22，之后的份额变化未计入（TUSHARE_TOKEN is not set）；"
+        "159919.SZ 份额（SZSE 159919: rows for another fund or day）。"
+    ) in report.render(packet)
+
+
+def test_star_marks_an_amount_that_rests_on_one_day(tmp_path, calendar):
+    steady, jump = history(), history()
+    jump["shares"] = [*range(100, 124), 223]  # the last day brings 100 of 119 units
+    steady["nav"] = jump["nav"] = 2e8
+    store(tmp_path, "etf", "XLK.US", steady)
+    store(tmp_path, "etf", "XLF.US", jump)
+    packet = report.build(NOW, tmp_path, prices={})
+    assert not packet["groups"]["financials"]["20"]["flips"]
+    text = report.render(packet, compact=True)
+    assert "|科技|—|缺数据|—|+10.0|+40.0|+19.2%|" in text
+    assert "|金融|—|缺数据|—|+208.0|+238.0＊|+114.4%|12-23 +200.0|1/1|" in text
 
 
 def test_exchange_refresh_without_client_keeps_only_identical_disclosures(
@@ -196,6 +231,10 @@ def test_comparisons_require_same_dates_and_company_has_no_issuance(tmp_path, ca
         flows.BRK: dict(q, twenty=0.15),
     }
     packet = report.build(NOW, tmp_path, prices=prices)
+    text = report.render(packet, compact=True)
+    assert "回报差（百分点）：伯克希尔 B 相对 标普500 +5.00。" in text
+    assert "VOO.US" in report.render(packet) and "VOO.US" not in text
+    assert "hsi" in packet["groups"] and "恒生" not in text
     assert "20" not in packet["groups"]["berkshire"]
     assert packet["groups"]["sp500"]["other_quotes"]["VOO.US"]["twenty"] == 0.098
     assert report.covered_benchmarks(packet) == ["benchmark:sp500"]
@@ -206,6 +245,54 @@ def test_comparisons_require_same_dates_and_company_has_no_issuance(tmp_path, ca
         "berkshire/sp500"
         not in report.build(NOW, tmp_path, prices=prices)["comparisons"]
     )
+
+
+def test_distance_from_the_252_day_high(tmp_path, monkeypatch):
+    days = pd.bdate_range(end="2026-12-23", periods=300)
+    monkeypatch.setattr(pit, "sessions", lambda market, *, root: days)
+    closes = pd.Series(100.0, index=days.rename("date"))
+    closes.iloc[10], closes.iloc[100] = 400, 200  # the first is older than 252 sessions
+    store(tmp_path, "csindex", "H00300", closes.to_frame("close"))
+    store(tmp_path, "csindex", "H00905", closes.iloc[-251:].to_frame("close"))
+    quotes = pd.DataFrame({"symbol": "XLK.US", "adjusted": closes.to_numpy()})
+    monkeypatch.setattr(pit, "watch_prices", lambda *args, **kwargs: quotes)
+    q = {"day": "2026-12-23", "twenty": 0.1, "twenty_start": str(days[-21].date())}
+    packet = report.build(NOW, tmp_path, prices={"XLK.US": q})
+    groups = packet["groups"]
+    assert groups["csi300"]["quote"]["from_high"] == -0.5
+    assert groups["csi500"]["quote"]["from_high"] is None
+    assert groups["technology"]["quote"]["from_high"] == -0.5
+    assert "|科技|—|+10.0%|-50.0%|" in report.render(packet)
+
+
+def test_channels_sum_flows_and_scale_positions_by_open_interest(tmp_path):
+    daily = pd.DataFrame({"value": range(1, 26)}, index=DAYS.rename("date"))
+    store(tmp_path, "eastmoney_hsgt", "southbound_net", daily * 100.0)
+    store(tmp_path, "tushare", "margin_rzye", daily * 1e8)
+    weeks = pd.DatetimeIndex(["2026-12-16", "2026-12-21"], name="date")
+    contracts = {"mm_long": [30.0, 10.0], "mm_short": [10.0, 30.0], "oi": [100.0, 50.0]}
+    store(tmp_path, "cftc_disagg", "gold", pd.DataFrame(contracts, index=weeks))
+    months = pd.DatetimeIndex(["2026-09-01", "2026-10-01"], name="date")
+    flow = pd.DataFrame({"total_net": [100.0, -200.0]}, index=months)
+    store(tmp_path, "tic_bills", "us_bills", flow)
+    packet = report.build(NOW, tmp_path, prices={})
+    south = packet["channels"]["南向当日净买入"]
+    assert south["windows"]["5"] == {"start": "2026-12-17", "sum": 11500}
+    margin = packet["channels"]["沪深融资余额"]
+    assert margin["windows"]["20"] == {"start": "2026-11-25", "change": 4}
+    gold = packet["channels"]["黄金 管理基金净多仓"]
+    assert (gold["value"], gold["oi_share"], gold["prior_oi_share"]) == (-20, -0.4, 0.2)
+    text = report.render(packet, compact=True)
+    assert "（亿港元）|2026-12-23|+25.0（5 日合计 +115.0，20 日合计 +310.0）|" in text
+    assert "（亿元）|2026-12-23|25（5 日 +25.0%，20 日 +400.0%）|" in text
+    assert "（占持仓量）|2026-12-21|黄金 -40.0%（前期 +20.0%）；白银 缺数据；" in text
+    assert "（亿美元）|2026-10|-2.0（前期 +1.0）|" in text
+    # An older snapshot still renders, in contracts.
+    for row in packet["channels"].values():
+        row.pop("oi_share", None)
+        row.pop("windows", None)
+    text = report.render(packet, compact=True)
+    assert "（手）|2026-12-21|黄金 -20；" in text and "+25.0（前期 +24.0）" in text
 
 
 def test_shanghai_holiday_counts_closed_sessions():

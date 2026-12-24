@@ -331,7 +331,7 @@ def synthesis(data: dict):
         sales = data["nbs_month"][p]["values"].get("home_sales_yoy")
         if land is not None and _number(sales):
             result = (
-                "地产回款与地方卖地收入同时承压"
+                "商品房销售额与土地出让收入同时下降"
                 if max(land, sales) < 0
                 else "两者传导还要看供地节奏与回款时滞"
             )

@@ -166,6 +166,72 @@ def test_tax_money_and_debt_comparators(tmp_path):
     assert not result["alerts"]
 
 
+def test_latest_month_is_split_from_consecutive_totals_only(tmp_path):
+    land, loans = "cn:mof_fiscal.land_revenue", "cn:pbc_money.household_loans_ytd"
+    records = {
+        "2025-02": {"land_revenue": 50},
+        "2025-09": {"land_revenue": 100, "vat": 100},
+        "2025-10": {"land_revenue": 200, "vat": 200},
+        "2025-11": {"land_revenue": 300, "vat": 300},
+        "2026-09": {"land_revenue": 80, "vat": 80},
+        "2026-10": {"land_revenue": 160, "vat": 160},
+        "2026-11": {"land_revenue": 270, "vat": 270},
+    }
+    bulletin(tmp_path, "mof_fiscal", records)
+    totals = {"2025-10": -1, "2025-11": -1.2, "2026-10": -1.5, "2026-11": -1.8}
+    bulletin(
+        tmp_path,
+        "pbc_money",
+        {p: {"household_loans_ytd": v} for p, v in totals.items()},
+    )
+    rows = review.build(NOW, tmp_path)["rows"]
+    assert rows[land]["change"] == pytest.approx(-10)
+    assert rows[land]["single"]["value"] == pytest.approx(10)
+    assert rows[land]["single"]["prior"] == pytest.approx(-20)
+    assert (
+        review.comparison(rows[land]) == "同比 -10.00%；11 月单月 +10.0%，10 月 -20.0%"
+    )
+    assert "single" not in rows[VAT]
+    assert review.comparison(rows[loans]) == (
+        "较上年同期 -0.60 万亿元；11 月单月 -0.30 万亿元（上年 -0.20）"
+    )
+
+    def single(periods, period="2026-11"):
+        kept = {p: {"values": records[p]} for p in periods}
+        return watch._latest_month(kept, period, land, "亿元")
+
+    # A gap is never bridged, and the combined January and February total is not a month.
+    assert not single(records.keys() - {"2026-10"})
+    assert not single(records.keys() - {"2025-10"})
+    assert "prior" not in single(records.keys() - {"2026-09"})
+    records["2026-02"], records["2026-03"] = {"land_revenue": 40}, {"land_revenue": 70}
+    records["2025-03"] = {"land_revenue": 70}
+    assert not single(records, "2026-02")
+    march = single(records, "2026-03")
+    assert march["value"] == pytest.approx(50) and "prior" not in march
+
+
+def test_latest_month_of_nbs_totals_follows_the_published_growth(tmp_path):
+    key = "cn:nbs_month.investment_yoy"
+    values = {
+        "2025-11": {"investment": 999},  # not comparable with this year's total
+        "2026-10": {"investment": 100, "investment_yoy": 0},
+        "2026-11": {"investment": 108, "investment_yoy": -10},
+    }
+    bulletin(tmp_path, "nbs_month", values)
+    panel = review.build(NOW, tmp_path)
+    assert panel["rows"][key]["single"] == {
+        "value": pytest.approx(-60),
+        "unit": "%",
+        "estimated": True,
+    }
+    assert "；11 月单月估算 -60.0%" in review.render(panel)
+    # The month is context. It does not turn an unchanged release into a revision.
+    older = json.loads(json.dumps(panel))
+    del older["rows"][key]["single"]
+    assert review.build(NOW, tmp_path, older)["rows"][key]["state"] == "same"
+
+
 def test_same_period_revision_uses_base_and_no_duplicate_public_event(tmp_path):
     bulletin(tmp_path, "mof_fiscal", {"2025-11": {"vat": 100}, "2026-11": {"vat": 110}})
     first = review.build(EARLIER, tmp_path)
@@ -262,6 +328,13 @@ def test_lag_release_after_a_note_is_new_even_for_an_older_file(tmp_path):
     updated = review.build(NOW, tmp_path, initial)
     assert review.matching(updated, {watch.FX}, [], prior.isoformat()) == ["broad_usd"]
     assert not review.matching(updated, {watch.FX}, [], NOW.isoformat())
+
+
+def test_a_market_average_just_short_of_a_hike_still_counts(tmp_path):
+    market(tmp_path, mi.JP_CALL, ["2026-12-18"], [1.228])
+    first = review.build(EARLIER, tmp_path)
+    market(tmp_path, mi.JP_CALL, ["2026-12-18", "2026-12-21"], [1.228, 1.477], NOW)
+    assert review.build(NOW, tmp_path, first)["alerts"] == ["jp"]
 
 
 def test_fixing_compares_quote_values_not_vintage_names(tmp_path):

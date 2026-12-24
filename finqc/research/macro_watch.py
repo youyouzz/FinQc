@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import defaultdict
+from collections.abc import Collection
 from datetime import datetime
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from finqc.features import pit
 from finqc.features.basic_stats import percent_change
 from finqc.research.archive import LOCAL
 
-VERSION = "macro-review@1"
+VERSION = "macro-review@2"
 FX_MOVE = 1.0
 RATE_MOVE = 25.0
 STATE = {
@@ -102,14 +103,15 @@ def _qualifies(key: str, row: dict, prior: dict) -> bool:
         prior["value"] < 0
     ):
         return True
-    return bp >= RATE_MOVE - 1e-9
+    # The BoJ target shows up in a market average, so a 25 bp hike can read as 24.9.
+    return bp >= (20.0 if key == "jp" else RATE_MOVE) - 1e-9
 
 
 def build(
     when: datetime,
     root: Path = pit.DATA,
     previous: dict | None = None,
-    failed: tuple[str, ...] = (),
+    failed: Collection[str] = (),
 ) -> dict:
     """Separate new releases from a new packet that still sees the same observation."""
     result = indicators.panel(when, root)
@@ -193,6 +195,21 @@ def number(row: dict) -> str:
     return f"{row['value']:,.{digits}f}".rstrip("0").rstrip(".") + row["unit"]
 
 
+def _single_month(row: dict) -> str:
+    single = row.get("single")
+    if not single:
+        return ""
+    month, unit = int(row["period"][5:]), single["unit"]
+
+    def reading(name: str) -> str:
+        text = f"{single[name]:+.2f} {unit}" if unit != "%" else f"{single[name]:+.1f}%"
+        year = single.get(name + "_year")
+        return text if year is None else f"{text}（上年 {year:+.2f}）"
+
+    text = f"；{month} 月单月{'估算' * single['estimated']} {reading('value')}"
+    return text + (f"，{month - 1} 月 {reading('prior')}" if "prior" in single else "")
+
+
 def comparison(row: dict, brief: bool = False) -> str:
     if "windows" in row:
         unit = "%" if row["topic"] == indicators.FX else " bp"
@@ -204,11 +221,13 @@ def comparison(row: dict, brief: bool = False) -> str:
         return "，".join(parts) or "无可比报价"
     value = row.get("change")
     if value is None:
-        return "缺可比基期"
-    if row["comparison"] == "原值同比（%）":
-        return f"同比 {value:+.2f}%"
-    label, _, unit = row["comparison"].partition("（")
-    return f"{label} {value:+,.2f} {unit.removesuffix('）')}"
+        text = "缺可比基期"
+    elif row["comparison"] == "原值同比（%）":
+        text = f"同比 {value:+.2f}%"
+    else:
+        label, _, unit = row["comparison"].partition("（")
+        text = f"{label} {value:+,.2f} {unit.removesuffix('）')}"
+    return text + _single_month(row)
 
 
 def _status(row: dict) -> str:
@@ -225,6 +244,7 @@ def render(panel: dict, *, compact: bool = False, preview: bool = False) -> str:
         "## 专题摘要" if preview else "## 宏观跟踪",
         "",
         "金额同比按上年同期原值重算，累计数只与同期累计数比较。利差为前者减后者，1 个百分点等于 100 bp。",
+        "单月为相邻两期累计之差，1 至 2 月合并公布，不拆。投资和销售额的单月同比由公布的可比增速反推，标为估算，误差约 1 个百分点。",
         "国内利率覆盖国债收益率、同业拆借和质押式回购月均值。LPR、DR007 与存款挂牌利率尚未接入。",
         "",
     ]
@@ -246,7 +266,7 @@ def render(panel: dict, *, compact: bool = False, preview: bool = False) -> str:
                 f"{indicators.TOPICS[topic]}（{'、'.join(problems)}）"
             )
     if indicators_by_topic:
-        lines.extend(["本期数据缺口包括" + "、".join(indicators_by_topic) + "。", ""])
+        lines.extend(["待发布或缺数：" + "、".join(indicators_by_topic) + "。", ""])
     lines.extend(
         [
             "|专题|本期重点与对照|跟踪项数|"
