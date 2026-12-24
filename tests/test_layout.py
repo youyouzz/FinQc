@@ -48,6 +48,14 @@ def test_every_subpackage_is_a_known_layer() -> None:
     assert not unknown, f"add {sorted(unknown)} to LAYERS in AGENTS.md and this test"
 
 
+def test_project_skills_share_one_source() -> None:
+    root = PACKAGE.parent
+    for provider in (".agents", ".claude"):
+        assert (root / provider / "skills").samefile(root / "skills")
+    for name in ("long-term-investment", "macro-position", "china-macro"):
+        assert (root / "skills" / name / "SKILL.md").is_file()
+
+
 def test_only_gateways_import_trademaster() -> None:
     offenders = [
         f"{path.relative_to(PACKAGE.parent)} imports {name}"

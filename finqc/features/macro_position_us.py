@@ -26,6 +26,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from finqc.features import macro_inputs as mi
 from finqc.features import pit
 from finqc.features.macro_position import (
     AlertRule,
@@ -37,6 +38,7 @@ from finqc.features.macro_position import (
     FactorSet,
     Input,
     Known,
+    MarketColumn,
     MissingInput,
     Obs,
     Pillar,
@@ -59,16 +61,15 @@ def _fred(
 D1 = R("D", 1)
 INPUTS: tuple[Input, ...] = (
     # policy and rates
-    _fred("tar_u", "DFEDTARU", D1, "A"),
-    _fred("tar_l", "DFEDTARL", D1, "A"),
-    Input("tar", "fred", "DFEDTAR", D1, "A", note="point target, discontinued 2008-12",
-          history_only=True),
-    _fred("ff_m", "FEDFUNDS", R("M", 1), "A"),
+    Input.of("tar_u", mi.FED_TARGET_UPPER, "A"),
+    Input.of("tar_l", mi.FED_TARGET_LOWER, "A"),
+    Input.of("tar", mi.FED_TARGET, "A", "point target, discontinued 2008-12", history_only=True),
+    Input.of("ff_m", mi.FED_FUNDS_M, "A"),
     _fred("effr", "DFF", D1, "A"),
-    _fred("dgs2", "DGS2", D1, "A"),
-    _fred("dgs10", "DGS10", D1, "A"),
+    Input.of("dgs2", mi.UST2, "A"),
+    Input.of("dgs10", mi.UST10, "A"),
     _fred("gs10", "GS10", R("M", 1), "A"),
-    _fred("tips10", "DFII10", D1, "A"),
+    Input.of("tips10", mi.TIPS10, "A"),
     _fred("curve", "T10Y3M", D1, "A"),
     _fred("be5y5y", "T5YIFR", D1, "A"),
     _fred("kw_tp", "THREEFYTP10", R("D", 7), "C", "Kim–Wright model, re-estimated"),
@@ -91,14 +92,14 @@ INPUTS: tuple[Input, ...] = (
     Input("gsw_tips10", "gsw", "tips", R("D", 7), "B", column="tips10",
           note="Fed Board GSW fitted TIPS par yield, 1999+"),
     # inflation
-    _fred("cpi", "CPIAUCSL", R("M", 15), "B"),
-    _fred("core_cpi", "CPILFESL", R("M", 15), "B"),
+    Input.of("cpi", mi.US_CPI, "B"),
+    Input.of("core_cpi", mi.US_CORE_CPI, "B"),
     _fred("core_pce", "PCEPILFE", R("M", 30), "B"),
     _fred("mich", "MICH", R("M", 1), "B"),
     # growth and labour
     _fred("sahm", "SAHMREALTIME", R("M", 7), "B", "built from real-time unemployment"),
     _fred("claims", "ICSA", R("W", 5), "B"),
-    _fred("payems", "PAYEMS", R("M", 7), "B", "history is revised data"),
+    Input.of("payems", mi.US_PAYROLLS, "B", "history is revised data"),
     _fred("cfnai", "CFNAIMA3", R("M", 25), "B", "history is revised data"),
     _fred("indpro", "INDPRO", R("M", 16), "B", "history is revised data"),
     # credit and stress
@@ -108,33 +109,23 @@ INPUTS: tuple[Input, ...] = (
     _fred("vix3m", "VXVCLS", D1, "A"),
     _fred("nfci", "NFCI", R("W", 5), "B", "Chicago Fed NFCI, revised weekly"),
     # dollar, liquidity, funding
-    _fred("usd", "DTWEXBGS", R("D", 7), "B", "H.10 broad dollar, weekly; revised with trade weights",
-          max_age=17),
-    _fred("usdjpy", "DEXJPUS", R("D", 7), "A", "H.10 noon rate, released weekly", max_age=17),
-    _fred("sofr", "SOFR", D1, "A"),
+    Input.of("usd", mi.USD_BROAD, "B", "H.10 broad dollar, weekly; revised with trade weights",
+             max_age=17),
+    Input.of("usdjpy", mi.USDJPY, "A", "H.10 noon rate, released weekly", max_age=17),
+    Input.of("sofr", mi.SOFR, "A"),
     _fred("iorb", "IORB", D1, "A"),
     _fred("walcl", "WALCL", D1, "A"),
     _fred("tga", "WTREGEN", D1, "A"),
     _fred("rrp", "RRPONTSYD", R("D", 0), "A"),
     # commodities and gold
-    _fred("brent", "DCOILBRENTEU", R("D", 8), "A", "EIA spot, released weekly"),
+    Input.of("brent", mi.BRENT, "A", "EIA spot, released weekly"),
     _fred("gvz", "GVZCLS", D1, "A"),
-    Input("wb_gold", "worldbank", "cmo", R("M", 5), "A", column="gold",
-          note="World Bank Pink Sheet monthly average (LBMA)"),
-    Input("cape", "shiller", "ie_data", R("M", 5), "B", column="cape",
-          note="Shiller CAPE; last rows revise (earnings lag, CPI estimate)"),
+    Input.of("wb_gold", mi.WB_GOLD, "A", "World Bank Pink Sheet monthly average (LBMA)"),
+    Input.of("cape", mi.US_CAPE, "B", "Shiller CAPE; last rows revise (earnings lag, CPI estimate)"),
 )
 
 
-def _local_close(symbol: str):
-    def load(asof: pd.Timestamp) -> Obs:
-        values = pit.asof(pit.close("us", symbol), asof).dropna()
-        return Obs(values, pd.Series(values.index, index=values.index), "D")
-
-    return load
-
-
-LOADERS = {"spy": _local_close("SPY.US"), "gld": _local_close("GLD.US")}
+LOADERS = {"spy": MarketColumn("us", "SPY.US"), "gld": MarketColumn("us", "GLD.US")}
 
 
 # ---------------------------------------------------------------------------------------------

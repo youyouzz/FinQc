@@ -1,0 +1,552 @@
+"""Generate a local research packet. No household input or trading interfaces."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from datetime import datetime
+from itertools import islice
+from pathlib import Path
+
+from finqc.ai.forecasts import credit
+from finqc.features import china_macro as official
+from finqc.features import (
+    commodities,
+    instruments,
+    macro_inputs,
+    monitor,
+    pit,
+    subjects,
+)
+from finqc.ingest import macro
+from finqc.ingest.china import FEEDS, storage
+from finqc.ingest.shfe import STOCKS
+from finqc.research import (
+    china_macro,
+    evidence,
+    report_index,
+    reviews,
+    tracking,
+    valuation,
+)
+from finqc.research.archive import LOCAL, previous, private_dir, publish, records
+
+
+def periods(when: datetime) -> dict[str, str]:
+    day = when.astimezone(LOCAL).date()
+    return {
+        "month": f"{day:%Y-%m}",
+        "quarter": f"{day.year}Q{(day.month - 1) // 3 + 1}",
+        "half": f"{day.year}H{1 + (day.month - 1) // 6}",
+    }
+
+
+def refresh(specs: tuple[monitor.Series, ...]) -> list[str]:
+    """Use the existing validation and immutable vintages. Do not log credentials or exceptions."""
+    requests = [(spec.source, spec.code) for spec in specs]
+    requests.append(("shfe", "weekly"))
+    requests.extend(("shfe_stock", code) for code in STOCKS)
+    planned, missing = macro.plan(requests)
+    return missing + [
+        f"{row['source']}/{row['series']}"
+        for row in macro.run_plan(macro.ROOT, planned)
+        if not row["ok"]
+    ]
+
+
+def number(x: float | None, fmt: str = ",.2f") -> str:
+    return "—" if x is None else format(x, fmt)
+
+
+def change(row: dict, before: dict) -> str:
+    if "value" not in row or "value" not in before:
+        return "—"
+    if before["day"] == row["day"] and row["value"] == before["value"]:
+        return "未更新"
+    return number(row["value"] - before["value"], "+.4f")
+
+
+def review(snapshot: dict, old: dict) -> list[str]:
+    notes = []
+    if not old:
+        notes.append("首次建档，尚无上期。")
+    for iid, reasons in snapshot["tracking"]["alerts"].items():
+        name = snapshot["instruments"][iid]["name"]
+        notes.append(f"{name} ({iid}) " + "。".join(reasons) + "。")
+    for spec in (monitor.CREDIT, monitor.BILL):
+        now = snapshot["macro"][spec.key]
+        prior = old.get("macro", {}).get(spec.key, {})
+        if "value" in now and "value" in prior and not now["stale"]:
+            delta = now["value"] - prior["value"]
+            if abs(delta) >= 0.25:
+                notes.append(f"{spec.label}较上次变化 {delta * 100:+.0f} bp。")
+    return notes or ["已有数据未触发复核阈值。事件与定性风险另查原始公告。"]
+
+
+def reminders(s: dict) -> list[str]:
+    agenda = s["tracking"]
+    lines = ["", "## 跨期研究", ""]
+    for note in agenda["pending"]:
+        label = "到期复核" if note["due"] else "待跟踪"
+        if note["triggers"]:
+            label += "，有新证据待核对"
+        if note["identity_changed"]:
+            label += "，行情标识已变，先核验是否仍为同一证券"
+        if not note["active"]:
+            label += "，已移出观察范围"
+        event = f"。人工核对事件「{note['next_event']}」" if note["next_event"] else ""
+        date = f" {note['next_review']}" if note["next_review"] else ""
+        first = note["original"]
+        previous = f"。原预测为{first['forecast']}" if first["forecast"] else ""
+        if note["id"] != note["thread"]:
+            previous = (
+                f"。最初判断（{first['snapshot']}）为{first['thesis']}" + previous
+            )
+        lines.append(
+            f"- {label}{date} · {note['instrument_id']} · {note['id']} "
+            f"上次判断为{note['thesis']}{previous}{event}。"
+        )
+        for item in note["triggers"]:
+            lines.append(
+                f"  - {item['label']}（{item['period']}），依据 {item['ref']}。"
+            )
+    if not agenda["pending"]:
+        lines.append("- 暂无待跟踪的问题。")
+    for label, ids in agenda["routine"].items():
+        lines.append(f"- {label}检查（{len(ids)} 项） " + "、".join(ids))
+    public = s["research"]
+    lines += ["", "## 跨专题证据", ""]
+    if not public["reports"]:
+        lines.append("没有在有效期内且可核验的专题报告。")
+    for ref in public["reports"]:
+        lines.append(f"- {ref['as_of']} · {ref['ref']} · {ref['path']}")
+    for event_row in public["events"]:
+        lines.append(
+            f"- {event_row['label']}（{event_row['period']}） · {event_row['ref']}"
+        )
+    return lines
+
+
+def companies(snapshot: dict) -> list[str]:
+    vintages = sorted(
+        {
+            f["vintage"]
+            for row in snapshot["prices"].values()
+            if (f := row.get("statement"))
+        }
+    )
+    lines = [
+        "## 企业财务与估值敏感性",
+        "",
+        f"本地报表版本（UTC）为{'、'.join(vintages) or '缺失'}。抓取后新发布的财报须另查公司公告。",
+        "",
+        "IndexOne TTM，金额为报表币种百万。ROE 用期末权益。投资代理为经营现金流减自由现金流，不能区分 AI 和维持性支出。同比基数非正时留空。",
+        "",
+        "|公司|期末 / 可用|收入 / 同比|净利 / 同比|FCF / 同比|FCF 收益率|毛利率 / ROE|投资代理|债务 / 现金|股数同比|",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    scenarios = []
+    bill = snapshot["macro"][monitor.BILL.key]
+    for name, row in snapshot["prices"].items():
+        f = row.get("statement", {})
+        if not f or f.get("warning"):
+            continue
+
+        def money(key: str, f: dict = f) -> str:
+            return number(f[key] / 1e6, ",.0f") if key in f else "—"
+
+        def growth(key: str, f: dict = f) -> str:
+            return money(key) + " / " + number(f.get(key + "_growth"), "+.1%")
+
+        lines.append(
+            f"|{name} {f['currency']}|{f['period']} / {f['available']}|{growth('revenue')}|"
+            f"{growth('net_income')}|{growth('free_cash_flow')}|{number(f.get('fcf_yield'), '.2%')}|"
+            f"{number(f.get('gross_margin'), '.1%')} / {number(f.get('roe'), '.1%')}|"
+            f"{money('investment_proxy')}|{money('total_debt')} / {money('cash')}|"
+            f"{number(f.get('shares_growth'), '+.1%')}|"
+        )
+        if (
+            row["currency"] != "USD"
+            or row["stale"]
+            or (f.get("fcf_yield") or 0) <= 0
+            or "value" not in bill
+            or bill["stale"]
+        ):
+            continue
+        for years in (5, 10):
+            result = valuation.sensitivity(
+                row["price"], f["fcf_yield"], bill["value"] / 100, years
+            )
+            values = list(result["scenarios"].values())
+            returns = " / ".join(number(v["cagr"], ".1%") for v in values)
+            entry = " / ".join(number(v["entry"]) for v in values)
+            scenarios.append(
+                f"|{name}|{years}|{returns}|{entry}|{result['implied_growth']:.1%}|"
+            )
+    lines += [
+        "",
+        "仅对币种一致、价格有效且 FCF 为正的美元样本试算。低基数或资本支出高峰会严重扭曲结果。",
+        "假设每股 FCF 年增速和退出倍数分别为 −3%×12、4%×18、9%×24。门槛为当前三个月美债年化收益率加 4 个百分点，固定持有期内不变，仅作情景参数。只算价格回报，未计分红、税费和汇兑。隐含增长按 18 倍退出反推。",
+        "",
+        "|公司|年|悲 / 中 / 乐年化|达到门槛的起始价（美元，悲 / 中 / 乐）|隐含年增速|",
+        "|---|---:|---:|---:|---:|",
+        *scenarios,
+    ]
+    if not scenarios:
+        lines.append("\n本期没有满足试算条件的样本。")
+    lines += [
+        "",
+        (
+            "需查原始报告补足 ROIC、利息覆盖、回购与稀释、资本开支拆分。"
+            "若单位定价下降、净债务恶化或每股现金流长期落后于收入，需重估退出倍数。"
+        ),
+    ]
+    return lines
+
+
+def commodity_tables(s: dict, old: dict) -> list[str]:
+    panel = s["commodities"]
+    previous_panel = old.get("commodities", {})
+
+    def source(row: dict) -> str:
+        if "day" not in row:
+            return "缺失"
+        return f"[{row['day']}]({row['url']})" + (" 过期" if row["stale"] else "")
+
+    meta = panel["report"]
+    lines = [
+        "## 大宗商品",
+        "",
+        (
+            f"上期所周行情 · {source(meta)}。在随后 12 个交割月中选有成交且持仓量最大的合约。"
+            "周涨跌为交易所公布的同合约收盘价差。跨月价差为下月减下下月结算价。均按表中原单位。"
+        ),
+        "",
+        "|品种|合约|收盘|周涨跌|结算|跨月价差|单位|",
+        "|---|---|---:|---:|---:|---:|---|",
+    ]
+    if quality := s.get("commodity_coverage"):
+        names = {"shfe": "周行情", "shfe_stock": "库存表", "worldbank": "月均价"}
+        summary = "、".join(
+            f"{names[k]} {v['ready']}/{v['total']}"
+            for k, v in quality["counts"].items()
+        )
+        gaps = "、".join(f"{k} {v}" for k, v in quality["gaps"].items())
+        lines[2:2] = [
+            f"有效且字段完整的品种数为{summary}。"
+            + (f"需核查 {gaps}。" if gaps else ""),
+            "",
+        ]
+    if meta and meta.get("day") == previous_panel.get("report", {}).get("day"):
+        lines.insert(3, "与上期为同一观察周，请核对有无修订。")
+    for code, row in panel["quotes"].items():
+        prior = previous_panel.get("quotes", {}).get(code, {}).get("contract")
+        contract = row.get("contract")
+        roll = f"（上期 {prior}）" if prior and contract and prior != contract else ""
+        lines.append(
+            f"|{row['name']}|{contract or '—'}{roll}|{number(row.get('close'))}|"
+            f"{number(row.get('change'), '+,.2f')}|{number(row.get('settlement'))}|"
+            f"{number(row.get('spread'), '+,.2f')}|{row['unit']}|"
+        )
+    lines += [
+        "",
+        "上期所交割仓库周报，单位为吨。仓单已含在库存中。另列的厂库仓单和社会库存不计入。",
+        "",
+        "|品种|报告日|库存|周增减|其中仓单|仓单周增减|",
+        "|---|---|---:|---:|---:|---:|",
+    ]
+    for row in panel["stocks"].values():
+        lines.append(
+            f"|{row['name']}|{source(row)}|{number(row.get('stock'), ',.0f')}|"
+            f"{number(row.get('stock_change'), '+,.0f')}|{number(row.get('warrants'), ',.0f')}|"
+            f"{number(row.get('warrants_change'), '+,.0f')}|"
+        )
+    lines += [
+        "",
+        (
+            "[世界银行 Pink Sheet](https://www.worldbank.org/en/research/commodity-markets) 名义月均价。"
+            "环比和同比按同一版本的自然月计算。存档变化为较上期的原单位差。"
+        ),
+        "",
+        "|品种|观察月|月均价|环比|同比|存档变化|字段|",
+        "|---|---|---:|---:|---:|---:|---|",
+    ]
+    for spec in monitor.PINK_SHEET:
+        row = s["macro"][spec.key]
+        prior = old.get("last_macro", {}).get(spec.key, {})
+        lines.append(
+            f"|{spec.label}|{row.get('day', '—')[:7]}{' 过期' if row.get('stale') else ''}|"
+            f"{number(row.get('value'))} {spec.unit}|{number(row.get('mom'), '+.1%')}|"
+            f"{number(row.get('yoy'), '+.1%')}|{change(row, prior)}|{spec.column}|"
+        )
+    return lines
+
+
+def china_tables(panel: dict) -> list[str]:
+    lines = [
+        "## 中国官方公报",
+        "",
+        "观察期按原公报标注。金额与同比、当月与累计分列。缺项留空，存款余额不能替代存款利率。",
+        "",
+        "|统计期|发布日期|指标|读数|单位|",
+        "|---|---|---|---:|---|",
+    ]
+    for feed, fields in official.MONTHLY.items():
+        row = panel["releases"].get(feed)
+        if not row:
+            lines.append(f"|—|—|{feed} 未取得|—|—|")
+            continue
+        for field in fields:
+            label, unit, _ = FEEDS[feed]["fields"][field]
+            lines.append(
+                f"|{row['period']}{' 过期' if row['stale'] else ''}|[{row['published']}]({row['url']})|{label}|{number(row['values'][field])}|{unit}|"
+            )
+    for name, check in panel["checks"].items():
+        if not check["matched"]:
+            lines.append(f"\n{name} 暂无同期间对照。")
+        elif check["differences"]:
+            lines.append(
+                f"\n{name} 与 {check['vendor']} 有 {len(check['differences'])} 期差异，最近为 {check['differences'][-1]['period']}，须核对修订和口径。"
+            )
+    return lines
+
+
+def render(s: dict, old: dict, when: datetime) -> str:
+    lines = [
+        f"# 长期研究 · {when:%Y-%m-%d}",
+        "",
+        (
+            f"截止 {when.isoformat(timespec='seconds')}，上次存档 {old.get('as_of', '无')}。"
+            "行情、宏观、估值均为研究输入。市场一致预期未接入。"
+        ),
+        "",
+        "## 变化与复核",
+        "",
+    ]
+    lines.extend("- " + line for line in review(s, old))
+    missing = [r["name"] for r in s["prices"].values() if "day" not in r]
+    stale = [r["name"] for r in s["prices"].values() if r.get("stale")]
+    if stale:
+        lines.append(
+            "- 超过七天的行情不触发提示和估值试算。过期样本包括"
+            + "、".join(stale)
+            + "。"
+        )
+    if missing:
+        lines.append("- 无有效行情的标的包括" + "、".join(missing) + "。")
+    if s["fetch_failed"]:
+        lines.append("- 刷新失败，保留旧版本或空值。" + "、".join(s["fetch_failed"]))
+    lines += reminders(s)
+    lines += [
+        "",
+        "## 市场观察",
+        "",
+        (
+            "收盘为当地货币原价。五日变化和距样本最高点的回撤使用复权收盘。ETF 是跟踪工具。"
+            "A 股 PE 分位使用当日之前至少 488 个有效正值，港美股须积累至少 52 周实录正 PE 后才显示分位。"
+        ),
+        "",
+        "|标的|行情日|收盘|五日|距高点|样本始于|PE TTM|PE 分位|",
+        "|---|---|---:|---:|---:|---|---:|---:|",
+    ]
+    for name, r in s["prices"].items():
+        if "day" not in r:
+            continue
+        lines.append(
+            f"|{r['name']} {name}|{r['day']}{' 过期' if r['stale'] else ''}|{r['price']:,.2f} {r['currency']}|"
+            f"{number(r.get('week'), '+.1%')}|{r['drawdown']:.1%}|{r['start']}|{number(r.get('pe'))}|{number(r.get('rank'), '.1f')}|"
+        )
+    lines += ["", *commodity_tables(s, old)]
+    lines += [
+        "",
+        "## 宏观观测",
+        "",
+        "月、季数据以期初标识。变化为相对上一次同项存档的原单位差，百分率的差为百分点。分位为此前有效历史中的百分位。",
+        "",
+        "|指标|观察日|读数|变化|分位|来源 / 序列 / 字段|",
+        "|---|---|---:|---:|---:|---|",
+    ]
+    for key, r in s["macro"].items():
+        if key.startswith("worldbank/cmo/"):
+            continue
+        prior = old.get("last_macro", {}).get(key, {})
+        lines.append(
+            f"|{r['label']}|{r.get('day', '—')}{' 过期' if r.get('stale') else ''}|"
+            f"{number(r.get('value'), ',.4f')} {r['unit']}|{change(r, prior)}|{number(r.get('rank'), '.1f')}|{key}|"
+        )
+    if s.get("china_macro"):
+        lines += ["", *china_tables(s["china_macro"])]
+    if s["quarterly"]:
+        lines += ["", *companies(s)]
+    forecast = s["forecast"]
+    lines += ["", "## 前瞻验证", ""]
+    if forecast.get("current"):
+        f = forecast["current"]
+        lines.append(
+            f"在 {f['due']} 起七日内首个可用观测，美国高收益债利差较 {f['anchor_day']} 的 {f['anchor']:.2f}% "
+            f"扩大至少 50 bp 的概率为 {f['probability']:.1%}（{f['method']}）。历史基准 {f['baseline']:.1%}，"
+            f"有效四周窗口 {f['windows']} 个。到期才评分。"
+        )
+    else:
+        lines.append("信用利差缺失、过期或历史不足，本周不发新预测。")
+    lines.append(
+        f"已结算 {forecast.get('scored', 0)} 次，平均 Brier {number(forecast.get('brier'), '.4f')}，"
+        f"同期基准 {number(forecast.get('base_brier'), '.4f')}。到期缺数 {forecast.get('unresolved', 0)} 次。"
+    )
+    lines += [
+        "",
+        "## 研究边界",
+        "",
+        "须人工补查的范围包括" + "、".join(s["manual"]) + "。" if s["manual"] else "",
+        s["cautions"],
+        "各指标的抓取版本、清洗时间和报表可用日见同目录快照。没有自动交易动作。",
+    ]
+    return "\n".join(lines)
+
+
+def preview() -> list[dict[str, object]]:
+    """List the two most recent research packets without running any data jobs."""
+    folder = private_dir("research", create=False)
+    now = datetime.now(LOCAL)
+    packets = []
+    for path, snapshot in islice(records(folder, "research", now), 2):
+        packet = {
+            k: snapshot.get(k) for k in ("as_of", "created_at", "monthly", "quarterly")
+        }
+        packet["snapshot"] = str(path)
+        for key in ("report", "analysis"):
+            doc = path.with_name(f"{key}.private.md")
+            if doc.is_symlink():
+                raise PermissionError("refusing linked research document")
+            packet[key] = (
+                str(doc)
+                if doc.is_file() and doc.stat().st_mtime <= now.timestamp()
+                else None
+            )
+        packets.append(packet)
+    return packets
+
+
+def china_failures() -> list[str]:
+    """Refresh due official releases once, independently of the monthly display cadence."""
+    try:
+        with storage.lock(pit.DATA):
+            result = china_macro.refresh(
+                pit.DATA,
+                FEEDS,
+                datetime.now(LOCAL),
+                clock=lambda: datetime.now(LOCAL),
+            )
+    except (OSError, ValueError):
+        return ["cn_official"]
+    return [f"cn_official/{feed}" for feed in sorted(result["errors"])]
+
+
+def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
+    folder = private_dir("research")
+    now = datetime.now(LOCAL)
+    universe = pit.local_record(folder / "universe.private.json", now)
+    registry = instruments.resolve(universe)
+    catalog = subjects.catalog(registry, local=universe.get("research"))
+    old = previous(folder, "research", now) or {}
+    keys = periods(now)
+    monthly = full or old.get("periods", {}).get("month") != keys["month"]
+    quarterly = full or old.get("periods", {}).get("quarter") != keys["quarter"]
+    specs = monitor.WEEKLY + (monitor.MONTHLY if monthly else ())
+    failed = refresh(specs) if fetch else []
+    if fetch:
+        failed.extend(china_failures())
+    when = datetime.now(LOCAL)
+    panel = monitor.macro_panel(specs, when, pit.DATA)
+    prices = monitor.prices_panel(
+        instruments.groups_for_prices(registry), when, pit.DATA
+    )
+    history = monitor.weekly_valuations(prices, old.get("pe_history", {}))
+    s: dict = {
+        "versions": [
+            monitor.VERSION,
+            macro_inputs.VERSION,
+            instruments.version(),
+            subjects.VERSION,
+            report_index.VERSION,
+            evidence.VERSION,
+            reviews.VERSION,
+            tracking.VERSION,
+            commodities.VERSION,
+            valuation.VERSION,
+            credit.MODEL,
+        ],
+        "periods": keys,
+        "monthly": monthly,
+        "quarterly": quarterly,
+        "fetch_failed": failed,
+        "prices": prices,
+        "commodities": commodities.weekly(when, pit.DATA),
+        "pe_history": history,
+        "macro": panel,
+        "last_macro": old.get("last_macro", {}) | panel,
+        "instruments": registry,
+        "subject_ids": sorted(catalog),
+        "subject_names": {
+            k: v["name"] for k, v in catalog.items() if k not in registry
+        },
+        "local_subjects": {
+            k: v for k, v in catalog.items() if v.get("origin") == "local"
+        },
+        "research": evidence.context(pit.DATA, when, old.get("research", {})),
+        "benchmarks": instruments.benchmarks(registry),
+        "manual": universe.get("manual", []),
+        "cautions": universe.get("cautions", ""),
+    }
+    if monthly:
+        s["versions"].append(official.VERSION)
+        s["china_macro"] = official.monthly(when, pit.DATA)
+    s["commodity_coverage"] = commodities.coverage(s["commodities"], panel)
+    s["tracking"] = reviews.agenda(
+        s, old, tracking.history(folder, when), when, full=full, catalog=catalog
+    )
+    try:
+        s["forecast"] = credit.archive(when, probability)
+    except FileNotFoundError:
+        s["forecast"] = {}
+    # The catalog is the set of possible questions. Only index what this packet covers.
+    covered = {sid for sid, row in registry.items() if not row.get("retired")}
+    covered.update(n["instrument_id"] for n in s["tracking"]["pending"])
+    covered.update(sid for e in s["research"]["events"] for sid in e["subjects"])
+    covered.update(
+        sid
+        for sid, row in catalog.items()
+        if row["kind"] == "raw_series"
+        and panel.get(row["series"], {}).get("value") is not None
+    )
+    covered.update(
+        subjects.china_id(feed, field)
+        for feed, row in s.get("china_macro", {}).get("releases", {}).items()
+        for field, value in row["values"].items()
+        if value is not None
+    )
+    s["research"]["subjects"] = sorted(covered)
+    return publish(folder, "research", when, s, render(s, old, when))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--preview", action="store_true", help="list recent packets only"
+    )
+    parser.add_argument("--refresh", action="store_true")
+    parser.add_argument(
+        "--full", action="store_true", help="include monthly and quarterly panels"
+    )
+    parser.add_argument(
+        "--probability", type=float, help="AI estimate for the public credit event"
+    )
+    args = parser.parse_args()
+    if args.preview:
+        if args.refresh or args.full or args.probability is not None:
+            parser.error("--preview must be used alone")
+        print(json.dumps(preview(), ensure_ascii=False, indent=2))
+    else:
+        print(run(args.refresh, args.probability, args.full))

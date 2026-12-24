@@ -22,7 +22,7 @@ Sources and series:
   Gürkaynak–Sack–Wright TIPS curve, ``tips``), ``hlw`` (NY Fed Holston–Laubach–Williams r*,
   ``estimates``), ``lm`` (Richmond Fed Lubik–Matthes r*, ``estimates``), ``shiller`` (Shiller
   ``ie_data``: price, earnings, CPI, CAPE; read with ``xlrd``) and ``worldbank``
-  (Pink Sheet monthly averages, ``cmo``: gold, Brent, copper). Model outputs (DKW, HLW, LM) are
+  (Pink Sheet monthly averages, ``cmo``: metals, energy and grains). Model outputs (DKW, HLW, LM) are
   re-estimated without official archives, so storing every fetch is the only record of what
   they said at the time. China / Hong Kong sources live in ``finqc.ingest.macro_cnhk``; euro
   area, Japan and UK sources (and the extra FRED series they read) in ``finqc.ingest.macro_intl``.
@@ -37,6 +37,10 @@ Usage (from the repository root)::
     python -m finqc.ingest.macro                                # every source and series
     python -m finqc.ingest.macro --source fred --series VIXCLS  # a subset
     python -m finqc.ingest.macro --root data/macro
+
+Within one ``FINQC_MACRO_BATCH`` (set by ``jobs/long_term.sh --sync``) a series already fetched
+successfully is reused instead of downloaded again; see `finqc.ingest.macro_batch`. Callers
+that collect (source, series) pairs should group them with `plan` and fetch with `run_plan`.
 """
 
 from __future__ import annotations
@@ -47,11 +51,12 @@ import importlib
 import io
 import json
 import math
+import os
 import re
 import sys
 import time
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from itertools import pairwise
@@ -64,6 +69,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
 from lxml import etree
+
+from finqc.ingest import macro_batch
 
 ROOT = Path("data/macro")
 STAMP = "%Y%m%dT%H%M%SZ"
@@ -113,7 +120,13 @@ DKW_COLUMNS = {
 }
 #: GSW TIPS curve columns: par real yield and par breakeven at 10 years, 5y5y forward real.
 GSW_COLUMNS = {"TIPSPY10": "tips10", "BKEVENPY10": "bkeven10", "TIPS5F5": "tips5f5"}
-WORLDBANK_LABELS = {"gold": "Gold", "brent": "Crude oil, Brent", "copper": "Copper"}
+WORLDBANK_LABELS = {
+    "gold": "Gold", "brent": "Crude oil, Brent", "copper": "Copper",
+    "aluminum": "Aluminum", "nickel": "Nickel", "zinc": "Zinc", "tin": "Tin",
+    "iron_ore": "Iron ore, cfr spot", "silver": "Silver", "coal_au": "Coal, Australian",
+    "gas_us": "Natural gas, US", "gas_eu": "Natural gas, Europe",
+    "maize": "Maize", "wheat": "Wheat, US HRW", "soybeans": "Soybeans",
+}
 XLSX_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 XLSX_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 EXCEL_EPOCH = pd.Timestamp("1899-12-30")
@@ -376,16 +389,18 @@ def parse_worldbank(content: bytes) -> pd.DataFrame:
     )
     if header is None:
         raise MacroError("no Gold column in the Pink Sheet")
-    where = {
-        name: next(k for k, v in grid[header].items() if v.strip() == label)
-        for name, label in WORLDBANK_LABELS.items()
-    }
+    fields = {v.strip(): k for k, v in grid[header].items()}
+    # Keep the original macro-position inputs usable if a new benchmark is retired.
+    for required in ("gold", "brent", "copper"):
+        if WORLDBANK_LABELS[required] not in fields:
+            raise MacroError(f"missing Pink Sheet column: {required}")
+    where = {name: fields.get(label) for name, label in WORLDBANK_LABELS.items()}
     rows = []
     for cells in grid.values():
         key = cells.get("A", "")
         if re.fullmatch(r"\d{4}M\d{2}", key):
             day = date(int(key[:4]), int(key[5:]), 1)
-            rows.append([day] + [_number(cells.get(col)) for col in where.values()])
+            rows.append([day] + [_number(cells.get(col)) if col else math.nan for col in where.values()])
     return _finish(pd.DataFrame(rows, columns=["date", *where]))
 
 
@@ -483,6 +498,10 @@ POSITION_FRED = (
     "DTWEXBGS", "DEXJPUS", "SOFR", "IORB", "WALCL", "WTREGEN", "RRPONTSYD",
     # commodities
     "DCOILBRENTEU",
+    # Long-horizon research (opt-in, not part of DAILY).
+    "PCEC96", "DSPIC96", "PRS85006173", "LES1252881600Q", "OPHNFB",
+    "GDP", "GDPC1", "M2V", "TDSP", "GFDEGDQ188S", "A091RC1Q027SBEA",
+    "DRCCLACBS", "AD01RC1Q027SBEA", "UNRATE", "M2SL", "DEXCHUS", "DEXHKUS",
 )
 
 
@@ -548,6 +567,7 @@ def _register(module: str, label: str) -> None:
 
 _register("macro_cnhk", "China/HK")
 _register("macro_intl", "euro area / Japan / UK")
+_register("shfe", "SHFE weekly futures and warehouse reports")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -621,6 +641,7 @@ def store(
     url: str,
     frame: pd.DataFrame,
     fetched_at: datetime,
+    batch: str | None = None,
 ) -> dict[str, Any]:
     """Validate and store one fetch; write a new vintage only if its content changed."""
     frame = validate(frame, SOURCES[source].columns)
@@ -648,6 +669,8 @@ def store(
         "sha256": sha,
         "written": written,
     }
+    if batch:
+        record["batch"] = batch
     with (directory / "fetch.jsonl").open("a") as log:
         log.write(json.dumps(record) + "\n")
     return record
@@ -659,22 +682,73 @@ def run(
     series: Sequence[str] | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> list[dict[str, Any]]:
-    """Fetch every selected series; a failure is recorded and the rest continue."""
+    """Fetch every selected series; a failure is recorded and the rest continue.
+
+    Inside an active batch a series fetched successfully earlier in the batch is returned with
+    ``reused: True`` (and ``written: False``) instead of being downloaded again."""
     results: list[dict[str, Any]] = []
+    # Read the clock only when a batch may apply: callers pass finite test clocks.
+    batch = macro_batch.current(now()) if os.environ.get(macro_batch.ENV) else None
     for source in sources:
         spec = SOURCES[source]
         for name in spec.series:
             if series and name not in series:
                 continue
             try:
-                url, frame = spec.fetch(name)
-                record = store(root, source, name, url, frame, now())
+                with macro_batch.series_lock(root, source, name):
+                    old = (
+                        macro_batch.reusable(root, source, name, spec.columns, batch)
+                        if batch else None
+                    )
+                    if old:
+                        results.append({"ok": True, "reused": True} | old | {"written": False})
+                        continue
+                    url, frame = spec.fetch(name)
+                    record = store(
+                        root, source, name, url, frame, now(), batch.id if batch else None
+                    )
                 results.append({"ok": True} | record)
             except Exception as error:  # noqa: BLE001 -- one series failing must not stop the rest
                 results.append(
                     {"ok": False, "source": source, "series": name, "error": str(error)}
                 )
     return results
+
+
+def plan(
+    pairs: Iterable[tuple[str, str]],
+) -> tuple[dict[str, tuple[str, ...]], list[str]]:
+    """Group requested (source, series) pairs by source for `run_plan`.
+
+    Returns ``({source: series in SOURCES order}, unknown)``, where `unknown` lists the
+    ``source/series`` requests no registered source serves, so callers report them as missing
+    instead of `run` skipping them silently."""
+    wanted: dict[str, set[str]] = {}
+    for source, name in pairs:
+        wanted.setdefault(source, set()).add(name)
+    planned: dict[str, tuple[str, ...]] = {}
+    unknown: list[str] = []
+    for source in [s for s in SOURCES if s in wanted] + sorted(set(wanted) - set(SOURCES)):
+        names = wanted[source]
+        known = SOURCES[source].series if source in SOURCES else ()
+        unknown += [f"{source}/{n}" for n in sorted(names - set(known))]
+        if chosen := tuple(n for n in known if n in names):
+            planned[source] = chosen
+    return planned, unknown
+
+
+def run_plan(
+    root: Path,
+    planned: Mapping[str, Sequence[str] | None],
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> list[dict[str, Any]]:
+    """`run` each source on exactly its own series (None: all of them; empty: none)."""
+    return [
+        result
+        for source, names in planned.items()
+        if names is None or names
+        for result in run(root, [source], names, now=now)
+    ]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

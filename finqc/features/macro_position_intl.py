@@ -49,6 +49,7 @@ from collections.abc import Callable
 import numpy as np
 import pandas as pd
 
+from finqc.features import macro_inputs as mi
 from finqc.features import pit
 from finqc.features.macro_position import (
     AlertRule,
@@ -61,8 +62,8 @@ from finqc.features.macro_position import (
     Grade,
     Input,
     Known,
+    MarketColumn,
     MissingInput,
-    Obs,
     Pillar,
     drop_stale_history,
     kchange,
@@ -71,7 +72,7 @@ from finqc.features.macro_position import (
 
 R = pit.Release
 D1 = R("D", 1)
-H10 = R("D", 7)  # H.10 dollar rates, released weekly
+H10 = mi.H10  # H.10 dollar rates, released weekly
 
 
 def _in(
@@ -100,10 +101,10 @@ INPUTS: tuple[Input, ...] = (
         "OECD German long-term rate, monthly average (1956+)"),
     _in("ea_it10_m", "fred", "IRLTLT01ITM156N", R("M", 40), "A",
         "OECD Italian long-term rate, monthly average (1991+)"),
-    _in("ea_hicp", "eurostat", "hicp_ea", R("M", 8), "B", "HICP y/y, flash for the latest month"),
+    Input.of("ea_hicp", mi.EA_HICP, "B", "HICP y/y, flash for the latest month"),
     _in("ea_core", "eurostat", "hicp_core_ea", R("M", 8), "B",
         "HICP excl. energy, food, alcohol and tobacco y/y (2000-12+)"),
-    _in("ea_unemp", "eurostat", "unemp_ea", R("M", 35), "B", "unemployment rate, SA (2000+)"),
+    Input.of("ea_unemp", mi.EA_UNEMP, "B", "unemployment rate, SA (2000+)"),
     _in("ea_assets", "fred", "ECBASSETSW", R("W", 6), "A", "Eurosystem total assets, weekly"),
     _in("ea_eurusd", "fred", "DEXUSEU", H10, "A", "USD per EUR, H.10", max_age=17),
     # --- Japan
@@ -114,8 +115,7 @@ INPUTS: tuple[Input, ...] = (
         history_only=True),
     _in("jp_jgb2", "mof", "jgb", D1, "A", "MOF constant-maturity 2Y (1974-09+)", column="y2"),
     _in("jp_jgb10", "mof", "jgb", D1, "A", "MOF constant-maturity 10Y (1986-07+)", column="y10"),
-    _in("jp_cpi", "statjp", "cpi", R("M", 25), "B", "national CPI y/y, all items (2021+)",
-        column="all"),
+    Input.of("jp_cpi", mi.JP_CPI, "B", "national CPI y/y, all items (2021+)"),
     _in("jp_core", "statjp", "cpi", R("M", 25), "B",
         "national CPI y/y less food (excl. alcohol) and energy (2021+)", column="core"),
     _in("jp_cpi_oecd", "fred", "CPALTT01JPM659N", R("M", 25), "B",
@@ -123,10 +123,10 @@ INPUTS: tuple[Input, ...] = (
         history_only=True),
     _in("jp_core_oecd", "fred", "JPNCPICORMINMEI", R("M", 25), "B",
         "OECD Japan CPI less food and energy, index (to 2021-06)", history_only=True),
-    _in("jp_unemp", "fred", "LRHUTTTTJPM156S", R("M", 70), "B",
-        "OECD copy of the Labour Force Survey rate, SA", max_age=110),
+    Input.of("jp_unemp", mi.JP_UNEMP, "B", "OECD copy of the Labour Force Survey rate, SA",
+             max_age=110),
     _in("jp_assets", "fred", "JPNASSETS", R("M", 10), "A", "BoJ total assets, 100m yen (1998-04+)"),
-    _in("jp_usdjpy", "fred", "DEXJPUS", H10, "A", "JPY per USD, H.10", max_age=17),
+    Input.of("jp_usdjpy", mi.USDJPY, "A", "JPY per USD, H.10", max_age=17),
     # --- United Kingdom
     _in("uk_bank_rate", "boe", "rates", R("D", 3), "A", "Bank Rate (1975+)", column="bank_rate"),
     _in("uk_gilt5", "boe", "rates", R("D", 3), "A", "BoE nominal 5Y spot (1982+)", column="y5"),
@@ -134,24 +134,25 @@ INPUTS: tuple[Input, ...] = (
         column="y10"),
     _in("uk_real10", "boe", "rates", R("D", 3), "A", "BoE real (RPI) 10Y spot (1985+)",
         column="real10"),
-    _in("uk_cpi", "ons", "cpi_uk", R("M", 23), "B", "CPI 12-month rate (1989+)"),
+    Input.of("uk_cpi", mi.UK_CPI, "B", "CPI 12-month rate (1989+)"),
     _in("uk_core", "ons", "core_uk", R("M", 23), "B",
         "CPI excl. energy, food, alcohol and tobacco 12-month rate (1989+)"),
-    _in("uk_unemp", "ons", "unemp_uk", R("M", 80), "B",
-        "unemployment rate 16+, SA, three months to the month; LFS published late", max_age=115),
+    Input.of("uk_unemp", mi.UK_UNEMP, "B",
+             "unemployment rate 16+, SA, three months to the month; LFS published late",
+             max_age=115),
     _in("uk_gbpusd", "fred", "DEXUSUK", H10, "A", "USD per GBP, H.10", max_age=17),
     # --- United States, for the cross-country rows (same FRED series as the US region,
     #     separate keys so both regions can run together)
-    _in("xc_tar_u", "fred", "DFEDTARU", D1, "A"),
-    _in("xc_tar_l", "fred", "DFEDTARL", D1, "A"),
-    _in("xc_tar", "fred", "DFEDTAR", D1, "A", "point target, discontinued 2008-12",
-        history_only=True),
-    _in("xc_ff_m", "fred", "FEDFUNDS", R("M", 1), "A", "effective rate before the 1982 target",
-        history_only=True),
-    _in("xc_ust2", "fred", "DGS2", D1, "A"),
-    _in("xc_ust10", "fred", "DGS10", D1, "A"),
-    _in("xc_tips10", "fred", "DFII10", D1, "A"),
-    _in("xc_core_cpi", "fred", "CPILFESL", R("M", 15), "B"),
+    Input.of("xc_tar_u", mi.FED_TARGET_UPPER, "A"),
+    Input.of("xc_tar_l", mi.FED_TARGET_LOWER, "A"),
+    Input.of("xc_tar", mi.FED_TARGET, "A", "point target, discontinued 2008-12",
+             history_only=True),
+    Input.of("xc_ff_m", mi.FED_FUNDS_M, "A", "effective rate before the 1982 target",
+             history_only=True),
+    Input.of("xc_ust2", mi.UST2, "A"),
+    Input.of("xc_ust10", mi.UST10, "A"),
+    Input.of("xc_tips10", mi.TIPS10, "A"),
+    Input.of("xc_core_cpi", mi.US_CORE_CPI, "B"),
 )
 
 _SPECS = {i.key: i for i in INPUTS}
@@ -161,18 +162,10 @@ _SPECS = {i.key: i for i in INPUTS}
 # Local ETF closes (US-listed, so in dollars: currency moves are part of the reading)
 
 
-def _local_close(symbol: str) -> Callable[[pd.Timestamp], Obs]:
-    def load(asof: pd.Timestamp) -> Obs:
-        values = pit.asof(pit.close("us", symbol), asof).dropna()
-        return Obs(values, pd.Series(values.index, index=values.index), "D")
-
-    return load
-
-
-LOADERS: dict[str, Callable[[pd.Timestamp], Obs]] = {
-    "ea_fez": _local_close("FEZ.US"),
-    "jp_ewj": _local_close("EWJ.US"),
-    "uk_ewu": _local_close("EWU.US"),
+LOADERS = {
+    "ea_fez": MarketColumn("us", "FEZ.US"),
+    "jp_ewj": MarketColumn("us", "EWJ.US"),
+    "uk_ewu": MarketColumn("us", "EWU.US"),
 }
 
 

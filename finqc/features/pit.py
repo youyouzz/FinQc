@@ -33,12 +33,14 @@ columns. `macro()` reads the latest vintage, or the latest fetched on or before 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator
+import json
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
@@ -164,7 +166,8 @@ def _vintages(folder: Path) -> list[tuple[datetime, Path]]:
     found = []
     for path in folder.glob("*.parquet"):
         try:
-            fetched = datetime.strptime(path.stem, VINTAGE_FORMAT).replace(tzinfo=UTC)
+            fmt = "%Y%m%dT%H%M%S.%fZ" if "." in path.stem else VINTAGE_FORMAT
+            fetched = datetime.strptime(path.stem, fmt).replace(tzinfo=UTC)
         except ValueError:
             continue
         found.append((fetched, path))
@@ -282,6 +285,18 @@ def period_end(index: pd.DatetimeIndex, period: str) -> pd.DatetimeIndex:
     if period == "Q":
         return index + pd.offsets.QuarterEnd(0)
     raise ValueError(f"unknown period: {period}")
+
+
+def stale_on(observed: date, as_of: date, max_age_days: int, period: str = "D") -> bool:
+    """Age from period end. Publication and acquisition eligibility are checked separately."""
+    if max_age_days < 0:
+        raise ValueError("max_age_days must be non-negative")
+    end = (
+        observed
+        if period in ("D", "W")
+        else period_end(pd.DatetimeIndex([observed]), period)[0].date()
+    )
+    return (as_of - end).days > max_age_days
 
 
 def published(index: pd.DatetimeIndex, release: Release) -> pd.DatetimeIndex:
@@ -441,6 +456,7 @@ def fundamentals(
     view: str = "ttm",
     vintage: datetime | None = None,
     availability: str = VENDOR,
+    source_ids: list[str] | None = None,
     root: Path = DATA,
 ) -> pd.DataFrame:
     """Company statements from one vintage of `finqc.ingest.fundamentals`.
@@ -449,7 +465,8 @@ def fundamentals(
     by instrument and availability. `instrument_id` comes from the market's cleaned instrument
     list; statements of securities outside it are dropped. `availability` names the rule that
     sets `available_date` (`apply_availability`; default `vendor`, IndexOne's dates); it is
-    recorded in `attrs["availability"]` next to `attrs["vintage"]`. Publication timing at a
+    recorded in `attrs["availability"]` next to `attrs["vintage"]`. Optional `source_ids`
+    limits the Parquet read to a watchlist without changing availability. Publication timing at a
     session is applied by `finqc.features.fundamentals.FundamentalTable`, not here.
     """
     if market not in _FUNDAMENTAL_MARKETS:
@@ -465,7 +482,8 @@ def fundamentals(
         vintages = [v for v in vintages if v[0] <= cutoff]
     if not vintages:
         raise FileNotFoundError(f"no fundamentals vintage under {folder}")
-    statements = pd.read_parquet(vintages[-1][1])
+    filters = None if source_ids is None else [("source_id", "in", source_ids)]
+    statements = pd.read_parquet(vintages[-1][1], filters=filters)
     instruments = root / "market" / market / "clean" / "instruments.parquet"
     ids = pd.read_parquet(instruments, columns=["instrument_id", "source_id"])
     out = statements.merge(ids.dropna().drop_duplicates("source_id"), on="source_id")
@@ -700,3 +718,308 @@ def hk_market_daily(*, root: Path = DATA, top: int = 200) -> pd.DataFrame:
     out = totals.merge(breadth, on="session", how="left")
     out.index = pd.DatetimeIndex(pd.to_datetime(out.pop("session")), name="session")
     return out.sort_index()[["breadth200", "market_cap", "turnover"]]
+
+
+# Forward monitoring. An exact timestamp is required even for a same-day revision.
+def _utc(when: datetime) -> datetime:
+    if when.utcoffset() is None:
+        raise ValueError("an aware cutoff is required")
+    return when.astimezone(UTC)
+
+
+def released_frame(
+    source: str,
+    series: str,
+    release: Release,
+    when: datetime,
+    *,
+    root: Path = DATA,
+) -> pd.DataFrame:
+    """Keep related fields on the same available row and vintage, including missing cells."""
+    cutoff = _utc(when)
+    folder = root / "macro" / source / series
+    versions = [v for v in _vintages(folder) if v[0] <= cutoff]
+    if not versions:
+        raise FileNotFoundError(folder)
+    frame = pq.read_table(versions[-1][1]).to_pandas()
+    index = pd.DatetimeIndex(pd.to_datetime(frame.pop("date")), name="date")
+    if index.has_duplicates:
+        raise ValueError(f"{source}/{series} repeats an observation date")
+    frame.index = index
+    days = published(index, release)
+    result = frame[days <= pd.Timestamp(cutoff.date())].sort_index()
+    result.attrs["vintage"] = versions[-1][1].name
+    return result
+
+
+def released(
+    source: str,
+    series: str,
+    release: Release,
+    when: datetime,
+    column: str = "value",
+    *,
+    root: Path = DATA,
+) -> pd.Series:
+    """No hindsight fallback. Both the fetch and the publication lag must have elapsed."""
+    frame = released_frame(source, series, release, when, root=root)
+    return frame[column].astype(float).dropna().rename(f"{series}.{column}")
+
+
+def china_versions(
+    feed: str, when: datetime, *, root: Path = DATA, latest_only: bool = False
+) -> Iterator[dict[str, Any]]:
+    """Official bulletin versions available by an exact instant, in acquisition order.
+
+    Each Parquet vintage has the full history, including its publication and observation
+    metadata. A row copied unchanged into a later vintage is not another release.
+    """
+    cutoff = _utc(when)
+    today = cutoff.astimezone(ZoneInfo("Asia/Shanghai")).date()
+    if not feed.replace("_", "").isalnum():
+        raise ValueError("invalid release group")
+    paths = [
+        p
+        for stamp, p in _vintages(root / "macro" / "cn_official" / feed)
+        if stamp <= cutoff
+    ]
+    previous: dict[str, int] = {}
+    for path in paths[-1:] if latest_only else paths:
+        for record in pq.read_table(path).to_pylist():
+            label = record["period"]
+            if previous.get(label) == record["id"]:
+                continue
+            if (
+                date.fromisoformat(record["published"]) > today
+                or _utc(datetime.fromisoformat(record["seen"])) > cutoff
+            ):
+                continue
+            previous[label] = record["id"]
+            record.pop("date")
+            metadata = {
+                k: record.pop(k) for k in ("id", "period", "published", "seen", "url")
+            }
+            yield dict(
+                metadata,
+                feed=feed,
+                values={k: x for k, x in record.items() if x is not None},
+            )
+
+
+def china_releases(
+    feeds: Iterable[str], when: datetime, *, root: Path = DATA
+) -> dict[str, dict[str, dict]]:
+    """Latest actually acquired edition of each period. No fallback to revised history."""
+    result = {}
+    for feed in feeds:
+        versions = china_versions(feed, when, root=root, latest_only=True)
+        rows = {row["period"]: row for row in versions}
+        if rows:
+            result[feed] = rows
+    return result
+
+
+_CHINA_METADATA = frozenset({"date", "id", "period", "published", "seen", "url"})
+
+
+def china_fields(when: datetime, *, root: Path = DATA) -> dict[str, set[str]]:
+    """Fields each stored bulletin feed defined in any vintage by an exact instant.
+
+    Includes fields or feeds a source no longer publishes, so history keeps its own meaning.
+    """
+    cutoff = _utc(when)
+    home = root / "macro" / "cn_official"
+    result: dict[str, set[str]] = {}
+    for folder in sorted(home.iterdir()) if home.is_dir() else ():
+        if (
+            folder.is_symlink()
+            or not folder.is_dir()
+            or not folder.name.replace("_", "").isalnum()
+        ):
+            continue
+        for stamp, path in _vintages(folder):
+            if stamp <= cutoff:
+                names = set(pq.read_schema(path).names) - _CHINA_METADATA
+                result.setdefault(folder.name, set()).update(names)
+    return result
+
+
+def china_forecasts(when: datetime, *, root: Path, ledger: Path) -> list[dict]:
+    """Original issue times survive a local migration, regardless of file copy times."""
+    cutoff = _utc(when)
+    paths = [root / "macro" / "cn_official" / "imported_forecasts.json"]
+    last = cutoff.astimezone(ZoneInfo("Asia/Shanghai")).strftime(
+        "%Y%m%d-china-macro-%H%M%S%f"
+    )
+    paths.extend(
+        p for p in ledger.glob("????????-china-macro-*.json") if p.stem <= last
+    )
+    result = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        if path.is_symlink():
+            raise PermissionError("refusing linked forecast")
+        packet = json.loads(path.read_text(encoding="utf-8"))
+        for row in packet["forecasts"]:
+            if _utc(datetime.fromisoformat(row["made"])) <= cutoff:
+                result.append(row)
+    # Newest issue first; the metrics of one issue in ascending order, as originally listed.
+    result.sort(key=lambda r: r["metric"])
+    return sorted(result, key=lambda r: r["made"], reverse=True)
+
+
+def local_record(path: Path, when: datetime) -> dict[str, Any]:
+    """A dated local input or archived report. Never use a later report for comparison."""
+    cutoff = _utc(when)
+    if path.is_symlink() or path.stat().st_mtime > cutoff.timestamp():
+        raise ValueError("unavailable local record")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        date.fromisoformat(record["as_of"])
+        > cutoff.astimezone(ZoneInfo("Asia/Shanghai")).date()
+    ):
+        raise ValueError("future record")
+    if (
+        "created_at" in record
+        and _utc(datetime.fromisoformat(record["created_at"])) > cutoff
+    ):
+        raise ValueError("future record")
+    return record
+
+
+def closed_day(market: str, when: datetime) -> date:
+    zone, hour = {
+        "us": ("America/New_York", 16),
+        "hk": ("Asia/Hong_Kong", 16),
+        "cn": ("Asia/Shanghai", 15),
+    }[market]
+    local = _utc(when).astimezone(ZoneInfo(zone))
+    return local.date() - timedelta(days=int(local.hour < hour))
+
+
+def watch_prices(
+    market: str,
+    symbols: list[str],
+    when: datetime,
+    *,
+    root: Path = DATA,
+) -> pd.DataFrame:
+    """Clean tradeable quotes, with their actual, unadjusted currency price and adjusted history.
+
+    Clean stores are rolling, not historical vintages. Refuse to replay an older report on a
+    newer clean, or use A-share updates which have not passed cleaning yet.
+    """
+    end = closed_day(market, when)
+    base = root / "market" / market
+    if market == "cn":
+        base /= "full-a"
+    clean = base / "clean"
+    meta = clean / "clean.json"
+    manifest = json.loads(meta.read_text())
+    created = _utc(datetime.fromisoformat(manifest["created_at"]))
+    if created > _utc(when):
+        raise FileNotFoundError("no eligible clean")
+    if not symbols:
+        raise ValueError("empty watchlist")
+    marks = ",".join("?" for _ in symbols)
+    with _duckdb_spill(root) as con:
+        if market == "cn":
+            for dataset, fields in (
+                ("daily", "close, vol"),
+                ("adj_factor", "adj_factor"),
+                ("daily_basic", "pe_ttm"),
+            ):
+                if any(
+                    p.stat().st_mtime > created.timestamp()
+                    for p in (base / "updates" / dataset).glob("*.parquet")
+                ):
+                    raise FileNotFoundError("A-share updates await cleaning")
+                con.execute(
+                    f"""CREATE TEMP TABLE w_{dataset} AS
+                    SELECT ts_code, trade_date, {fields} FROM {_cn_table(root, dataset)}
+                    WHERE ts_code IN ({marks}) AND trade_date <= ?""",
+                    [*symbols, end.strftime("%Y%m%d")],
+                )
+            frame = con.execute(
+                """
+                SELECT d.ts_code AS symbol, strptime(d.trade_date, '%Y%m%d')::DATE AS session,
+                       d.close, d.close * f.adj_factor AS adjusted, b.pe_ttm AS pe
+                FROM w_daily d JOIN w_adj_factor f USING (ts_code, trade_date)
+                LEFT JOIN w_daily_basic b USING (ts_code, trade_date)
+                WHERE d.vol > 0 AND d.close > 0 AND f.adj_factor > 0
+                  AND NOT EXISTS (SELECT 1 FROM read_parquet(?) x WHERE x.ts_code = d.ts_code
+                      AND strptime(d.trade_date, '%Y%m%d')::DATE BETWEEN x.start_date AND x.end_date)
+                ORDER BY symbol, session""",
+                [str(clean / "exclusions.parquet")],
+            ).df()
+        else:
+            frame = con.execute(
+                f"""
+                SELECT symbol, source_id, session, close, adj_close AS adjusted, market_cap
+                FROM read_parquet(?) WHERE symbol IN ({marks}) AND session <= ?
+                  AND tradable AND close > 0 AND adj_close > 0
+                  AND NOT coalesce(price_imprecise, false) AND NOT coalesce(adj_imprecise, false)
+                ORDER BY symbol, session""",
+                [str(clean / "daily.parquet"), *symbols, end],
+            ).df()
+            # A re-used ticker must not inherit the predecessor's price history.
+            frame = frame[
+                frame.source_id == frame.groupby("symbol").source_id.transform("last")
+            ]
+    if json.loads(meta.read_text()) != manifest:
+        raise RuntimeError("clean changed during read")
+    if frame.duplicated(["symbol", "session"]).any():
+        raise ValueError("ambiguous quote")
+    frame.attrs["clean"] = manifest["created_at"]
+    return frame
+
+
+def report_record(
+    path: Path, when: datetime, *, root: Path, files: tuple[str, ...]
+) -> dict[str, Any] | None:
+    """Read a published report manifest and verify only its caller-selected siblings.
+
+    The manifest is a commit marker. Do not let a file name inside it select a path.
+    Reject aliases, future records, unpublished files and mismatched content.
+    """
+    cutoff = _utc(when)
+    if root.is_symlink() or any(
+        (root / part).is_symlink() for part in path.relative_to(root).parents
+    ):
+        return None
+    if (
+        path.is_symlink()
+        or not path.is_file()
+        or path.stat().st_mtime > cutoff.timestamp()
+    ):
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        return None
+    meta = payload.get("manifest", payload)
+    if not isinstance(meta, dict):
+        return None
+    if meta is not payload and any(
+        payload.get(key) != meta.get(key) for key in ("as_of", "created_at")
+    ):
+        return None
+    if "as_of" not in meta or "created_at" not in meta:
+        return None
+    as_of = date.fromisoformat(meta["as_of"])
+    created = _utc(datetime.fromisoformat(meta["created_at"]))
+    if created > cutoff or as_of > cutoff.astimezone(ZoneInfo("Asia/Shanghai")).date():
+        return None
+    expected = meta["files"]
+    if not isinstance(expected, dict) or set(expected) != set(files):
+        return None
+    for name in files:
+        item = path.with_name(name)
+        if (
+            item.is_symlink()
+            or not item.is_file()
+            or item.stat().st_mtime > cutoff.timestamp()
+            or hashlib.sha256(item.read_bytes()).hexdigest() != expected[name]
+        ):
+            return None
+    return meta

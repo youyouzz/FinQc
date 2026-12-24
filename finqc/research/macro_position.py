@@ -2,11 +2,19 @@
 
     python -m finqc.research.macro_position                          # as of today, all regions
     python -m finqc.research.macro_position --asof 2026-12-05 --fetch
-    python -m finqc.research.macro_position --regions us --out /tmp/mp
+    python -m finqc.research.macro_position --regions us --out /tmp/mp   # -> /tmp/mp/<asof>/us/<run>/
 
 Reads the factor sets in `finqc.features.macro_position_us`, `..._cnhk` and `..._intl`, ranks
 every factor against its own month-end history in three windows (full / since 1990 / last 10
-years), and writes `<out>/<asof>.md` and `<asof>.json` (default `data/reports/macro_position/`).
+years), and archives each run as an MD + JSON pair (default `data/reports/macro_position/`):
+
+    <out>/<asof>/<scope>/<run_id>/report.md, report.json, manifest.json
+
+`scope` is the normalised region list in canonical order (`us+cnhk+intl` by default) and `run_id`
+is `YYYYMMDDTHHMMSSffffffZ-<8 hex>` (UTC creation time + random token), so runs on the same day
+for other regions, or reruns of the same scope, never overwrite each other. A run is written in a
+temporary sibling directory and published with one rename; readers see a complete pair or nothing.
+Flat `<out>/<asof>.md` / `.json` files written by earlier versions are left untouched.
 
 The report is descriptive. It has no total score and no cross-pillar number, by design: the
 research behind it (docs/macro-position.md) found that composites and analogs do not predict.
@@ -26,17 +34,22 @@ Rules (docs/macro-position/audit_design.md §A.2):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import math
+import os
+import re
+import secrets
+import shutil
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from finqc.features import pit
+from finqc.features import macro_inputs, pit
 from finqc.features.macro_position import (
     NOT_YET,
     Context,
@@ -50,6 +63,8 @@ from finqc.features.macro_position import (
     check_state,
     read_factor,
 )
+from finqc.research import evidence, report_index
+from finqc.research.archive import LOCAL
 
 #: @2 (2026-12-10): the US `pol` block is a checklist panel, no longer a pillar; panels leave out
 #: non-headline factors as the extremes list does; intl region.
@@ -239,11 +254,11 @@ def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = p
     ctx = Context(fs.inputs, asof, root=root, loaders=fs.loaders)
     readings = {f.id: read_factor(f, ctx) for f in fs.factors}
     factors = {f.id: f for f in fs.factors}
-    # Hindsight matters only for inputs that revise (grade B/C): market prices do not.
+    # The PIT reader determines whether a version was available at the cutoff.
     hindsight = {
         f.id for f in fs.factors
         if any(
-            ctx.meta.get(k, {}).get("hindsight") and k in ctx.inputs and ctx.inputs[k].grade != "A"
+            ctx.meta.get(k, {}).get("hindsight")
             for k in f.inputs
         )
     }
@@ -540,19 +555,191 @@ def to_dict(rep: Report) -> dict[str, Any]:
     })
 
 
+# ---------------------------------------------------------------------------------------------
+# Archive: one directory per run, published atomically
+
+
+REPORT_MD, REPORT_JSON, MANIFEST = "report.md", "report.json", "manifest.json"
+_REGION_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
+_ASOF_RE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+_SCOPE_RE = re.compile(r"[a-z][a-z0-9_]*(\+[a-z][a-z0-9_]*)*\Z")
+_RUN_RE = re.compile(r"\d{8}T\d{12}Z-[0-9a-f]{8}\Z")
+
+
+def normalize_regions(regions: str | Sequence[str]) -> tuple[str, ...]:
+    """Known region names, lower-cased, de-duplicated, in canonical order (`REGION_MODULES` first).
+
+    Raises ValueError for an empty list, a malformed name or an unknown region."""
+    items = regions.split(",") if isinstance(regions, str) else list(regions)
+    names: list[str] = []
+    for raw in items:
+        name = raw.strip().lower()
+        if not name or name in names:
+            continue
+        if not _REGION_RE.match(name):
+            raise ValueError(f"malformed region {raw!r}")
+        if name not in REGION_MODULES and name not in REGIONS:
+            raise ValueError(f"unknown region {name!r}; choose from {sorted(REGION_MODULES)}")
+        names.append(name)
+    if not names:
+        raise ValueError("no region given")
+    order = {r: i for i, r in enumerate(REGION_MODULES)}
+    return tuple(sorted(names, key=lambda r: (order.get(r, len(order)), r)))
+
+
+def scope_name(regions: str | Sequence[str]) -> str:
+    """Path component for a region selection, e.g. `us+cnhk+intl`."""
+    return "+".join(normalize_regions(regions))
+
+
+@dataclass(frozen=True)
+class ArchivedReport:
+    """One published run: `<out>/<asof>/<scope>/<run_id>/`."""
+
+    asof: str
+    scope: str
+    run_id: str
+    path: Path
+
+    @property
+    def md(self) -> Path:
+        return self.path / REPORT_MD
+
+    @property
+    def json(self) -> Path:
+        return self.path / REPORT_JSON
+
+    @property
+    def manifest(self) -> Path:
+        return self.path / MANIFEST
+
+
+def _real_dir(path: Path) -> Path:
+    """`path` as an existing directory that is not a symlink (created if missing)."""
+    if path.is_symlink():
+        raise OSError(f"refusing to write through symlink {path}")
+    path.mkdir(exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise OSError(f"refusing to write through symlink or non-directory {path}")
+    return path
+
+
+def _write_new(path: Path, text: str) -> str:
+    """Create `path` exclusively (never follows or replaces an existing entry); return its sha256."""
+    data = text.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    return hashlib.sha256(data).hexdigest()
+
+
+def _run_id(now: datetime | None = None) -> str:
+    stamp = (now or datetime.now(UTC)).astimezone(UTC)
+    return f"{stamp:%Y%m%dT%H%M%S%f}Z-{secrets.token_hex(4)}"
+
+
+def archive(
+    rep: Report, out: Path, *, now: datetime | None = None, historical: bool | None = None,
+) -> ArchivedReport:
+    """Write the report as a new MD + JSON pair under `out` and publish it with one rename.
+
+    The report is rendered before anything touches the disk; a failure while writing removes
+    the temporary directory, so a run is either fully published or absent. Existing runs and
+    flat files from earlier versions are never modified."""
+    md_text = to_markdown(rep)
+    data = to_dict(rep)
+    js_text = json.dumps(data, ensure_ascii=False, indent=1)
+    scope = scope_name(rep.regions)
+    if not _ASOF_RE.match(rep.asof):
+        raise ValueError(f"malformed as-of {rep.asof!r}")
+    run_id = _run_id(now)
+    out.mkdir(parents=True, exist_ok=True)  # the base itself may be a symlink the user chose
+    parent = _real_dir(_real_dir(out / rep.asof) / scope)
+    final = parent / run_id
+    tmp = parent / f".tmp-{run_id}"
+    tmp.mkdir()  # fails if it exists
+    try:
+        created = datetime.strptime(run_id[:22], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=UTC)
+        files = {
+            REPORT_MD: _write_new(tmp / REPORT_MD, md_text),
+            REPORT_JSON: _write_new(tmp / REPORT_JSON, js_text),
+        }
+        ids, events = evidence.position(data)
+        manifest = report_index.manifest(
+            report_index.POSITION, run_id, scope, rep.asof, created, VERSION, files, ids, events,
+            historical=historical,
+            coverage=[f"factor:{key.rsplit('@', 1)[0]}" for key in data["readings"]],
+        ) | {
+            "asof": rep.asof, "regions": list(normalize_regions(rep.regions)),
+            "created_utc": created.isoformat(), "inputs_version": macro_inputs.VERSION,
+            "events_version": evidence.VERSION,
+        }
+        _write_new(tmp / MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=1))
+        if os.path.lexists(final):
+            raise FileExistsError(f"run already published: {final}")
+        try:
+            os.rename(tmp, final)
+        except OSError as error:  # a non-empty directory or a file is in the way
+            raise FileExistsError(f"cannot publish {final}: {error}") from error
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return ArchivedReport(rep.asof, scope, run_id, final)
+
+
+def archived(
+    out: Path, asof: str | None = None, regions: str | Sequence[str] | None = None
+) -> list[ArchivedReport]:
+    """Published runs under `out`, oldest first; optionally only one as-of day and/or scope.
+
+    Temporary directories, incomplete runs and symlinked entries are skipped."""
+    scope = scope_name(regions) if regions is not None else None
+
+    def dirs(path: Path, pattern: re.Pattern[str], only: str | None) -> list[Path]:
+        if not path.is_dir():
+            return []
+        return [p for p in path.iterdir()
+                if pattern.match(p.name) and (only is None or p.name == only)
+                and not p.is_symlink() and p.is_dir()]
+
+    runs = []
+    for day in dirs(out, _ASOF_RE, asof):
+        for sc in dirs(day, _SCOPE_RE, scope):
+            for run in dirs(sc, _RUN_RE, None):
+                files = [run / n for n in (REPORT_MD, REPORT_JSON, MANIFEST)]
+                if all(f.is_file() and not f.is_symlink() for f in files):
+                    runs.append(ArchivedReport(day.name, sc.name, run.name, run))
+    return sorted(runs, key=lambda r: (r.asof, r.run_id, r.scope))
+
+
+def latest(
+    out: Path, asof: str | None = None, regions: str | Sequence[str] | None = None
+) -> ArchivedReport | None:
+    """The newest published run (by as-of day, then creation time), or None."""
+    runs = archived(out, asof, regions)
+    return runs[-1] if runs else None
+
+
 def fetch(regions: Sequence[str], root: Path = pit.DATA) -> list[dict[str, Any]]:
     """Download the stored inputs of the selected regions (new vintage only on change)."""
     from finqc.ingest import macro
 
     fs = merge([region(r) for r in regions])
-    sources = sorted({i.source for i in fs.inputs})
-    series = sorted({i.series for i in fs.inputs})
-    return macro.run(root / "macro", sources, series)
+    planned, unknown = macro.plan((i.source, i.series) for i in fs.inputs)
+    results = macro.run_plan(root / "macro", planned)
+    for key in unknown:
+        source, series = key.split("/", 1)
+        results.append({"ok": False, "source": source, "series": series, "error": "unregistered input"})
+    return results
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--asof", default=date.today().isoformat(), help="YYYY-MM-DD")
+    today = datetime.now(LOCAL).date().isoformat()
+    parser.add_argument("--asof", default=today, help="YYYY-MM-DD")
     parser.add_argument("--regions", default=",".join(DEFAULT_REGIONS),
                         help="comma list of: " + ",".join(REGION_MODULES))
     parser.add_argument("--fetch", action="store_true", help="download inputs first")
@@ -560,7 +747,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--print", action="store_true", help="also print the markdown")
     args = parser.parse_args(argv)
-    regions = [r for r in args.regions.split(",") if r]
+    try:
+        regions = list(normalize_regions(args.regions))
+    except ValueError as error:
+        parser.error(str(error))
     if args.fetch:
         results = fetch(regions, args.root)
         bad = [r for r in results if not r["ok"]]
@@ -569,13 +759,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  {r['source']}/{r['series']}: {r['error'][:120]}")
     rep = build(args.asof, regions, args.root)
     out = args.out or (args.root / "reports" / "macro_position")
-    out.mkdir(parents=True, exist_ok=True)
-    md, js = out / f"{rep.asof}.md", out / f"{rep.asof}.json"
-    md.write_text(to_markdown(rep), encoding="utf-8")
-    js.write_text(json.dumps(to_dict(rep), ensure_ascii=False, indent=1), encoding="utf-8")
+    run = archive(rep, out, historical=rep.asof != today)
     if args.print:
-        print(md.read_text(encoding="utf-8"))
-    print(f"wrote {md} and {js}")
+        print(run.md.read_text(encoding="utf-8"))
+    print(f"wrote {run.md} and {run.json}")
     return 0
 
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "中国宏观分析"
+  short_description: "核对中国公报、财政债务、居民收入和人口趋势，测算人民币口径的外币回报"
+  default_prompt: "使用 $china-macro 只读预览中国宏观公报，说明数据缺口、变化和需要复核的口径。"

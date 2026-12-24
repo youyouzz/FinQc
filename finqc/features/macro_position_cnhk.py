@@ -24,11 +24,11 @@ lending rates and RRR history. Northbound flows stopped being published in 2024-
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import cache
 
 import numpy as np
 import pandas as pd
 
+from finqc.features import macro_inputs as mi
 from finqc.features import pit
 from finqc.features.macro_position import (
     AlertRule,
@@ -41,6 +41,7 @@ from finqc.features.macro_position import (
     Grade,
     Input,
     Known,
+    MarketColumn,
     MissingInput,
     Obs,
     Pillar,
@@ -72,72 +73,51 @@ def _in(
 
 INPUTS: tuple[Input, ...] = (
     # China macro (Tushare); yoy rates are published values, not revised in practice
-    _in("cn_cpi", "tushare", "cpi_yoy", R("M", 15), "B", "NBS CPI y/y via Tushare cn_cpi"),
-    _in("cn_ppi", "tushare", "ppi_yoy", R("M", 15), "B", "NBS PPI y/y via Tushare cn_ppi"),
-    _in("cn_pmi", "tushare", "pmi_mfg", R("M", 1), "B", "NBS manufacturing PMI, not revised"),
-    _in("cn_m1", "tushare", "m1_yoy", R("M", 20), "B", "M1 definition widened from 2025-01"),
-    _in("cn_m2", "tushare", "m2_yoy", R("M", 20), "B"),
-    _in("cn_tsf_stock", "tushare", "tsf_stock", R("M", 20), "B",
-        "TSF stock, CNY trn; December-only before 2015, definition jump in 2017-01"),
+    Input.of("cn_cpi", mi.CN_CPI, "B", "NBS CPI y/y via Tushare cn_cpi"),
+    Input.of("cn_ppi", mi.CN_PPI, "B", "NBS PPI y/y via Tushare cn_ppi"),
+    Input.of("cn_pmi", mi.CN_PMI, "B", "NBS manufacturing PMI, not revised"),
+    Input.of("cn_m1", mi.CN_M1, "B", "M1 definition widened from 2025-01"),
+    Input.of("cn_m2", mi.CN_M2, "B"),
+    Input.of("cn_tsf_stock", mi.CN_TSF_STOCK, "B",
+             "TSF stock, CNY trn; December-only before 2015, definition jump in 2017-01"),
     _in("cn_tsf_flow", "tushare", "tsf_flow", R("M", 20), "B", "TSF monthly flow, CNY 100m"),
-    _in("cn_gdp_cum", "tushare", "gdp_cum", R("Q", 25), "C",
-        "nominal GDP year to date; benchmark revisions without vintages"),
+    Input.of("cn_gdp_cum", mi.CN_GDP_YTD, "C",
+             "nominal GDP year to date; benchmark revisions without vintages"),
     # China markets
-    _in("cn_csi300_pe", "tushare", "csi300_pe_ttm", D1, "B",
-        "CSI 300 PE TTM (Tushare index_dailybasic, 2005-04+)"),
+    Input.of("cn_csi300_pe", mi.CSI300_PE, "B",
+             "CSI 300 PE TTM (Tushare index_dailybasic, 2005-04+)"),
     _in("cn_margin", "tushare", "margin_rzye", D1, "A", "SSE + SZSE financing balance, CNY"),
     _in("cn_cgb10", "eastmoney", "treasury_yields", D1, "A", column="cn10y"),
     _in("cn_ust10", "eastmoney", "treasury_yields", D1, "A", column="us10y"),
-    _in("cn_fixing", "safe", "cny_fixing", D0, "A", "USD/CNY central parity (SAFE)"),
-    _in("cnhk_usd_broad", "fred", "DTWEXBGS", R("D", 7), "A", "H.10 broad dollar, weekly",
-        max_age=17),
+    Input.of("cn_fixing", mi.CNY_FIXING, "A", "USD/CNY central parity (SAFE)"),
+    Input.of("cnhk_usd_broad", mi.USD_BROAD, "B",
+             "H.10 broad dollar, weekly; revised with trade weights", max_age=17),
     # Hong Kong
     _in("hk_hibor1m", "hkma", "hibor_1m", D0, "A", "HKMA 1-month HIBOR fixing"),
     _in("hk_aggbal", "hkma", "aggregate_balance", D0, "A", "closing aggregate balance, HKD m"),
     _in("hk_usdhkd", "hkma", "usdhkd", D0, "A", "HKMA closing rate, posted a few days late",
         max_age=14),
-    _in("hk_sofr", "fred", "SOFR", D1, "A"),
+    Input.of("hk_sofr", mi.SOFR, "A"),
     _in("hk_bill1m", "fred", "DGS1MO", D1, "A", "USD short rate before SOFR",
         history_only=True),
-    _in("hk_bill3m", "fred", "DGS3MO", D1, "A", "fallback when DGS1MO is not stored",
-        history_only=True),
+    Input.of("hk_bill3m", mi.UST3M, "A", "fallback when DGS1MO is not stored",
+             history_only=True),
     _in("hk_southbound", "eastmoney_hsgt", "southbound_net", D0, "A",
         "Connect southbound net buying, CNY m"),
 )
 
 
 # ---------------------------------------------------------------------------------------------
-# Local market aggregates (read through finqc.features.pit; computed once per process)
+# Local market aggregates, computed once per report through finqc.features.pit.
 
 
-@cache
-def _cn_daily() -> pd.DataFrame:
-    return pit.cn_market_daily()
-
-
-@cache
-def _hk_daily() -> pd.DataFrame:
-    return pit.hk_market_daily()
-
-
-def _local(frame: Callable[[], pd.DataFrame], column: str) -> Callable[[pd.Timestamp], Obs]:
-    """Loader of one aggregate column, cut at the as-of day, known at each session's close."""
-
-    def load(asof: pd.Timestamp) -> Obs:
-        values = frame()[column].dropna()
-        values = values[values.index <= pd.Timestamp(asof)]
-        return Obs(values, pd.Series(values.index, index=values.index), "D")
-
-    return load
-
-
-LOADERS: dict[str, Callable[[pd.Timestamp], Obs]] = {
-    "cn_breadth200": _local(_cn_daily, "breadth200"),
-    "cn_turnover": _local(_cn_daily, "turnover"),
-    "cn_circ_mv": _local(_cn_daily, "circ_mv"),
-    "hk_breadth200": _local(_hk_daily, "breadth200"),
-    "hk_turnover": _local(_hk_daily, "turnover"),
-    "hk_mcap": _local(_hk_daily, "market_cap"),
+LOADERS = {
+    "cn_breadth200": MarketColumn("cn", "breadth200"),
+    "cn_turnover": MarketColumn("cn", "turnover"),
+    "cn_circ_mv": MarketColumn("cn", "circ_mv"),
+    "hk_breadth200": MarketColumn("hk", "breadth200"),
+    "hk_turnover": MarketColumn("hk", "turnover"),
+    "hk_mcap": MarketColumn("hk", "market_cap"),
 }
 
 
@@ -430,7 +410,7 @@ FACTORS: tuple[Factor, ...] = (
       decimals=2,
       note="SAFE USD/CNY central parity (1994+; unified rate). Shown, not scored: "
            "depreciation is neither clearly hotter nor tighter."),
-    F("mp_cn_macro_cny_usd_corr", "1", "cn_macro", "人民币中间价与美元周度相关（26 周）", "",
+    F("mp_cn_macro_cny_usd_corr", "2", "cn_macro", "人民币中间价与美元周度相关（26 周）", "",
       ("cn_fixing", "cnhk_usd_broad"), _cny_dollar_corr, direction=0, decimals=2, period="W",
       note="Correlation of weekly log changes of the central parity and the broad dollar "
            "(DTWEXBGS, 2006+). Low = the fixing is managed against the dollar's moves "

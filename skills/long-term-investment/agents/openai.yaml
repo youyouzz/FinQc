@@ -1,0 +1,4 @@
+interface:
+  display_name: "FinQc 长期理财研究"
+  short_description: "复核现金购买力与长期资产的风险补偿，跟踪宏观、大宗商品周期与企业盈利"
+  default_prompt: "使用 $long-term-investment 只读预览最近一期长期理财研究，列出重要变化和待验证的问题。"

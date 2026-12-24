@@ -1,0 +1,468 @@
+"""Run the China macro panel from FinQc. Ingestion, PIT reads and reporting stay separate."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import sys
+import tempfile
+from contextlib import nullcontext
+from datetime import date, datetime, time
+from pathlib import Path
+from types import ModuleType
+
+from finqc.features import china_macro as official
+from finqc.features import pit
+from finqc.ingest.china import FEEDS, MODULES, select, storage, web
+from finqc.ingest.china.storage import LOCAL
+from finqc.models import china_macro as models
+from finqc.models import cohort_factors, demography
+from finqc.research import china_baselines, evidence, report_index
+from finqc.research import china_report as report
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser(
+        description="中国宏观分析 · 增量采集、离线复算和换汇测算"
+    )
+    actions = parser.add_subparsers(dest="action", required=True)
+    for name, desc in (
+        ("run", "检查并更新，再生成报告"),
+        ("update", "只更新数据"),
+        ("analysis", "只用本地数据生成报告"),
+        ("status", "查看覆盖与缺口"),
+        ("backtest", "用首次取得的公布值复核预测"),
+        ("fx", "以人民币计价的外币回报测算"),
+    ):
+        child = actions.add_parser(name, help=desc)
+        child.add_argument(
+            "--data-dir",
+            type=Path,
+            default=storage.DEFAULT_ROOT,
+            help="数据根目录，默认使用 FinQc 项目下的 data，与启动目录无关",
+        )
+        if name in ("run", "update", "analysis", "status"):
+            child.add_argument(
+                "--module", help="逗号分隔。按整份公报更新，可选 " + ", ".join(MODULES)
+            )
+        if name in ("run", "update"):
+            controls = child.add_mutually_exclusive_group()
+            controls.add_argument(
+                "--force", action="store_true", help="重查选中来源的全部默认历史窗口"
+            )
+            controls.add_argument(
+                "--retry",
+                action="store_true",
+                help="立即重试未完成的缺口，保留成功期次",
+            )
+        if name in ("run", "analysis"):
+            child.add_argument(
+                "--offline", action="store_true", help="禁用网络，analysis 默认离线"
+            )
+            child.add_argument(
+                "--no-forecast",
+                action="store_true",
+                help="生成报告但不记录新的机械预测",
+            )
+        if name == "analysis":
+            child.add_argument(
+                "--preview",
+                action="store_true",
+                help="只读，在 JSON 中直接返回 Markdown",
+            )
+        if name != "update":
+            child.add_argument(
+                "--as-of",
+                "--asof",
+                type=date.fromisoformat,
+                help="本地历史快照 YYYY-MM-DD，自动离线",
+            )
+        if name == "fx":
+            child.add_argument("--currency", choices=("USD", "HKD"), default="USD")
+            child.add_argument(
+                "--entry",
+                action="append",
+                type=float,
+                help="人民币买入价，可重复，等额人民币分批",
+            )
+            child.add_argument(
+                "--exit", type=float, help="期末人民币卖出价，买卖价缺省取最新中间价"
+            )
+            child.add_argument(
+                "--capital", type=float, default=10000, help="人民币本金，默认 10000"
+            )
+            child.add_argument(
+                "--foreign-return", type=float, default=0, help="外币持有期收益率百分数"
+            )
+            child.add_argument(
+                "--cny-return", type=float, default=0, help="同期间人民币收益率百分数"
+            )
+            child.add_argument(
+                "--cost",
+                type=float,
+                default=0,
+                help="往返综合成本百分数，不重复计已含价差",
+            )
+    args = parser.parse_args(argv)
+    if (getattr(args, "force", False) or getattr(args, "retry", False)) and (
+        getattr(args, "offline", False) or getattr(args, "as_of", None)
+    ):
+        parser.error("强制联网检查不能与离线或历史模式同时使用")
+    return args
+
+
+def calculate_fx(args, data):
+    latest = data.get("safe_fx", {})
+    use_quote = not args.entry or args.exit is None
+    if use_quote and not latest:
+        if args.as_of:
+            raise ValueError(
+                "截至指定日期本地无中间价快照。可同时指定 --entry 与 --exit 做情景测算"
+            )
+        raise ValueError(
+            "本地无中间价，请先运行 update --module forex，或同时指定 --entry 与 --exit"
+        )
+    p = max(latest) if use_quote else None
+    ref = latest[p]["values"].get(args.currency.lower() + "_cny") if p else None
+    if use_quote and ref is None:
+        raise ValueError("中间价缺少所选币种")
+    result = models.fx_return(
+        args.entry or [ref],
+        ref if args.exit is None else args.exit,
+        args.foreign_return,
+        args.cny_return,
+        args.cost,
+        args.capital,
+    )
+    return {
+        "currency": args.currency,
+        "reference_date": p,
+        "return_unit": "%",
+        "capital_cny": args.capital,
+        "foreign_return": args.foreign_return,
+        "domestic_return": args.cny_return,
+        "cost": args.cost,
+        **{k: round(v, 8) for k, v in result.items()},
+    }
+
+
+def refresh(
+    root: Path, feeds: dict, now: datetime, *, force=False, retry=False, clock=None
+) -> dict:
+    """Call under storage.lock. The long-term job also uses this path, without publishing forecasts."""
+    data = pit.china_releases(feeds, now, root=root)
+    return storage.update(
+        root,
+        feeds,
+        data,
+        storage.check_state(root),
+        now,
+        web.Client(),
+        force=force,
+        retry=retry,
+        clock=clock,
+    )
+
+
+def _digest(obj) -> str:
+    return hashlib.sha256(
+        json.dumps(obj, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+    ).hexdigest()
+
+
+def _code_digest(*modules: ModuleType) -> str:
+    """Version IDs document changes. Source hashes also catch a forgotten version bump."""
+    hashes = []
+    for module in modules:
+        if not module.__file__:
+            raise ValueError(f"无法核对报告代码 {module.__name__}")
+        hashes.append(hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest())
+    return _digest(hashes)
+
+
+def _fingerprints(feeds, data, day):
+    common = _code_digest(report, models)
+    population = (
+        _code_digest(demography, cohort_factors) if "nbs_year" in feeds else None
+    )
+    return {
+        k: _digest(
+            [
+                common,
+                population if k == "nbs_year" else None,
+                report.section_version(k, spec, day),
+                data.get(k, {}),
+            ]
+        )
+        for k, spec in feeds.items()
+    }
+
+
+def _previous_report(root: Path, cache: dict) -> dict:
+    # Trust only the old report's per-feed cursors, never its cached prose.
+    if any(cache.get("keys", {}).values()):
+        return cache
+    path = storage.folder(root) / "reported.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else cache
+
+
+def _write(path: Path, body: str, *, exclusive=False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=path.parent, encoding="utf-8", delete=False
+    ) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(body)
+            f.flush()
+            if exclusive:
+                os.link(tmp, path)
+            else:
+                tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def _intact(folder: Path, cache: dict, text: str, when: datetime) -> bool:
+    """Cache integrity only. Never read a report's evidence from the mutable latest.md."""
+    run = str(cache.get("ref", "")).removeprefix(f"{report_index.CHINA}:")
+    if not re.fullmatch(r"\d{8}-\d{6}-\d{6}-[a-f0-9]{8}", run):
+        return False
+    md, meta = folder / f"{run}.md", folder / f"{run}.json"
+    if any(p.is_symlink() for p in (folder, md, meta)):
+        return False
+    try:
+        age = (when.date() - date.fromisoformat(cache["as_of"])).days
+        return (
+            0 <= age <= evidence.MAX_DAYS[report_index.CHINA]
+            and cache["ref"] == f"{report_index.CHINA}:{run}"
+            and cache["hash"] == _digest(text)
+            and md.read_bytes() == text.encode("utf-8")
+            and hashlib.sha256(meta.read_bytes()).hexdigest() == cache["manifest_hash"]
+        )
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def make_report(root, feeds, data, coverage, when, *, historical=False, preview=False):
+    day = when.date().isoformat()
+    scores = china_baselines.backtest(when, root)
+    folder = root / "reports" / "china_macro"
+    selected = set(feeds) != set(FEEDS)
+    archive_dir = folder / ("modules" if selected else "reports")
+    if any(p.is_symlink() for p in (folder.parent, folder, archive_dir)):
+        raise PermissionError("refusing linked report directory")
+    tag = f"as-of-{day}" if historical else "latest"
+    if selected:
+        tag += "-" + "-".join(sorted(feeds))
+    path = folder / f"{tag}.md"
+    cache_path = folder / f".{tag}.json"
+    cache = {}
+    if path.is_symlink() or cache_path.is_symlink():
+        raise PermissionError("refusing linked report file")
+    if not historical and cache_path.is_file():
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    keys = report.release_keys(feeds, data)
+    fingerprints = _fingerprints(feeds, data, day)
+    signature = _digest(
+        [
+            models.BASELINE_VERSION,
+            report_index.VERSION,
+            evidence.VERSION,
+            report.HEADER,
+            report.TITLES,
+            report.NO_NEWS,
+            report.LIMITS,
+            fingerprints,
+            coverage,
+            scores,
+        ]
+    )
+    if (
+        not preview
+        and cache.get("signature") == signature
+        and path.is_file()
+        and _intact(archive_dir, cache, path.read_text(encoding="utf-8"), when)
+    ):
+        return {
+            "path": str(path),
+            "reused": True,
+            "recalculated": [],
+            "ref": cache.get("ref"),
+        }
+    cached = {
+        k: v
+        for k, v in cache.get("sections", {}).items()
+        if k in fingerprints and cache.get("versions", {}).get(k) == fingerprints[k]
+    }
+    summary = None
+    if not (historical or selected):
+        previous = _previous_report(root, cache)
+        summary = report.release_summary(
+            data, keys, previous.get("keys"), previous.get("latest", {})
+        )
+    text, sections = report.render(
+        feeds,
+        data,
+        coverage,
+        day,
+        summary=summary,
+        scores=scores,
+        cached=cached,
+        historical=historical,
+    )
+    if preview:
+        return {"markdown": text}
+    ref = None
+    if not historical:
+        # Keep the existing latest.md pointers. A citation always targets a fixed pair.
+        run = f"{when:%Y%m%d-%H%M%S-%f}-{secrets.token_hex(4)}"
+        archive = archive_dir / f"{run}.md"
+        ids, events = evidence.china(feeds, data, coverage, report.TITLES)
+        meta = report_index.manifest(
+            report_index.CHINA,
+            run,
+            tag,
+            day,
+            when,
+            report.VERSION,
+            {archive.name: report_index.digest(text)},
+            ids,
+            events,
+            coverage=[
+                f"cn:{feed}.{field}"
+                for feed, spec in feeds.items()
+                for field in spec["fields"]
+            ],
+        ) | {"events_version": evidence.VERSION}
+        ref = meta["ref"]
+        manifest_text = json.dumps(meta, ensure_ascii=False, indent=2)
+        _write(archive, text, exclusive=True)
+        _write(archive.with_suffix(".json"), manifest_text, exclusive=True)
+    _write(path, text)
+    if not historical:
+        storage.write_json(
+            cache_path,
+            {
+                "signature": signature,
+                "ref": ref,
+                "as_of": day,
+                "manifest_hash": report_index.digest(manifest_text),
+                "hash": _digest(text),
+                "versions": fingerprints,
+                "sections": sections,
+                "keys": keys,
+                "latest": {k: max(rows) for k, rows in data.items() if rows},
+            },
+        )
+    return {
+        "path": str(path),
+        "reused": False,
+        "ref": ref,
+        "recalculated": sorted(set(feeds) - set(cached)),
+    }
+
+
+def execute(args, now, *, clock=None):
+    root = storage.data_root(args.data_dir)
+    feeds = select(getattr(args, "module", None))
+    cutoff = getattr(args, "as_of", None)
+    now = now.astimezone(LOCAL)
+    if cutoff:
+        if cutoff > now.date():
+            raise ValueError("历史快照不能选未来日期")
+        now = min(now, datetime.combine(cutoff, time.max, tzinfo=LOCAL))
+    if args.action == "backtest":
+        scores = china_baselines.backtest(now, root)
+        return {"scored": sum("actual" in r for r in scores), "forecasts": scores}
+    if args.action == "fx":
+        quotes = (
+            {}
+            if args.entry and args.exit is not None
+            else pit.china_releases(["safe_fx"], now, root=root)
+        )
+        return calculate_fx(args, quotes)
+    online = args.action in ("run", "update") and not (
+        getattr(args, "offline", False) or cutoff
+    )
+    preview = getattr(args, "preview", False)
+    result = {"online": online, "requests": 0}
+    writing = args.action != "status" and not preview
+    with storage.lock(root) if writing else nullcontext():
+        if online:
+            result.update(
+                refresh(
+                    root, feeds, now, force=args.force, retry=args.retry, clock=clock
+                )
+            )
+            if clock:
+                now = clock()
+        data = pit.china_releases(feeds, now, root=root)
+        if cutoff:
+            result["no_snapshot"] = sorted(set(feeds) - data.keys())
+        failures = {} if cutoff else storage.check_state(root).get("failures", {})
+        errors = {
+            k: v["detail"]
+            for k, v in failures.items()
+            if k in feeds and datetime.fromisoformat(v["checked"]) <= now
+        }
+        coverage = storage.coverage(feeds, data, now, errors)
+        missing = {
+            k: c["missing"]
+            for k, c in coverage.items()
+            if c["missing"] or not c["latest"]
+        }
+        if args.action != "status":
+            for c in coverage.values():
+                c.pop("unconfirmed_dates", None)
+        if args.action in ("analysis", "run"):
+            result["cross_checks"] = official.compare(data, now, root)
+        series = report.flatten(data)
+        result.update(
+            coverage=coverage,
+            missing=missing,
+            errors=errors,
+            observations=sum(c["observations"] for c in coverage.values()),
+            indicators=len(series),
+            as_of=now.date().isoformat(),
+        )
+        if args.action in ("analysis", "run"):
+            # The old workflow allowed update followed by a separate offline report.
+            # Only a current, non-preview report may log newly changed point forecasts.
+            if not (preview or cutoff or args.no_forecast):
+                result["forecasts_added"] = china_baselines.record(
+                    series, now, root, offline=not online
+                )
+            result["report"] = make_report(
+                root,
+                feeds,
+                data,
+                coverage,
+                now,
+                historical=bool(cutoff),
+                preview=preview,
+            )
+    return result
+
+
+def main(argv=None):
+    args = parse(argv)
+
+    def clock():
+        return datetime.now(LOCAL)
+
+    try:
+        result = execute(args, clock(), clock=clock)
+        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+        return int(bool(result.get("errors")))
+    except (ValueError, OSError) as exc:
+        print(f"宏观分析未完成，{exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

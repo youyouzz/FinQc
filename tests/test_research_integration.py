@@ -1,0 +1,361 @@
+"""Three skill entry points, entirely offline, with generated data under a disposable root."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from finqc.ai.briefs import long_term
+from finqc.features import macro_position as mp
+from finqc.features import pit
+from finqc.ingest.china import FEEDS, storage
+from finqc.research import archive, china_macro, evidence, macro_position, tracking
+from finqc.research import report_index as index
+
+ROOT = Path("data")
+SUBJECT = "cn:mof_fiscal.fiscal_revenue"
+FACTOR = "factor:mp_pol_real_ff"
+
+
+@pytest.fixture
+def clock(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], check=True)
+    Path(".gitignore").write_text("/data/\n")
+    ROOT.mkdir()
+    base = datetime.now(archive.LOCAL) + timedelta(minutes=2)
+
+    class Clock(datetime):
+        stamp = base
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.stamp.astimezone(tz)
+
+    monkeypatch.setattr(long_term, "datetime", Clock)
+    monkeypatch.setattr(tracking, "_now", lambda: Clock.stamp)
+    monkeypatch.setattr(long_term.credit, "archive", lambda *args: {})
+    return Clock
+
+
+def release(now, edition=1):
+    period = (now.date().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    key = "mof_fiscal"
+    row = {
+        "id": edition,
+        "period": period,
+        "feed": key,
+        "published": now.date().isoformat(),
+        "seen": now.isoformat(),
+        "url": "https://www.mof.gov.cn/example",
+        "values": {"fiscal_revenue": 100 + edition},
+    }
+    storage.write_vintage(ROOT, key, FEEDS[key], {period: row}, now)
+
+
+def china(now, *args):
+    opts = china_macro.parse(
+        ["analysis", "--data-dir", str(ROOT), "--no-forecast", *args]
+    )
+    return china_macro.execute(opts, now)["report"]
+
+
+def position(now, monkeypatch, *, historical=False):
+    day = now.date() - timedelta(days=int(historical))
+
+    def close(asof):
+        idx = pd.date_range(end=asof, periods=310, freq="ME")
+        values = pd.Series(range(1, len(idx) + 1), index=idx, dtype=float)
+        values.loc[asof] = 1_000_000
+        return mp.Obs(values, pd.Series(values.index, index=values.index), "D")
+
+    factor = mp.Factor(
+        "mp_pol_real_ff",
+        "1",
+        "test",
+        "合成因子",
+        "pp",
+        ("x",),
+        lambda ctx: ctx.known("x"),
+    )
+    fs = mp.FactorSet(
+        inputs=(),
+        factors=(factor,),
+        pillars={"test": mp.Pillar("test", "test", "pillar", "high", "low")},
+        loaders={"x": close},
+    )
+    monkeypatch.setitem(macro_position.REGIONS, "us", fs)
+    report = macro_position.build(str(day), ["us"], root=ROOT)
+    return macro_position.archive(report, ROOT / "reports/macro_position", now=now)
+
+
+def test_cross_skill_reference_event_and_close(clock, monkeypatch):
+    folder = archive.private_dir("research")
+    release(clock.stamp)
+    first = china(clock.stamp)
+    assert first["ref"] and first["ref"] == china(clock.stamp)["ref"]
+    assert not index.query(ROOT, clock.stamp - timedelta(seconds=1))
+    note = {
+        "subject_id": SUBJECT,
+        "report_ref": first["ref"],
+        "thesis": "测试原判",
+        "watch": [FACTOR],
+    }
+    clock.stamp += timedelta(seconds=1)
+    original = tracking.append(folder, note, write=True)
+    assert original["citations"][0]["files"]
+    assert not list(folder.glob("*-research"))
+    clock.stamp += timedelta(seconds=1)
+    run = position(clock.stamp, monkeypatch)
+    ref = f"macro-position:{run.run_id}"
+    assert [m["ref"] for m in index.query(ROOT, clock.stamp, subject=FACTOR)] == [ref]
+    clock.stamp += timedelta(seconds=1)
+    (folder / "universe.private.json").write_text(
+        json.dumps(
+            {
+                "as_of": "2020-01-01",
+                "research": {
+                    "subjects": [
+                        {"id": "industry:demo", "name": "Demo", "related": [SUBJECT]}
+                    ]
+                },
+            }
+        )
+    )
+    report = long_term.run(False, None)
+    snap = pit.local_record(report.with_name("snapshot.private.json"), clock.stamp)
+    (item,) = snap["tracking"]["pending"]
+    assert item["active"] and [x["ref"] for x in item["triggers"]] == [ref]
+    assert "有新证据" in report.read_text() and "测试原判" in report.read_text()
+    assert len(index.query(ROOT, clock.stamp)) == 2
+    assert {
+        m["skill"]
+        for m in index.query(ROOT.resolve(), clock.stamp, include_research=True)
+    } == {index.POSITION, index.CHINA, index.LONG_TERM}
+    assert {
+        m["skill"]
+        for m in index.query(ROOT, clock.stamp, include_research=True, subject=FACTOR)
+    } == {index.POSITION, index.LONG_TERM}
+    assert not index.query(
+        ROOT, clock.stamp, include_research=True, subject="industry:demo"
+    )  # registered, but not yet covered by this week's report
+    assert not (folder.parent / "household").exists()
+    assert not Path("ledger").exists()
+    clock.stamp += timedelta(seconds=1)
+    completed = tracking.append(
+        folder,
+        {
+            "subject_id": SUBJECT,
+            "snapshot": report.parent.name,
+            "references": [first["ref"], ref],
+            "follows": original["id"],
+            "status": "refuted",
+            "actual": "新结果",
+            "thesis": "已复核",
+        },
+        write=True,
+    )
+    assert len(completed["citations"]) == 2 and completed["thread"] == original["id"]
+    local = tracking.append(
+        folder,
+        {
+            "subject_id": "industry:demo",
+            "snapshot": report.parent.name,
+            "thesis": "行业问题",
+        },
+        write=True,
+    )
+    assert local["name"] == "Demo"
+    clock.stamp += timedelta(seconds=1)
+    second = long_term.run(False, None)
+    again = pit.local_record(second.with_name("snapshot.private.json"), clock.stamp)
+    assert again["research"]["events"] == []
+    assert [n["id"] for n in again["tracking"]["pending"]] == [local["id"]]
+    assert len(tracking.history(folder, clock.stamp, SUBJECT)) == 2
+    assert (
+        "测试原判" not in run.md.read_text()
+        and "测试原判" not in Path(first["path"]).read_text()
+    )
+
+
+def test_snapshot_cutoff_revision_and_immutable_citation(clock):
+    folder = archive.private_dir("research")
+    release(clock.stamp)
+    assert "markdown" in china(clock.stamp, "--preview")
+    assert not (ROOT / "reports").exists()
+    a = china(clock.stamp)
+    earlier = evidence.context(ROOT, clock.stamp, {})
+    assert len(earlier["events"]) == 1
+    first_md = (ROOT / earlier["reports"][0]["path"]).read_bytes()
+    packet = archive.publish(
+        folder,
+        "research",
+        clock.stamp,
+        {"instruments": {}, "subject_ids": [SUBJECT]},
+        "synthetic",
+    )
+    clock.stamp += timedelta(seconds=10)
+    release(clock.stamp, 2)
+    b = china(clock.stamp)
+    assert a["ref"] != b["ref"]
+    assert (ROOT / earlier["reports"][0]["path"]).read_bytes() == first_md
+    next_context = evidence.context(ROOT, clock.stamp, earlier)
+    (event,) = next_context["events"]
+    assert event["edition"] == 2 and event["ref"] == b["ref"]
+    with pytest.raises(ValueError, match="reference"):
+        tracking.append(
+            folder,
+            {
+                "subject_id": SUBJECT,
+                "snapshot": packet.parent.name,
+                "thesis": "late",
+                "references": [b["ref"]],
+            },
+        )
+    with pytest.raises(ValueError, match="latest report"):
+        tracking.append(
+            folder,
+            {"subject_id": SUBJECT, "report_ref": a["ref"], "thesis": "superseded"},
+        )
+    with pytest.raises(ValueError, match="absent"):
+        tracking.append(
+            folder,
+            {"subject_id": FACTOR, "report_ref": b["ref"], "thesis": "wrong source"},
+        )
+    clock.stamp += timedelta(seconds=1)
+    china(clock.stamp, "--module", "fiscal")
+    assert not evidence.context(ROOT, clock.stamp, next_context)["events"]
+    assert not evidence.context(ROOT, clock.stamp + timedelta(days=36), {})["events"]
+
+
+def test_corruption_symlinks_and_historical_reports_never_trigger(clock, monkeypatch):
+    old = position(clock.stamp, monkeypatch, historical=True)
+    assert index.query(ROOT, clock.stamp)[0]["historical"]
+    assert not evidence.context(ROOT, clock.stamp, {})["events"]
+    clock.stamp += timedelta(seconds=1)
+    run = position(clock.stamp, monkeypatch)
+    assert evidence.context(ROOT, clock.stamp, {})["events"]
+    run.md.write_text("tampered")
+    assert not evidence.context(ROOT, clock.stamp, {})["events"]
+    old.json.unlink()
+    old.json.symlink_to(run.json.resolve())
+    assert not index.query(ROOT, clock.stamp)
+    assert not (ROOT / "private").exists()
+
+
+def test_stale_boundary_and_missing_revisions():
+    day = datetime(2025, 2, 1).date()
+    assert not pit.stale_on(day, datetime(2025, 3, 10).date(), 10, "M")
+    assert pit.stale_on(day, datetime(2025, 3, 11).date(), 10, "M")
+    for bad in (
+        {"stale": True},
+        {"hindsight": True},
+        {"grade": "C"},
+        {"missing": "unavailable"},
+    ):
+        row = {
+            "value": 1,
+            "grade": "B",
+            "missing": None,
+            "hindsight": False,
+            "stale": False,
+            **bad,
+        }
+        assert evidence.position({"alerts": [], "readings": {"x@1": row}}) == ([], [])
+
+
+def test_expired_reference_and_broken_cache(clock):
+    folder = archive.private_dir("research")
+    release(clock.stamp)
+    first = china(clock.stamp)
+    (record,) = index.query(ROOT, clock.stamp)
+    manifest = (ROOT / record["path"]).with_suffix(".json")
+    modified = json.loads(manifest.read_text())
+    modified["events"][0]["period"] = "bad"
+    manifest.write_text(json.dumps(modified))
+    assert not index.query(ROOT, clock.stamp)
+    fresh = china(clock.stamp)
+    assert not fresh["reused"] and first["ref"] != fresh["ref"]
+    assert json.loads(manifest.read_text()) == modified
+    note = {"report_ref": fresh["ref"], "subject_id": SUBJECT, "thesis": "demo"}
+    clock.stamp += timedelta(days=35)
+    assert tracking.append(folder, note)["citations"][0]["ref"] == fresh["ref"]
+    clock.stamp += timedelta(days=1)
+    assert index.query(ROOT, clock.stamp)
+    with pytest.raises(ValueError, match="expired"):
+        tracking.append(folder, note)
+
+
+def test_shanghai_midnight_during_position_job(clock, monkeypatch):
+    start = clock.stamp.replace(hour=23, minute=59)
+    end = start + timedelta(minutes=2)
+    position(start, monkeypatch)
+
+    class Midnight(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (start if tz == archive.LOCAL else end).astimezone(tz)
+
+    monkeypatch.setattr(macro_position, "datetime", Midnight)
+    assert macro_position.main(["--root", str(ROOT), "--regions", "us"]) == 0
+    newest = index.query(ROOT, end)[0]
+    assert newest["as_of"] == str(start.date())
+    assert not newest["historical"]
+    assert datetime.fromisoformat(newest["created_at"]) == end
+    assert evidence.context(ROOT, end, {})["reports"][0]["ref"] == newest["ref"]
+
+
+def test_scope_with_missing_data_suppresses_older_event(monkeypatch, clock):
+    old = {
+        "scope": "us",
+        "subjects": [FACTOR],
+        "coverage": [FACTOR],
+        "events": [{"id": "old", "subjects": [FACTOR]}],
+        "as_of": str(clock.stamp.date()),
+        "historical": False,
+        "skill": index.POSITION,
+        "ref": "older",
+        "created_at": clock.stamp.isoformat(),
+        "path": "",
+        "version": "demo@1",
+        "files": {},
+        "record_sha256": "",
+    }
+    new = dict(old, scope="us+intl", ref="newest", subjects=[], events=[])
+    monkeypatch.setattr(index, "query", lambda *_: [new, old])
+    assert evidence.context(ROOT, clock.stamp, {})["events"] == []
+
+
+def test_first_review_ignores_reprinted_edition_and_labels_backfills(clock):
+    folder = archive.private_dir("research")
+    (folder / "universe.private.json").write_text('{"as_of":"2020-01-01"}')
+    release(clock.stamp)
+    first = china(clock.stamp)
+    clock.stamp += timedelta(seconds=1)
+    tracking.append(
+        folder,
+        {"subject_id": SUBJECT, "report_ref": first["ref"], "thesis": "demo"},
+        write=True,
+    )
+    clock.stamp += timedelta(seconds=1)
+    china(clock.stamp, "--module", "fiscal")
+    clock.stamp += timedelta(seconds=1)
+    report = long_term.run(False, None)
+    snap = pit.local_record(report.with_name("snapshot.private.json"), clock.stamp)
+    assert not snap["tracking"]["pending"][0]["triggers"]
+    data = {
+        "mof_fiscal": {
+            p: {"id": i, "url": p, "published": p, "values": {"fiscal_revenue": i}}
+            for p, i in (("2025-01", 3), ("2025-02", 2))
+        }
+    }
+    _, (event,) = evidence.china(
+        {"mof_fiscal": FEEDS["mof_fiscal"]}, data, {"mof_fiscal": {}}, {}
+    )
+    assert event["url"] == event["period"] == "2025-01"
+    assert event["latest_period"] == "2025-02"

@@ -18,10 +18,16 @@ description: 宏观位置分析——回答"现在宏观处在什么位置"。�
 ```
 
 - `--fetch` 先下载输入（FRED、Fed 理事会 DKW/GSW、纽约联储 HLW、里士满联储 LM、世界银行、Shiller、中证、东方财富，以及 Eurostat、德银、日本财务省、日银、日本统计局、英央行、ONS 等），只在内容变化时写新版本。用户只想看已有数据时不加。
-- `--asof` 默认今天。查看历史时点时，修订类数据会用当时已经抓取到的版本；如果没有，就标"事后"。
+- `--asof` 默认任务启动时的上海日期。查看历史时点时，修订类数据会用当时已经抓取到的版本；如果没有，就标"事后"。
 - 默认区域是 `us,cnhk,intl`；`--regions us` 只看美国，`--regions intl` 只看欧元区、日本、英国和跨国对比。
-- 输出在 `data/reports/macro_position/<asof>.md` 和 `.json`。先读 `.md`；要精确数字时读 `.json`（`readings` 按 `id@version` 索引）。
+- 每次运行都会新建一个存档目录，不覆盖以前的结果：`data/reports/macro_position/<asof>/<scope>/<run_id>/`，里面有 `report.md`、`report.json` 和 `manifest.json`（版本、as-of、区域、两个文件的 sha256）。`<scope>` 是按固定顺序排好的区域，例如默认的 `us+cnhk+intl`，`--regions intl,us` 和 `us,intl` 都对应 `us+intl`。`<run_id>` 是 UTC 生成时间加随机后缀（`YYYYMMDDTHHMMSSffffffZ-xxxxxxxx`），同一天换区域或重跑同一范围都会新建目录。
+- 运行结束时最后一行 `wrote … and …` 给出本次的 `.md` 和 `.json` 路径，只读这一对文件，不要用目录里最新的文件或别人同时生成的文件代替。先读 `.md`；需要精确数字时读同目录的 `.json`（`readings` 按 `id@version` 索引）。如果没有运行，只想找已有结果，用 `finqc.research.macro_position.latest(out, asof, regions)` 或 `archived(...)` 查找，它们只列出完整发布的结果。
+- 旧版本留下的 `data/reports/macro_position/<asof>.md` / `.json` 平铺文件保持原样，新版本不再写入或改动这些文件。需要引用旧结果时，例如 `ledger/briefs/20261210-macro-position.md`，仍然用原路径。
+- 每次运行先写入同级的临时目录 `.tmp-<run_id>`，完成后一次性改名发布。写入失败不会留下半套文件。多人同时运行时各自生成目录，互不覆盖。存档路径里的日期或区域目录如果是软链接，程序会拒绝写入，只有 `--out` 指定的根目录本身可以是软链接。
+- `--out` 换存档根目录，结构不变。`--root` 指定整套数据根目录，下载、宏观序列、美股收盘价与 A 股和港股市场聚合都使用该目录。缺失时标明缺口，不回退到其他数据目录。
 - 取数失败只影响对应因子（报告里标"缺"），不要因此中止。把失败的源告诉用户。
+
+跨专题引用用本次清单的 `ref` 和 `factor:<id>`，保留原读数的 `id@version`。如需跨期跟踪，按[跨专题研究手册](../../docs/shared-research.md)登记。共享序列的修订规则以 `macro_inputs.py` 为准。历史回放、事后读数、C 级、缺失或过期读数不能作为新事件。只做位置分析时不读本机追踪记录。
 
 ## 2. 读报告时必须遵守的规则
 
@@ -51,9 +57,9 @@ description: 宏观位置分析——回答"现在宏观处在什么位置"。�
 
 ## 4. 存档（可选）
 
-用户要求存档，或者要求出"周报"时，把第 3 节的分析写到 `ledger/briefs/YYYYMMDD-macro-position.md`。文件开头先放报告中的确定性区块（一句话、支柱表、极端项、警报，原样复制），再放分析。同时写明报告版本（报告首行，目前是 `macro_position_report@2`）、as-of、FinQc commit（`git rev-parse --short HEAD`），以及工作区是否有未提交的改动。
+用户要求存档，或者要求出"周报"时，把第 3 节的分析写到 `ledger/briefs/YYYYMMDD-macro-position.md`。文件开头先放报告中的确定性区块（一句话、支柱表、极端项、警报，原样复制），再放分析。同时写明报告版本（报告首行，目前是 `macro_position_report@2`）、as-of、本次存档目录（`<asof>/<scope>/<run_id>`）、`manifest.json` 里两个文件的 sha256、FinQc commit（`git rev-parse --short HEAD`），以及工作区是否有未提交的改动。
 
-ledger 只追加：同一天已经有文件时，新建 `YYYYMMDD-macro-position-2.md`，不要改旧文件。
+台账只追加。用 Python 的 `open(path, "x", encoding="utf-8")` 独占创建，遇到 `FileExistsError` 时从 `YYYYMMDD-macro-position-2.md` 开始逐个递增后缀重试，不改旧文件。
 
 ## 5. 改规则
 

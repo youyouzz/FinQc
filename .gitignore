@@ -2,6 +2,10 @@
 /data/
 /artifacts/
 
+# 私人输入、报告、备份一律放在 data/private/。意外复制到别处也忽略专用后缀。
+*.private.*
+*.private
+
 # 密钥
 .env
 .env.*

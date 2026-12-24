@@ -7,11 +7,14 @@ Time model. Every factor is evaluated on a grid of month ends plus the as-of day
 time a factor takes the latest observation of each input that was already published by then
 (`finqc.features.pit.Release`), so history and the current reading follow the same rule.
 Values come from the latest local vintage fetched by the as-of day; most history is therefore
-today's revised data. Each input carries a point-in-time grade:
+today's revised data. Version selection and grade are separate:
 
-- A: market price, never revised;
-- B: revised, but first releases are available (or revisions are small and checked);
-- C: revised or re-estimated with no historical vintages (model outputs such as r*, DKW).
+- `Input.revised` picks the vintage. A shared series takes it from `macro_inputs`, so every
+  panel replays a day from the same file; other inputs default to `grade != "A"`.
+- The grade says how far a reading's history can be trusted: A market price, never revised
+  (so it requires `revised=False`); B revised, but first releases are available (or revisions
+  are small and checked); C revised or re-estimated with no historical vintages (model outputs
+  such as r*, DKW).
 
 Grade C readings are shown, but they never enter the extremes list or a pillar label.
 
@@ -34,6 +37,8 @@ import numpy as np
 import pandas as pd
 
 from finqc.features import pit
+from finqc.features.basic_stats import midrank_percentile
+from finqc.features.macro_inputs import Raw
 
 Grade = Literal["A", "B", "C"]
 GRADE_ORDER = {"A": 0, "B": 1, "C": 2}
@@ -69,10 +74,34 @@ class Input:
     note: str = ""
     max_age_days: int | None = None
     history_only: bool = False  # discontinued series kept for history; never judged stale
+    revised: bool | None = None  # source revises published values; None: grade != "A"
+
+    def __post_init__(self) -> None:
+        if self.revised is None:
+            object.__setattr__(self, "revised", self.grade != "A")
+        if self.grade == "A" and self.revised:
+            raise ValueError(f"{self.key}: grade A needs a series that is never revised")
 
     @property
     def max_age(self) -> int:
         return self.max_age_days or MAX_AGE_DAYS[self.release.period]
+
+    @classmethod
+    def of(
+        cls,
+        key: str,
+        raw: Raw,
+        grade: Grade,
+        note: str = "",
+        *,
+        max_age: int | None = None,
+        history_only: bool = False,
+    ) -> Input:
+        """An input on a shared series from `finqc.features.macro_inputs`, revision rule included."""
+        return cls(
+            key, raw.source, raw.series, raw.release, grade, raw.column, note, max_age,
+            history_only, raw.revised,
+        )
 
 
 @dataclass(frozen=True)
@@ -141,6 +170,14 @@ class AlertRule:
 
 
 @dataclass(frozen=True)
+class MarketColumn:
+    """A cleaned US close or a column of the daily A-share or Hong Kong aggregate."""
+
+    market: Literal["us", "cn", "hk"]
+    column: str
+
+
+@dataclass(frozen=True)
 class FactorSet:
     """Everything one region contributes to the map."""
 
@@ -150,9 +187,8 @@ class FactorSet:
     alerts: tuple[AlertRule, ...] = ()
     decompositions: tuple[Callable[[Context], Decomposition], ...] = ()
     pillars: Mapping[str, Pillar] = field(default_factory=dict)
-    #: Inputs read from local market data instead of `data/macro` (key -> fn(asof) -> Obs).
-    #: Each loader must read through `finqc.features.pit` and respect the as-of day.
-    loaders: Mapping[str, Callable[[pd.Timestamp], Obs]] = field(default_factory=dict)
+    #: Local market columns use the context root. Custom, in-memory loaders take the as-of day.
+    loaders: Mapping[str, MarketColumn | Callable[[pd.Timestamp], Obs]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -382,7 +418,7 @@ class Context:
         *,
         root: Path = pit.DATA,
         start: str = "1950-01-31",
-        loaders: Mapping[str, Callable[[object], Obs]] | None = None,
+        loaders: Mapping[str, MarketColumn | Callable[[pd.Timestamp], Obs]] | None = None,
     ) -> None:
         self.asof = pd.Timestamp(asof).normalize()  # type: ignore[arg-type]
         self.root = root
@@ -395,6 +431,7 @@ class Context:
         self.inputs = {i.key: i for i in inputs}
         self.loaders = dict(loaders or {})
         self._obs: dict[str, Obs] = {}
+        self._daily: dict[str, pd.DataFrame] = {}
         self.meta: dict[str, dict[str, object]] = {}
         self.errors: dict[str, str] = {}
 
@@ -428,12 +465,24 @@ class Context:
             return False
         period = spec.release.period if spec else "D"
         cap = spec.max_age if spec else MAX_AGE_DAYS["D"]
-        end = pit.period_end(pd.DatetimeIndex([pd.Timestamp(str(last))]), period)[0]
-        return (self.asof - end).days > cap
+        return pit.stale_on(pd.Timestamp(str(last)).date(), self.asof.date(), cap, period)
+
+    def _market(self, spec: MarketColumn) -> Obs:
+        """Cache each market aggregate only for this report, never across data roots."""
+        if spec.market == "us":
+            series = pit.close("us", spec.column, root=self.root)
+        else:
+            if spec.market not in self._daily:
+                read = pit.cn_market_daily if spec.market == "cn" else pit.hk_market_daily
+                self._daily[spec.market] = read(root=self.root)
+            series = self._daily[spec.market][spec.column]
+        values = pit.asof(series, self.asof).dropna()
+        return Obs(values, pd.Series(values.index, index=values.index), "D")
 
     def _load(self, key: str) -> Obs:
         if key in self.loaders:
-            obs = self.loaders[key](self.asof)
+            loader = self.loaders[key]
+            obs = self._market(loader) if isinstance(loader, MarketColumn) else loader(self.asof)
             self.meta[key] = {"vintage": "local", "hindsight": False, "last": _last(obs)}
             return obs
         if key not in self.inputs:
@@ -446,7 +495,7 @@ class Context:
             release=spec.release,
             asof=self.asof,
             root=self.root,
-            revised=spec.grade != "A",
+            revised=bool(spec.revised),
         )
         pub = pd.Series(values.attrs["published"], index=values.index)
         obs = Obs(values, pub, spec.release.period)
@@ -501,15 +550,6 @@ def _last(obs: Obs) -> str | None:
 
 # ---------------------------------------------------------------------------------------------
 # Readings
-
-
-def midrank_percentile(history: np.ndarray, value: float) -> float:
-    """Share (0–100) of `history` below `value`, ties counted half."""
-    if len(history) == 0 or math.isnan(value):
-        return float("nan")
-    below = float(np.sum(history < value))
-    equal = float(np.sum(history == value))
-    return 100.0 * (below + 0.5 * equal) / len(history)
 
 
 def episode_runs(

@@ -1,0 +1,462 @@
+"""Pure rendering tests for the China macro report. No files, network or real data."""
+
+from __future__ import annotations
+
+import copy
+from datetime import date, timedelta
+
+import pytest
+
+from finqc.research import china_report as cr
+
+FEEDS = {
+    "safe_fx": {
+        "fields": {
+            "usd_cny": ("美元中间价", "元", "forex"),
+            "hkd_cny": ("港元中间价", "元", "forex"),
+        }
+    },
+    "safe_flows": {
+        "fields": {
+            "settled": ("结汇", "亿元", "forex"),
+            "sold": ("售汇", "亿元", "forex"),
+        }
+    },
+    "nbs_year": {
+        "fields": {
+            "births": ("出生人口", "万人", "population"),
+            "deaths": ("死亡人口", "万人", "population"),
+            "population": ("年末人口", "万人", "population"),
+            "birth_rate": ("出生率", "‰", "population"),
+        }
+    },
+    "nbs_quarter": {
+        "fields": {
+            "gdp": ("GDP 累计", "亿元", "economy"),
+            "income_median": ("人均收入中位数", "元", "income"),
+        }
+    },
+    "nbs_month": {
+        "fields": {
+            "cpi_yoy": ("CPI 同比", "%", "prices"),
+            "ppi_yoy": ("PPI 同比", "%", "prices"),
+            "investment": ("固定资产投资", "亿元", "economy"),
+            "investment_yoy": ("固定资产投资同比", "%", "economy"),
+            "home_sales_yoy": ("商品房销售额同比", "%", "property"),
+            "retail_ytd_yoy": ("社零累计同比", "%", "economy"),
+            "net_change": ("净变动", "亿元", "economy"),
+        }
+    },
+    "pbc_money": {"fields": {"m2": ("M2", "万亿元", "money")}},
+    "mof_debt": {"fields": {"local_debt": ("地方政府债务余额", "亿元", "debt")}},
+    "mof_fiscal": {
+        "fields": {
+            "fiscal_revenue": ("一般公共预算收入", "亿元", "fiscal"),
+            "tax_revenue": ("税收收入", "亿元", "tax"),
+            "land_revenue": ("土地出让收入", "亿元", "fiscal"),
+        }
+    },
+    "customs_trade": {"fields": {"trade_balance": ("贸易差额", "亿元", "trade")}},
+}
+
+
+def _row(rid, period, values):
+    return {
+        "id": rid,
+        "url": f"https://www.stats.gov.cn/{period}",
+        "published": f"{period[:4]}-12-31",
+        "values": values,
+    }
+
+
+def _rows(series, start_id=1):
+    return {
+        p: _row(start_id + i, p, v) for i, (p, v) in enumerate(sorted(series.items()))
+    }
+
+
+def _fx(days=400, end=date(2026, 12, 23)):
+    out = {}
+    for i in range(days):
+        d = end - timedelta(days=i)
+        if d.weekday() < 5:
+            out[d.isoformat()] = {
+                "usd_cny": 7.0 + 0.001 * (i % 30),
+                "hkd_cny": 0.9 + 0.0001 * (i % 30),
+            }
+    return _rows(out, 1000)
+
+
+def _data():
+    return {
+        "safe_fx": _fx(),
+        "safe_flows": _rows(
+            {
+                "2026-10": {"settled": 15000, "sold": 14000},
+                "2026-11": {"settled": 16000, "sold": 15500},
+            }
+        ),
+        "nbs_quarter": _rows(
+            {
+                "2025-Q3": {"gdp": 1000.0, "income_median": 100.0},
+                "2025-Q4": {"gdp": 1400.0},
+                "2026-Q3": {"gdp": 1050.0, "income_median": 104.0},
+            },
+            100,
+        ),
+        "nbs_month": _rows(
+            {
+                "2025-10": {"investment": 100.0},
+                "2025-11": {"investment": 110.0},
+                "2026-10": {"retail_ytd_yoy": 3.0, "home_sales_yoy": -5.0},
+                "2026-11": {
+                    "cpi_yoy": 0.5,
+                    "ppi_yoy": -2.0,
+                    "investment": 99.0,
+                    "investment_yoy": -2.0,
+                },
+            },
+            200,
+        ),
+        "pbc_money": _rows({"2026-09": {"m2": 330.0}}, 300),
+        "mof_debt": _rows({"2026-09": {"local_debt": 500.0}}, 400),
+        "mof_fiscal": _rows(
+            {
+                "2025-10": {"tax_revenue": 100.0, "land_revenue": 50.0},
+                "2026-10": {"tax_revenue": 102.0, "land_revenue": 40.0},
+            },
+            500,
+        ),
+        "customs_trade": _rows({"2026-11": {"trade_balance": 7000}}, 600),
+    }
+
+
+def _coverage(data):
+    return {
+        k: {
+            "latest": max(r) if r else None,
+            "missing": [],
+            "missing_fields": [],
+            "error": None,
+        }
+        for k, r in data.items()
+    }
+
+
+def test_version_and_titles() -> None:
+    assert cr.VERSION == "china_macro_report@1"
+    assert next(iter(cr.TITLES)) == "safe_fx" and cr.TITLES["nbs_year"] == "人口"
+
+
+def test_render_returns_markdown_and_sections_in_title_order() -> None:
+    feeds = {k: v for k, v in FEEDS.items() if k != "nbs_year"}
+    data = _data()
+    md, sections = cr.render(feeds, data, _coverage(data), "2026-12-24")
+    assert list(sections) == [k for k in cr.TITLES if k in feeds]
+    assert md.startswith(cr.HEADER + "\n\n报告日期 2026-12-24（北京时间）")
+    assert f"`{cr.VERSION}`" in md
+    for feed, body in sections.items():
+        assert f"## {cr.TITLES[feed]}\n\n{body}" in md
+    # Cross-feed block follows the FX section; limits close the report.
+    assert (
+        md.index("## 美元与港元")
+        < md.index("## 同期交叉观察")
+        < md.index("## 银行结售汇")
+    )
+    assert md.rstrip().endswith(cr.LIMITS)
+    assert "## 相对上份综合报告" not in md
+    assert "首次采集前" not in md
+
+
+def test_render_is_pure() -> None:
+    data = _data()
+    cov = _coverage(data)
+    cached = {"pbc_money": "旧正文"}
+    before = copy.deepcopy((FEEDS, data, cov, cached))
+    first = cr.render(FEEDS | {}, data, cov, "2026-12-24", cached=cached)
+    assert (FEEDS, data, cov, cached) == before
+    assert cr.render(FEEDS | {}, data, cov, "2026-12-24", cached=cached) == first
+
+
+def test_cached_sections_are_reused_without_recomputing(monkeypatch) -> None:
+    data = _data()
+    calls = []
+    real = cr.section
+
+    def spy(feed, spec, rows, day):
+        calls.append(feed)
+        return real(feed, spec, rows, day)
+
+    monkeypatch.setattr(cr, "section", spy)
+    monkeypatch.setattr(cr.demography, "analysis", lambda rows, day: "人口分析")
+    md, sections = cr.render(
+        FEEDS,
+        data,
+        _coverage(data),
+        "2026-12-24",
+        cached={"pbc_money": "缓存正文", "unknown": "x"},
+    )
+    assert "pbc_money" not in calls and "safe_fx" in calls
+    assert sections["pbc_money"] == "缓存正文"
+    assert "## 货币与信用\n\n缓存正文" in md
+    assert "unknown" not in sections
+
+
+def test_year_on_year_table_units_and_missing_values() -> None:
+    rows = _rows(
+        {
+            "2025-11": {"cpi_yoy": 0.2, "investment": 100.0, "net_change": -3.0},
+            "2026-11": {
+                "cpi_yoy": 0.5,
+                "investment": 99.0,
+                "net_change": 2.0,
+                "ppi_yoy": None,
+            },
+        }
+    )
+    body = cr.section("nbs_month", FEEDS["nbs_month"], rows, "2026-12-24")
+    assert body.startswith(
+        "观察期 **2026-11**　[原始发布](https://www.stats.gov.cn/2026-11) · 2026-12-31"
+    )
+    assert "|CPI 同比（%）|0.5|0.2|+0.30 个百分点|" in body
+    assert "|固定资产投资（亿元）|99|100|-1.00%|" in body
+    assert "|净变动（亿元）|2|-3|+5.00 亿元|" in body
+    # None is a missing value: no row, no zero.
+    assert "PPI" not in body and "CPI 同比 +0.5%，PPI" not in body
+
+
+def test_permille_and_missing_prior() -> None:
+    rows = _rows(
+        {"2024": {"birth_rate": 6.4}, "2025": {"birth_rate": 6.0, "births": 900}}
+    )
+    spec = {
+        "fields": {k: FEEDS["nbs_year"]["fields"][k] for k in ("births", "birth_rate")}
+    }
+    body = cr.section("nbs_month", spec, rows, "2026-12-24")
+    assert "|出生率（‰）|6|6.4|-0.40 千分点|" in body
+    assert "|出生人口（万人）|900|—|—|" in body
+
+
+def test_empty_section_makes_no_inference() -> None:
+    assert (
+        cr.section("mof_debt", FEEDS["mof_debt"], {}, "2026-12-24") == cr.EMPTY_SECTION
+    )
+
+
+def test_change_handles_missing_and_non_positive_base() -> None:
+    rows = _rows({"2025-11": {"a": 0, "b": 10}, "2026-11": {"a": 5, "b": 11, "c": 1}})
+    assert cr.change(rows, "a", "2026-11") is None
+    assert cr.change(rows, "b", "2026-11") == pytest.approx(10.0)
+    assert cr.change(rows, "c", "2026-11") is None
+    assert cr.change(rows, "b", "2027-11") is None
+
+
+def test_flatten_drops_missing_values() -> None:
+    data = {
+        "x": _rows({"2026-01": {"a": 1, "b": None}}),
+        "y": _rows({"2026-02": {"a": 2}}),
+    }
+    assert cr.flatten(data) == {"a": {"2026-01": 1, "2026-02": 2}}
+
+
+def test_monthly_divergence_check_and_price_gap() -> None:
+    rows = _data()["nbs_month"]
+    notes = list(cr.insights("nbs_month", rows))
+    text = "\n".join(notes)
+    assert "CPI 同比 +0.5%，PPI 同比 -2%，相差 +2.5 个百分点" in text
+    assert "方向不同" in text
+    assert "**口径核查**" in text
+    assert "|固定资产投资|-10.00%|-2.0%|-8.00|" in text
+
+
+def test_consistency_warning() -> None:
+    rows = _rows({"2026-11": {"trade_total": 100, "exports": 60, "imports": 30}})
+    assert any("**需复核**" in n for n in cr.insights("customs_trade", rows))
+    rows = _rows({"2026-11": {"trade_total": 90, "exports": 60, "imports": 30}})
+    assert not any("需复核" in n for n in cr.insights("customs_trade", rows))
+
+
+def test_births_scenarios_need_three_years() -> None:
+    two = _rows(
+        {
+            "2024": {"births": 954},
+            "2025": {"births": 900, "deaths": 1100, "population": 140000},
+        }
+    )
+    text = "\n".join(cr.insights("nbs_year", two))
+    assert "自然增减 **-200 万人**" in text and "连续三届" not in text
+    three = _rows(
+        {
+            "2023": {"births": 902},
+            "2024": {"births": 954},
+            "2025": {"births": 900, "deaths": 1100, "population": 140000},
+        }
+    )
+    text = "\n".join(cr.insights("nbs_year", three))
+    assert "连续三届出生合计" in text and "+0% 时 -0.1%" in text
+
+
+def test_population_section_delegates_to_demography(monkeypatch) -> None:
+    seen = []
+    monkeypatch.setattr(
+        cr.demography, "analysis", lambda rows, day: seen.append((rows, day)) or "分龄"
+    )
+    rows = _rows({"2025": {"births": 900, "population": 140000}})
+    body = cr.section("nbs_year", FEEDS["nbs_year"], rows, "2026-12-24")
+    assert body.endswith("\n\n分龄") and seen == [(rows, "2026-12-24")]
+
+
+def test_fx_section_rates_and_stress_test() -> None:
+    rows = _fx()
+    body = cr.section("safe_fx", FEEDS["safe_fx"], rows, "2026-12-24")
+    assert body.startswith("观察期 **2026-12-23**")
+    assert "|美元|7|" in body and "|港元|0.9|" in body
+    assert "**7.7778 港元/美元**" in body
+    assert "#### 同一持有期的换汇压力测试" in body
+    assert "|指标|本期|" not in body  # FX section has no generic table
+    # Under three years of history: no percentile is shown.
+    assert body.count("|—|—|—|") == 2
+
+
+def test_cross_feed_uses_latest_common_period() -> None:
+    lines = list(cr.synthesis(_data()))
+    text = "\n".join(lines)
+    # mof_fiscal latest 2026-10, nbs_month latest 2026-11 → compare 2026-10.
+    assert "2026-10 累计税收按两期原值计算同比 +2.0%，同期社零名义同比 +3.0%" in text
+    assert (
+        "2026-10 商品房销售额累计同比 -5.0%，土地出让收入累计同比 -20.0%。地产回款与地方卖地收入同时承压"
+        in text
+    )
+    # customs 2026-11 & flows 2026-11.
+    assert "2026-11 货物贸易差额 +7,000 亿元，银行结售汇差额 +500 亿元" in text
+    # Rolling four-quarter GDP: 1400 - 1000 + 1050 = 1450.
+    assert "2026-Q3 累计名义 GDP 与人均收入中位数分别变化 +5.0%、+4.0%" in text
+    assert f"2026-09 末 M2 为近四季名义 GDP 的 {10000 * 330 / 1450:.2f} 倍" in text
+    assert f"{100 * 500 / 1450:.1f}%" in text
+
+
+def test_cross_feed_skips_without_common_period_or_values() -> None:
+    data = _data()
+    data["safe_flows"] = _rows({"2026-10": {"settled": 1, "sold": 2}})
+    data["nbs_quarter"]["2025-Q4"]["values"] = {}
+    text = "\n".join(cr.synthesis(data))
+    assert "货物贸易差额" not in text
+    assert "M2 为近四季" not in text
+    assert list(cr.synthesis({})) == []
+
+
+def test_summary_historical_and_bad_day() -> None:
+    data = _data()
+    cov = _coverage(data)
+    md, _ = cr.render(FEEDS, data, cov, "2026-12-24", summary="货币与信用更新 1 期。")
+    assert "## 相对上份综合报告\n\n货币与信用更新 1 期。" in md
+    md, _ = cr.render(FEEDS, data, cov, "2026-12-24", summary="")
+    assert f"## 相对上份综合报告\n\n{cr.NO_NEWS}" in md
+    md, _ = cr.render(FEEDS, data, cov, "2026-06-30", historical=True)
+    assert cr.HISTORICAL_NOTE in md and "相对上份综合报告" not in md
+    with pytest.raises(ValueError):
+        cr.render(FEEDS, data, cov, "2026-06-30", historical=True, summary="x")
+    for bad in ("2026-6-30", "2026-02-30", "20261224"):
+        with pytest.raises(ValueError):
+            cr.render(FEEDS, data, cov, bad)
+
+
+def test_coverage_warnings() -> None:
+    data = _data()
+    cov = _coverage(data)
+    cov["safe_fx"]["unquoted_weekdays"] = 3
+    cov["pbc_money"]["error"] = "HTTP 503"
+    cov["mof_debt"] = {
+        "latest": None,
+        "missing": ["2026-10"],
+        "missing_fields": [],
+        "error": None,
+    }
+    cov["customs_trade"]["missing"] = ["2026-10"]
+    cov["safe_flows"]["missing_fields"] = ["sold"]
+    md, _ = cr.render(FEEDS, data, cov, "2026-12-24")
+    block = md.split("## 覆盖与缺口\n\n")[1].split("\n\n")[0]
+    assert "- 汇率区间内周一至周五共有 3 天无报价" in block
+    assert "- 货币与信用更新受阻，HTTP 503。有历史数据时沿用旧值。" in block
+    assert "- 地方政府债务尚无可用数据。" in block
+    assert "- 货物贸易未取得 2026-10，可能尚未发布或目录覆盖不全。" in block
+    assert "- 银行结售汇最新一期未列出 售汇。" in block
+    md, _ = cr.render(FEEDS, data, _coverage(data), "2026-12-24")
+    assert "## 覆盖与缺口" not in md
+
+
+def test_baselines_and_scores() -> None:
+    data = _data()
+    data["mof_debt"] = _rows(
+        {
+            str(y) + "-09": {"local_debt": 100.0 * 1.1 ** (y - 2022)}
+            for y in range(2022, 2027)
+        },
+        700,
+    )
+    scores = [
+        {
+            "metric": "local_debt",
+            "target": "2026-09",
+            "estimate": 150.0,
+            "actual": 146.41,
+            "error": 3.59,
+        },
+        {"metric": "local_debt", "target": "2027-09"},  # not yet released
+        {
+            "metric": "other",
+            "target": "2026-09",
+            "estimate": 1.0,
+            "actual": 1.0,
+            "error": 0.0,
+        },
+    ]
+    md, _ = cr.render(FEEDS, data, _coverage(data), "2026-12-24", scores=scores)
+    assert "## 下一年同期间的机械基线" in md
+    assert "|地方政府债务余额|2026-09|2027-09|161.05 亿元|近3次同期间增幅中位数|" in md
+    assert "|CPI 同比|2026-11|2027-11|0.5 %|同比增速不变|" in md
+    review = md.split("### 历史预测复盘\n\n")[1]
+    assert review.startswith(
+        "- 2026-09 地方政府债务余额，估计 150.00，首次取得值 146.41，误差 +3.59。\n\n"
+    )
+    assert "other" not in review
+    md, _ = cr.render(FEEDS, data, _coverage(data), "2026-12-24")
+    assert "尚无预测目标期已发布的可比样本。" in md
+
+
+def test_no_baselines_without_history() -> None:
+    feeds = {"safe_flows": FEEDS["safe_flows"]}
+    data = {"safe_flows": _data()["safe_flows"]}
+    md, sections = cr.render(feeds, data, _coverage(data), "2026-12-24")
+    assert "机械基线" not in md and "历史预测复盘" not in md
+    assert list(sections) == ["safe_flows"]
+    # Without the FX feed the cross-feed block follows the first section.
+    assert "同期交叉观察" not in md
+
+
+def test_release_summary() -> None:
+    data = {"pbc_money": _rows({"2026-09": {"m2": 1}, "2026-10": {"m2": 2}}, 10)}
+    keys = cr.release_keys({"pbc_money": {}, "mof_debt": {}}, data)
+    assert keys == {"pbc_money": 11, "mof_debt": 0}
+    assert cr.release_summary(data, keys, None, {}) == "初次建立本地观察基线。"
+    assert cr.release_summary(data, keys, {"pbc_money": 11}, {}) == cr.NO_NEWS
+    assert (
+        cr.release_summary(data, keys, {"pbc_money": 9}, {"pbc_money": "2026-09"})
+        == "货币与信用更新 2 期（其中历史补录或修订 1 期），最新到 2026-10。"
+    )
+
+
+def test_section_version_tracks_population_vintage() -> None:
+    spec = FEEDS["nbs_year"]
+    vintage = cr.cohort_factors.VINTAGE
+    before = cr.section_version("nbs_year", spec, "2026-01-01")
+    after = cr.section_version("nbs_year", spec, vintage)
+    assert before != after and after.startswith(f"{cr.VERSION}/nbs_year/")
+    money = FEEDS["pbc_money"]
+    assert cr.section_version("pbc_money", money, "2026-01-01") == cr.section_version(
+        "pbc_money", money, vintage
+    )
+    changed = {"fields": {"m2": ("M2", "亿元", "money")}}
+    assert cr.section_version("pbc_money", changed, vintage) != cr.section_version(
+        "pbc_money", money, vintage
+    )

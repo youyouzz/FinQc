@@ -10,13 +10,22 @@
 # US company fundamentals (a full refetch, ~20 minutes) run on Saturdays or with --fundamentals;
 # a new vintage is stored only when IndexOne's figures changed.
 #
+# China official bulletins (all 10 feeds) are checked by `finqc.research.china_macro update`,
+# which keeps its own cadence, failure cooldown, gap checks and lock, saves good periods on
+# partial failure and never records point forecasts. Its JSON result goes to
+# data/runs/daily/logs/china-macro-YYYY-MM-DD-HHMMSS-PID.json, not into the log.
+#
+# Under jobs/long_term.sh --sync, FINQC_MACRO_BATCH marks this run's macro fetches so the
+# brief's refresh reuses them instead of downloading again (finqc.ingest.macro_batch).
+#
 # Logs: data/runs/daily/logs/YYYY-MM-DD.log.
 #
 # Suggested schedule (Beijing time; not installed by this script):
 #   07:00 Tue-Sat after the US close:           0 7 * * 2-6   /Volumes/RC20/FinQc/jobs/daily.sh
 #   18:30 Mon-Fri after the A-share/HK close:   30 18 * * 1-5 /Volumes/RC20/FinQc/jobs/daily.sh
 #
-# Usage: jobs/daily.sh [--skip-download] [--fundamentals]
+# Usage: jobs/daily.sh [--skip-download] [--fundamentals] [--defer-cn-official]
+# --defer-cn-official lets the calling research job fetch the bulletins and report errors itself.
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
@@ -30,11 +39,13 @@ export NO_PROXY="eastmoney.com,csindex.com.cn,localhost,127.0.0.1"
 export no_proxy="$NO_PROXY"
 
 DOWNLOAD=1
+BULLETINS=1
 FUNDAMENTALS=0
 [ "$(date +%u)" = 6 ] && FUNDAMENTALS=1
 for arg in "$@"; do
   case "$arg" in
     --skip-download) DOWNLOAD=0 ;;
+    --defer-cn-official) BULLETINS=0 ;;
     --fundamentals) FUNDAMENTALS=1 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
@@ -50,6 +61,11 @@ step() {  # step <name> <command...>: run, log, remember failures
   return 1
 }
 
+china_out="$LOG_DIR/china-macro-$(date +%F-%H%M%S)-$$.json"
+china_update() {  # JSON result to its own file; stderr (failure reasons) stays in the log
+  "$PY" -m finqc.research.china_macro update > "$china_out"
+}
+
 {
   echo "===== $(date '+%F %T') ====="
   for market in us hk cn; do
@@ -60,6 +76,10 @@ step() {  # step <name> <command...>: run, log, remember failures
     step "$market clean" "$PY" -m finqc.ingest.clean "$market"
   done
   [ "$DOWNLOAD" = 1 ] && step "macro update" "$PY" -m finqc.ingest.macro
+  if [ "$DOWNLOAD" = 1 ] && [ "$BULLETINS" = 1 ]; then
+    step "china macro update" china_update
+    echo "china macro result: $china_out"
+  fi
   if [ "$DOWNLOAD" = 1 ] && [ "$FUNDAMENTALS" = 1 ]; then
     step "us fundamentals" "$PY" -m finqc.ingest.fundamentals --market us
   fi

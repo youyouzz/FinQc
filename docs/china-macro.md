@@ -1,0 +1,61 @@
+# 中国宏观公报的运行与恢复
+
+入口是 [china-macro](../skills/china-macro/SKILL.md)。本项目直接解析公开公报。运行不需要 PersonalAgent、个人笔记或市场密钥。从 FinQc 根目录使用已有虚拟环境。统计口径、发布窗口和人口参数见[方法说明](../skills/china-macro/references/methodology.md)。
+
+## 例行使用
+
+```bash
+.venv/bin/python -m finqc.research.china_macro status
+.venv/bin/python -m finqc.research.china_macro analysis --preview --module population
+.venv/bin/python -m finqc.research.china_macro analysis --preview --as-of 2026-12-23
+.venv/bin/python -m finqc.research.china_macro backtest
+```
+
+以上操作只读。无历史版本时看 `no_snapshot`，不补入以后才抓取的值。写入操作共享一个内核写锁。退出码 1 时先查 `errors`，可用公报仍然保留。退出码 2 时检查参数、写锁和目录。
+
+| 操作 | 联网 | 写入 |
+|---|---|---|
+| `update` | 仅查到期和缺口 | 公报版本与检查记录 |
+| `run` | 同上 | 公报、报告及变化的机械点预测 |
+| `analysis`、`analysis --offline` 或 `run --offline` | 否 | 当期报告及变化的机械点预测 |
+| `analysis --no-forecast` | 否 | 只写报告及其缓存 |
+| `run --no-forecast` | 仅查到期和缺口 | 公报、报告及其缓存 |
+| `analysis --as-of 日期` 或 `run --as-of 日期` | 否 | 独立历史报告，不发布预测 |
+
+先用 `update` 取数，再用 `analysis` 出报告，可以在断网时记录预测。记录时间是生成报告的真实时间。新记录的 `mode` 标明在线或离线。相同指标、目标期、预测值和算法不会重复记录。查看 `forecasts_added` 核对条数。只想读报告内容时加 `analysis --preview`，不会推进综合报告的对照基准。
+
+默认数据根始终是 FinQc 项目的 `data/`。显式传入 `--data-dir` 时，相对路径按调用者所在目录解析。请传数据根，避免传入存放旧 SQLite 的目录或 `data/macro/`。隔离试验使用空目录，测试预测只进该目录内的 `ledger/forecasts/`。项目真实数据对应仓库根的 `ledger/forecasts/`。按需备份以下路径。
+
+| 路径 | 内容 |
+|---|---|
+| `data/macro/cn_official/<feed>/` | 每次变化保存一个 UTC 时间戳命名的全量 Parquet 版本。列包含统计期起点、原期别、公布日、取得时间、链接、版本编号、各数值字段 |
+| `data/macro/cn_official/checks.json` | 各期检查时间、结果及分来源故障冷却。检查时间不参与计算发布日期 |
+| `data/macro/cn_official/imported_forecasts.json` | 导入时保留的历史机械点预测，使用原发布时间复核。后续记录单独追加 |
+| `data/macro/cn_official/reported.json` | 旧库有上次综合报告记录时，保留该报告每组最后使用的版本编号和最大统计期，用于首次对照 |
+| `data/reports/china_macro/` | `latest.md` 为综合报告，专题和历史文件独立命名。当期综合报告和专题报告分别在 `reports/`、`modules/` 成对保存正文及清单，引用用 [report.ref](shared-research.md#找到可引用的报告)。历史回放单独保存，原有文档和图表归入 `legacy/` |
+| `ledger/forecasts/*-china-macro-*.json` | 正式运行新增的公开点预测，按估计值减首次取得实绩计算误差。不能把事后修订当首值 |
+
+[读取入口](../finqc/features/pit.py)按北京时间的公布日及带时区的实际取得时间过滤。综合报告中的原值重算和官方可比同比分别保留。`cross_checks` 只核对共同统计期，不拼接来源或覆盖现有序列。长期研究月度面板也使用同一读取入口。
+
+## 刷新与复核
+
+[日常增量](../jobs/daily.sh)和[长期研究](../jobs/long_term.sh)的 `--sync`、`--refresh` 都检查全部十组公报，含人民币中间价和人口年报。每组按各自的发布时间、缺口及失败冷却决定是否发请求。一次完整同步由研究面板统一执行公报更新，避免重复抓取。单独执行日常增量时，结果在 `data/runs/daily/logs/china-macro-*.json`。这些更新均不发布中国公报预测。日常增量的 `--skip-download` 和长期研究的离线、预览模式不抓公报。
+
+新版报告按实际数据、字段、版本、模板与计算源码校验缓存。人口参数变动单独使人口章节失效。模型或参数改变仍须升版本。首份综合报告沿用旧库的上次报告基准，后续以最近一次综合报告为准。专题报告与历史复盘不推进这一基准。
+
+## 从旧库恢复到空目录
+
+导入只用于首次转换、异机恢复或独立核验，日常运行不需要旧数据库。使用停止写入后备份的公开公报 SQLite 文件，先导入，再开启采集。若目标已有 `cn_official`，不要删除，改选空目录恢复并比对。以下示例不改动现有数据。
+
+```bash
+dest="$(mktemp -d)"
+.venv/bin/python -m finqc.research.import_china_macro /path/to/macro.sqlite3 --data-dir "$dest"
+.venv/bin/python -m finqc.research.china_macro status --data-dir "$dest"
+.venv/bin/python -m finqc.research.china_macro backtest --data-dir "$dest"
+```
+
+导入器只读打开源库，先检查数据库完整性，再按原取得时间构造各版公报。它在临时目录通过新接口逐行核对发布版本、检查记录、预测和报告对照基准，全部一致才以目录重命名发布。写锁冲突、导入期间源库发生变化或目标已存在时停止发布。`import.json` 留存源文件摘要、转换时间和计数。旧报告和图表由迁移时另行按原文件内容归档，不进入计算。旧版页面缓存可重建。
+
+导入沿用[切换时的十组公报和 113 个字段](../finqc/ingest/china/sqlite_v1.py)。采集器以后停用指标也能从备份恢复。复核预测时同时查截止日以前的历史版本，使用原来源首次取得的实绩。来源改名时在[历史兼容模块](../finqc/ingest/china/legacy.py)的 `RENAMED` 登记新旧名称。不同来源使用同名指标时，用预测发出时可见的基期记录确认来源，无法唯一确认则标记为无法验证。
+
+如需回退，先停止写入并保存迁入后新增的公报和预测。对照迁移备份清单校验旧文件，在空目录恢复原库和配套代码。项目指南与注册表按差异合并，保留迁移后的其他修改。避免在原工作区批量还原文件。

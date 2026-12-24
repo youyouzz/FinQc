@@ -1,0 +1,190 @@
+"""Public commodity feeds, as-of observations and producer scenarios. Synthetic data only."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import requests
+
+from finqc.ai.briefs import long_term
+from finqc.features import commodities, monitor
+from finqc.ingest import macro, shfe
+from finqc.research import valuation
+
+DAY = date(2025, 12, 19)
+NOW = datetime(2025, 12, 20, 2, tzinfo=UTC)
+
+
+def quotes() -> dict:
+    def contract(month: str, oi: int, price: float, volume: int = 1) -> dict:
+        return {
+            "PRODUCTID": "al_f",
+            "INSTRUMENTID": "al" + month,
+            "OPENINTEREST": oi,
+            "SETTLEMENTPRICE": price,
+            "CLOSEPRICE": price - 5,
+            "PRICECHG": -7,
+            "VOLUME": volume,
+        }
+
+    return {
+        "report_date": DAY.strftime("%Y%m%d"),
+        "o_cursor": [
+            contract("2512", 1000, 980),
+            contract("2601", 15, 1050),
+            contract("2602", 20, 1020),
+            contract("2603", 50, 990, 0),
+            contract("小计", 3000, 0),
+        ],
+    }
+
+
+def stock() -> bytes:
+    return b"".join(
+        s.encode()
+        for s in (
+            (
+                "<p>2025-12-19</p><table><tr><th>地区</th><th>仓库</th><th>上周库存</th>"
+                "<th>本周库存</th><th>库存增减</th><th>可用库容量</th></tr><tr>"
+            ),
+            "<th>小计</th><th>期货</th>" * 3,
+            "</tr><tr><td>总计</td>",
+            "".join(f"<td>{n}</td>" for n in (100, 40, 95, 44, -5, 4, 20, 21, 1)),
+            "</tr></table><table><tr><td>厂库</td></tr><tr><td>总计</td><td>999</td></tr></table>",
+        )
+    )
+
+
+def test_shfe_asof_contract_and_separate_inventory(tmp_path: Path) -> None:
+    root = tmp_path / "macro"
+    prices = shfe.parse_quotes(quotes(), DAY)
+    macro.store(root, "shfe", "weekly", "sample", prices, NOW)
+    macro.store(root, "shfe_stock", "al", "sample", shfe.parse_stock(stock(), DAY), NOW)
+    macro.store(
+        root,
+        "shfe",
+        "weekly",
+        "revision",
+        prices.assign(al_close=1111),
+        NOW + timedelta(seconds=1),
+    )
+    assert not commodities.weekly(NOW - timedelta(seconds=1), tmp_path)["report"]
+    data = commodities.weekly(NOW, tmp_path)
+    assert not data["report"]["stale"]
+    al = data["quotes"]["al"]
+    assert al["contract"] == "al2602" and al["close"] == 1015
+    assert al["spread"] == 30 and al["change"] == -7
+    assert "close" not in data["quotes"]["cu"]
+    assert data["stocks"]["al"]["stock"] == 95
+    assert data["stocks"]["al"]["warrants"] == 44
+    assert "stock" not in data["stocks"]["ao"]
+    later = commodities.weekly(NOW + timedelta(days=8), tmp_path)
+    assert later["quotes"]["al"]["close"] == 1111
+    assert later["stocks"]["al"]["stale"] and later["report"]["stale"]
+    public = {
+        "commodities": data,
+        "macro": monitor.macro_panel(monitor.PINK_SHEET, NOW, tmp_path),
+    }
+    json.dumps(public, allow_nan=False)
+    old = {"commodities": {"quotes": {"al": {"contract": "al2601", "close": 600}}}}
+    table = "\n".join(long_term.commodity_tables(public, old))
+    assert "al2601" in table and "al2602" in table and "-7.00" in table
+    assert "+415.00" not in table
+
+
+def test_bad_dates_stock_totals_and_missing_legs() -> None:
+    with pytest.raises(ValueError):
+        shfe.parse_stock(stock(), DAY - timedelta(days=1))
+    with pytest.raises(ValueError):
+        shfe.parse_stock(stock().replace(b"-5", b"-4"), DAY)
+    with pytest.raises(ValueError):
+        shfe.parse_quotes(quotes(), DAY - timedelta(days=1))
+    data = quotes()
+    data["o_cursor"].pop(1)
+    assert pd.isna(shfe.parse_quotes(data, DAY).iloc[0]["al_m1"])
+    data["o_cursor"].append(data["o_cursor"][1])
+    with pytest.raises(ValueError):
+        shfe.parse_quotes(data, DAY)
+
+
+def test_short_week_and_no_daily_job_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    fetched = []
+
+    def get(url: str) -> requests.Response:
+        fetched.append(url)
+        r = requests.Response()
+        if len(fetched) == 1:
+            r.status_code = 404
+            raise requests.HTTPError(response=r)
+        r._content = stock().replace(b"2025-12-19", b"2025-12-18")
+        return r
+
+    monkeypatch.setattr(shfe, "datetime", Clock)
+    monkeypatch.setattr(macro, "http_get", get)
+    assert shfe.fetch("al")[1].iloc[0]["date"] == DAY - timedelta(days=1)
+    assert len(fetched) == 2
+    assert not {"shfe", "shfe_stock", "worldbank"}.intersection(macro.DAILY)
+
+
+def test_pink_sheet_keeps_missing_months_and_publication_lag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grid = {
+        5: {"B": "Gold", "C": "Copper", "D": "Crude oil, Brent", "E": "Aluminum"},
+        6: {"A": "2024M11", "B": "20", "E": "100"},
+        7: {"A": "2025M09", "B": "21", "E": "101"},
+        8: {"A": "2025M10", "B": "22", "E": "..."},
+        9: {"A": "2025M11", "B": "23", "E": "110"},
+        10: {"A": "2025M12", "B": "99", "E": "999"},
+    }
+    monkeypatch.setattr(macro, "xlsx_grid", lambda *_: grid)
+    frame = macro.parse_worldbank(b"")
+    assert set(macro.WORLDBANK_LABELS) == {spec.column for spec in monitor.PINK_SHEET}
+    macro.store(tmp_path / "macro", "worldbank", "cmo", "sample", frame, NOW)
+    panel = monitor.macro_panel(monitor.PINK_SHEET, NOW, tmp_path)
+    row = panel["worldbank/cmo/aluminum"]
+    assert row["value"] == 110 and row["yoy"] == pytest.approx(0.1)
+    assert "mom" not in row
+    assert panel["worldbank/cmo/gold"]["mom"] == pytest.approx(23 / 22 - 1)
+    assert "value" not in panel["worldbank/cmo/coal_au"]
+    json.dumps(panel, allow_nan=False)
+
+
+def test_peer_group_preserves_local_names() -> None:
+    groups = {"previous": {"000933.SZ": "existing"}}
+    result = commodities.with_peers(groups)
+    assert len(groups) == 1
+    assert result["previous"] == groups["previous"]
+    assert sum(map(len, result.values())) == 3
+
+
+def test_commodity_scenario_inversion_and_loss() -> None:
+    params = {
+        "market_cap": 800,
+        "base_profit": 100,
+        "base_price": 5000,
+        "profit_per_1000": 25,
+        "other_profit_delta": -10,
+        "normal_pe": 10,
+        "payout": 0.4,
+    }
+    case = valuation.commodity_case(price=4000, free_cash_flow=13, **params)
+    assert case["profit"] == 65 and case["dividend_coverage"] == 0.5
+    assert case["dividend_yield"] == pytest.approx(26 / 800)
+    implied = case["implied_price"]
+    assert implied == 4600
+    assert valuation.commodity_case(price=implied, **params)["pe"] == 10
+    loss = valuation.commodity_case(price=1000, **params)
+    assert loss["pe"] is None and loss["dividend_coverage"] is None
+    assert loss["dividend"] == 0
+    with pytest.raises(ValueError):
+        valuation.commodity_case(price=float("nan"), **params)
