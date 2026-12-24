@@ -201,11 +201,11 @@ def test_factor_history_does_not_change_when_later_data_arrives(
 
 def test_tsf_growth_skips_the_definition_jump_and_does_not_carry_it(tmp_path: Path) -> None:
     _synthetic(tmp_path)
-    known = _known(FACTORS["mp_cn_macro_tsf"], tmp_path, "2020-12-31")
-    v = known.v
-    assert v["2017-04-30":"2017-12-31"].isna().all()  # empty year, old value not carried
-    assert not np.isnan(v["2016-12-31"])  # flow-based approximation before the jump
-    assert v["2018-03-31":"2020-12-31"].notna().all()
+    ctx = Context(cnhk.FACTOR_SET.inputs, "2020-12-31", root=tmp_path, loaders={})
+    v = read_factor(FACTORS["mp_cn_macro_tsf"], ctx).history  # Month ends with a fresh value.
+    assert v["2017-04-30":"2017-12-31"].empty  # empty year, old value not carried
+    assert pd.Timestamp("2016-12-31") in v.index  # flow-based approximation before the jump
+    assert len(v["2018-03-31":"2020-11-30"]) == 33
     assert v["2018-03-31":].abs().max() < 30  # no 2017-01 jump in the growth rate
 
 

@@ -39,7 +39,6 @@ from finqc.features.macro_position import (
     Decomposition,
     Factor,
     FactorSet,
-    Grade,
     Input,
     Known,
     MarketColumn,
@@ -47,8 +46,8 @@ from finqc.features.macro_position import (
     Obs,
     Pillar,
     combine,
+    stored,
 )
-from finqc.features.macro_position import drop_stale_history as _drop_stale_history
 
 R = pit.Release
 D0, D1 = R("D", 0), R("D", 1)
@@ -59,21 +58,7 @@ SOFR_START = "2018-04-03"  # first SOFR fixing; earlier USD short rate: 1-month 
 SOUTHBOUND_CALENDAR_START = "2023-04-24"
 
 
-def _in(
-    key: str,
-    source: str,
-    series: str,
-    release: pit.Release,
-    grade: Grade,
-    note: str = "",
-    *,
-    column: str = "value",
-    max_age: int | None = None,
-    history_only: bool = False,
-) -> Input:
-    return Input(key, source, series, release, grade, column, note, max_age, history_only)
-
-
+_in = stored
 INPUTS: tuple[Input, ...] = (
     # China macro (Tushare); yoy rates are published values, not revised in practice
     Input.of("cn_cpi", mi.CN_CPI, "B", "NBS CPI y/y via Tushare cn_cpi"),
@@ -297,34 +282,7 @@ def _level(key: str) -> Callable[[Context], Known]:
     return lambda ctx: ctx.known(key)
 
 
-_SPECS = {i.key: i for i in INPUTS}
-
-
-def drop_stale_history(known: Known, keys: tuple[str, ...], period: str | None = None) -> Known:
-    """`macro_position.drop_stale_history` with this module's inputs (gaps such as annual-only
-    PPI and M2 in the early 1990s or the empty 2017 of TSF growth stay empty)."""
-    return _drop_stale_history(known, _SPECS, keys, period)
-
-
-def F(
-    id: str,
-    version: str,
-    pillar: str,
-    label: str,
-    unit: str,
-    inputs: tuple[str, ...],
-    compute: Callable[[Context], Known],
-    **options: object,
-) -> Factor:
-    """A factor whose history skips data gaps (see `drop_stale_history`)."""
-    period = options.get("period")
-
-    def run(ctx: Context) -> Known:
-        return drop_stale_history(compute(ctx), inputs, period if isinstance(period, str) else None)
-
-    return Factor(id, version, pillar, label, unit, inputs, run, **options)  # type: ignore[arg-type]
-
-
+F = Factor
 FACTORS: tuple[Factor, ...] = (
     # --- cn_mkt: China markets (+ = hotter / dearer / more crowded)
     F("mp_cn_mkt_erp", "1", "cn_mkt", "沪深 300 股权溢价（1/PE − 中债 10Y）", "pp",

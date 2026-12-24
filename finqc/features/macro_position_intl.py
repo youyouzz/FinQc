@@ -59,36 +59,21 @@ from finqc.features.macro_position import (
     Decomposition,
     Factor,
     FactorSet,
-    Grade,
     Input,
     Known,
     MarketColumn,
     MissingInput,
     Pillar,
-    drop_stale_history,
     kchange,
     kcoalesce,
+    stored,
 )
 
 R = pit.Release
 D1 = R("D", 1)
 
 
-def _in(
-    key: str,
-    source: str,
-    series: str,
-    release: pit.Release,
-    grade: Grade,
-    note: str = "",
-    *,
-    column: str = "value",
-    max_age: int | None = None,
-    history_only: bool = False,
-) -> Input:
-    return Input(key, source, series, release, grade, column, note, max_age, history_only)
-
-
+_in = stored
 INPUTS: tuple[Input, ...] = (
     # --- euro area
     Input.of("ea_dfr", mi.ECB_DFR, "A", "ECB deposit facility rate (1999+)"),
@@ -153,8 +138,6 @@ INPUTS: tuple[Input, ...] = (
     Input.of("xc_tips10", mi.TIPS10, "A"),
     Input.of("xc_core_cpi", mi.US_CORE_CPI, "B"),
 )
-
-_SPECS = {i.key: i for i in INPUTS}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -280,25 +263,7 @@ def policy_breadth(ctx: Context) -> Known:
 # Factors
 
 
-def F(
-    id: str,
-    version: str,
-    pillar: str,
-    label: str,
-    unit: str,
-    inputs: tuple[str, ...],
-    compute: Callable[[Context], Known],
-    **options: object,
-) -> Factor:
-    """A factor whose history skips data gaps (see `macro_position.drop_stale_history`)."""
-    period = options.get("period")
-
-    def run(ctx: Context) -> Known:
-        return drop_stale_history(compute(ctx), _SPECS, inputs,
-                                  period if isinstance(period, str) else None)
-
-    return Factor(id, version, pillar, label, unit, inputs, run, **options)  # type: ignore[arg-type]
-
+F = Factor
 
 EA_POL = ("ea_dfr",)
 JP_POL = ("jp_call", "jp_call_m")

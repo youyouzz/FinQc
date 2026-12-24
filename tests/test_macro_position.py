@@ -32,9 +32,9 @@ def test_episodes_merge_runs_closer_than_gap() -> None:
     values = np.zeros(48)
     values[[2, 3, 10, 30]] = 5.0  # months 2-3 and 10 are 7 months apart: one episode; 30 another
     hist = pd.Series(values, index=idx)
-    assert mp.episodes(hist, 5.0, high=True) == 2
-    assert mp.episodes(hist, 5.0, high=True, gap=6) == 3
-    assert mp.episodes(hist, -1.0, high=False) == 0
+    assert len(mp.prior_runs(hist, 5.0, high=True)) == 2
+    assert len(mp.prior_runs(hist, 5.0, high=True, gap=6)) == 3
+    assert len(mp.prior_runs(hist, -1.0, high=False)) == 0
 
 
 def test_window_sensitive_needs_opposite_sides() -> None:
@@ -235,8 +235,8 @@ def test_episodes_leave_out_the_current_run() -> None:
     values[55:] = 9.0  # the run still going on
     hist = pd.Series(values, index=idx)
     asof = pd.Timestamp("2005-01-15")
-    assert mp.episodes(hist, 9.0, high=True) == 2
-    assert mp.episodes(hist, 9.0, high=True, asof=asof) == 1
+    assert len(mp.prior_runs(hist, 9.0, high=True)) == 2
+    assert len(mp.prior_runs(hist, 9.0, high=True, asof=asof)) == 1
     assert mp.prior_runs(hist, 9.0, high=True, asof=asof)[0][0] == pd.Timestamp("2000-06-30")
 
 

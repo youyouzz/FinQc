@@ -168,20 +168,6 @@ def advice(inputs: RegimeInputs, th: RegimeThresholds = DEFAULT_THRESHOLDS) -> A
     return "buy"
 
 
-def vix_state(
-    vix: float | None, th: RegimeThresholds = DEFAULT_THRESHOLDS
-) -> str | None:
-    """Report label: "panic", "complacent" or "normal"; None when missing."""
-    value = _num(vix)
-    if value is None:
-        return None
-    if value >= th.vix_panic:
-        return "panic"
-    if value <= th.vix_complacent:
-        return "complacent"
-    return "normal"
-
-
 def alert_series(
     df: pd.DataFrame,
     th: RegimeThresholds = DEFAULT_THRESHOLDS,

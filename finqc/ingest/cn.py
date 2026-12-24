@@ -131,7 +131,6 @@ SESSION_DATASETS = (
     "suspend_d",
     "stock_st",
 )
-ALLOW_EMPTY = frozenset({"stk_limit", "suspend_d", "stock_st"})
 BENCHMARKS = (
     "000001.SH",
     "000016.SH",

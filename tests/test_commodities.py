@@ -159,14 +159,6 @@ def test_pink_sheet_keeps_missing_months_and_publication_lag(
     json.dumps(panel, allow_nan=False)
 
 
-def test_peer_group_preserves_local_names() -> None:
-    groups = {"previous": {"000933.SZ": "existing"}}
-    result = commodities.with_peers(groups)
-    assert len(groups) == 1
-    assert result["previous"] == groups["previous"]
-    assert sum(map(len, result.values())) == 3
-
-
 def test_commodity_scenario_inversion_and_loss() -> None:
     params = {
         "market_cap": 800,

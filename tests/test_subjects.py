@@ -29,6 +29,11 @@ UNIVERSE: dict[str, Any] = {
 }
 
 
+def linked(cat: dict[str, dict[str, Any]], sid: str, kind: str) -> list[str]:
+    """Related ids of `sid` of one kind."""
+    return [r for r in cat[sid]["related"] if cat[r]["kind"] == kind]
+
+
 def _factor_sets() -> list[Any]:
     return [module.FACTOR_SET for _, module in subjects.FACTOR_SETS]
 
@@ -83,7 +88,7 @@ def test_shared_columns_link_official_releases_vendor_series_and_factors() -> No
     assert set(raws) == shared - set(stored)
     # The Pink Sheet gold price is both a shared column and an instrument: one subject.
     assert mi.WB_GOLD.key not in raws and "WB_GOLD" in cat["wb:gold"]["aliases"]
-    gold_factors = subjects.linked(cat, "wb:gold", ["macro_factor"])
+    gold_factors = linked(cat, "wb:gold", "macro_factor")
     assert gold_factors and all(
         mi.WB_GOLD.key in cat[f]["inputs"] for f in gold_factors
     )
@@ -91,10 +96,10 @@ def test_shared_columns_link_official_releases_vendor_series_and_factors() -> No
         sid = subjects.china_id(feed, field)
         rid = subjects.raw_id(spec.source, spec.series, spec.column)
         assert cat[sid]["compare"] == rid and rid in cat[sid]["related"]
-        readers = subjects.linked(cat, rid, ["macro_factor"])
+        readers = linked(cat, rid, "macro_factor")
         assert set(readers) <= set(cat[sid]["related"])
     cpi = cat["cn:nbs_month.cpi_yoy"]
-    cpi_factors = subjects.linked(cat, cpi["id"], ["macro_factor"])
+    cpi_factors = linked(cat, cpi["id"], "macro_factor")
     assert cpi_factors and all(mi.CN_CPI.key in cat[f]["inputs"] for f in cpi_factors)
     for sid, row in cat.items():
         if row["kind"] == "macro_factor":
@@ -116,7 +121,7 @@ def test_local_registry_keeps_aliases_retired_ids_and_links_market_inputs() -> N
     assert new["symbol"] == "NEW.US" and "sec:OLD.US" in new["related"]
     peer = cat["sec:000933.SZ"]
     assert peer["name"] == "local name" and peer["aliases"] == ["神火股份"]
-    spy_readers = subjects.linked(cat, "sec:SPY.US", ["macro_factor"])
+    spy_readers = linked(cat, "sec:SPY.US", "macro_factor")
     assert spy_readers and all(
         "market/us/SPY.US" in cat[f]["inputs"] for f in spy_readers
     )

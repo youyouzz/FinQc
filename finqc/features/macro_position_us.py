@@ -455,12 +455,9 @@ def tips_windows(ctx: Context) -> Decomposition:
     """The window effect behind the chart's 'P99.75': same real yield, different histories."""
     rows: list[list[object]] = []
     now = float(ctx.obs("tips10").values.iloc[-1])
-    for label, key, monthly in (
-        ("DFII10（2003 起）", "tips10", True),
-        ("GSW TIPS 曲线（1999 起）", "gsw_tips10", True),
-    ):
+    for label, key in (("DFII10（2003 起）", "tips10"), ("GSW TIPS 曲线（1999 起）", "gsw_tips10")):
         try:
-            s = ctx.obs(key).monthly("mean").values if monthly else ctx.obs(key).values
+            s = ctx.obs(key).monthly("mean").values
         except MissingInput:
             continue
         hist = s.iloc[:-1]

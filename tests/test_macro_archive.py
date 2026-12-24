@@ -48,7 +48,7 @@ def _toy(name: str, seed: int) -> mp.FactorSet:
 @pytest.fixture(autouse=True)
 def toy_regions(monkeypatch: pytest.MonkeyPatch) -> None:
     """The real region names resolve to toy sets, so the default CLI runs offline."""
-    for i, name in enumerate(report.REGION_MODULES):
+    for i, name in enumerate(report.DEFAULT_REGIONS):
         monkeypatch.setitem(report.REGIONS, name, _toy(name, i))
 
 

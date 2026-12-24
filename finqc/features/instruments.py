@@ -56,7 +56,7 @@ def security_market(symbol: str) -> str | None:
     return next((m for end, m in SUFFIXES.items() if symbol.endswith(end)), None)
 
 
-def _texts(value: Any, field: str, where: str) -> list[str]:
+def texts(value: Any, field: str, where: str) -> list[str]:
     if value is None:
         return []
     if not isinstance(value, list) or not all(
@@ -89,8 +89,8 @@ def _entry(raw: Any, where: str) -> dict[str, Any]:
     if "retired" in raw and not isinstance(raw["retired"], bool):
         raise ValueError(f"{where}: retired must be a boolean")
     out["retired"] = raw.get("retired")
-    out["tags"] = _texts(raw.get("tags"), "tags", where)
-    out["related"] = _texts(raw.get("related"), "related", where)
+    out["tags"] = texts(raw.get("tags"), "tags", where)
+    out["related"] = texts(raw.get("related"), "related", where)
     if out["symbol"] is None and (out["id"] or "").startswith("sec:"):
         out["symbol"] = out["id"].removeprefix("sec:")
     symbol = out["symbol"]

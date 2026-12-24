@@ -5,46 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from finqc.features import instruments, monitor, pit
+from finqc.features import monitor, pit
 from finqc.ingest import shfe
 
 VERSION = "shfe_weekly@1"
-
-
-def public_groups() -> dict[str, dict[str, str]]:
-    """Only comparators linked to a commodity or future belong here."""
-    registry = instruments.resolve({})
-    return instruments.groups_for_prices({
-        k: v for k, v in registry.items()
-        if any(registry[r]["kind"] in ("commodity", "future") for r in v["related"])
-    })
-
-
-def _producers(benchmark: str) -> dict[str, str]:
-    registry = instruments.resolve({})
-    members = set(instruments.benchmarks(registry)[benchmark]["members"])
-    return {
-        row["symbol"]: row["name"]
-        for row in registry.values()
-        if row["kind"] == "security" and members & set(row["related"])
-    }
-
-
-ALUMINUM_PEERS = _producers("aluminum")
-
-
-def with_peers(groups: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
-    """Include public industry comparators, preserving local classifications and labels.
-
-    A comparator already in a local group stays only there. For one row per symbol with every
-    group listed, use `instruments.groups_for_prices(instruments.resolve(universe))`.
-    """
-    known = {symbol for members in groups.values() for symbol in members}
-    out = dict(groups)
-    for group, members in public_groups().items():
-        extra = {k: v for k, v in members.items() if k not in known}
-        out[group] = groups.get(group, {}) | extra
-    return out
 
 
 def _report(source: str, series: str, when: datetime, root: Path) -> tuple[dict, dict]:

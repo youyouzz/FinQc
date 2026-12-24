@@ -104,6 +104,22 @@ class Input:
         )
 
 
+def stored(
+    key: str,
+    source: str,
+    series: str,
+    release: pit.Release,
+    grade: Grade,
+    note: str = "",
+    *,
+    column: str = "value",
+    max_age: int | None = None,
+    history_only: bool = False,
+) -> Input:
+    """An input on a series only one region reads; shared ones use `Input.of`."""
+    return Input(key, source, series, release, grade, column, note, max_age, history_only)
+
+
 @dataclass(frozen=True)
 class Anchor:
     """A level with economic meaning, e.g. the 2% inflation target or Sahm's 0.5."""
@@ -271,43 +287,6 @@ def kmean(*items: Known) -> Known:
     """Mean of known series where all are present."""
     v = pd.concat([k.v for k in items], axis=1).mean(axis=1, skipna=False)
     d = pd.concat([k.d for k in items], axis=1).min(axis=1, skipna=False)
-    return Known(v, d)
-
-
-def drop_stale_history(
-    known: Known,
-    specs: Mapping[str, Input],
-    keys: Sequence[str],
-    period: str | None = None,
-) -> Known:
-    """Blank month-end history whose observation is older than the factor's staleness cap.
-
-    `Context.known` carries the last value forward indefinitely, which would fill gaps in the
-    history (an annual-only stretch, a discontinued series behind a newer one) with copies of
-    one old value. `specs` maps input keys to their `Input`; keys not in it are local daily
-    series. History-only inputs count too: a monthly series standing in for a daily one before
-    the daily one starts must not be blanked by the daily cap. The cap and the period-end rule
-    are those of the framework's staleness flag; the current (last) value is left for that flag
-    to judge.
-    """
-    used = [specs[k] for k in keys if k in specs]
-    local = [k for k in keys if k not in specs]
-    caps = [s.max_age for s in used] + [MAX_AGE_DAYS["D"]] * len(local)
-    periods = {s.release.period for s in used} | ({"D"} if local else set())
-    if period:
-        periods.add(period)
-        caps.append(MAX_AGE_DAYS[period])
-    end = known.d
-    if "M" in periods:
-        end = end + pd.offsets.MonthEnd(0)
-    if "Q" in periods:
-        end = end + pd.offsets.QuarterEnd(0)
-    age = (pd.Series(known.v.index, index=known.v.index) - end).dt.days
-    old = (age > max(caps, default=MAX_AGE_DAYS["D"])).to_numpy(copy=True)
-    old[-1] = False
-    v, d = known.v.copy(), known.d.copy()
-    v[old] = np.nan
-    d[old] = pd.NaT
     return Known(v, d)
 
 
@@ -571,21 +550,14 @@ def episode_runs(
     return runs
 
 
-def episodes(
-    history: pd.Series, value: float, high: bool, gap: int = EPISODE_GAP,
-    asof: pd.Timestamp | None = None,
-) -> int:
-    """Number of earlier episodes at least as extreme as `value`.
-
-    With `asof`, an episode ending fewer than `gap` months before it is the current one and is
-    not counted."""
-    return len(prior_runs(history, value, high, gap, asof))
-
-
 def prior_runs(
     history: pd.Series, value: float, high: bool, gap: int = EPISODE_GAP,
     asof: pd.Timestamp | None = None,
 ) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Earlier episodes at least as extreme as `value`.
+
+    With `asof`, an episode ending fewer than `gap` months before it is the current one and is
+    left out."""
     runs = episode_runs(history, value, high, gap)
     if asof is not None and runs:
         now = asof.year * 12 + asof.month

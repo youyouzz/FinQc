@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib
 import json
 import math
 import os
@@ -49,7 +48,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from finqc.features import instruments, macro_inputs, pit
+from finqc.features import instruments, macro_inputs, pit, subjects
 from finqc.features import macro_watch as watch_inputs
 from finqc.features.macro_position import (
     NOT_YET,
@@ -77,26 +76,20 @@ from finqc.research.archive import LOCAL
 #: non-headline factors as the extremes list does; intl region.
 #: @3: optional separately versioned flow appendix. It has no vote.
 VERSION = "macro_position_report@3"
-#: Region -> module holding its FACTOR_SET (imported only when the region is asked for).
-REGION_MODULES = {
-    "us": "finqc.features.macro_position_us",
-    "cnhk": "finqc.features.macro_position_cnhk",
-    "intl": "finqc.features.macro_position_intl",
-}
-REGIONS: dict[str, FactorSet] = {}
+REGIONS: dict[str, FactorSet] = {name: module.FACTOR_SET for name, module in subjects.FACTOR_SETS}
+DEFAULT_REGIONS = tuple(REGIONS)
 
 
 def region(name: str) -> FactorSet:
     if name not in REGIONS:
-        if name not in REGION_MODULES:
-            raise KeyError(f"unknown region {name!r}; choose from {sorted(REGION_MODULES)}")
-        REGIONS[name] = importlib.import_module(REGION_MODULES[name]).FACTOR_SET
+        raise KeyError(f"unknown region {name!r}; choose from {sorted(REGIONS)}")
     return REGIONS[name]
+
+
 REGION_NAMES = {
     "us": "美国", "cn": "中国", "hk": "香港", "cnhk": "中国 / 香港",
     "intl": "欧元区 / 日本 / 英国", "ea": "欧元区", "jp": "日本", "uk": "英国", "xc": "跨国",
 }
-OUT = pit.DATA / "reports" / "macro_position"
 
 LABEL_THRESHOLD = 20.0  # median signed score for a pillar label
 EXTREME = 40.0  # conservative extremity E for "extreme" (top / bottom 10% in every window)
@@ -255,7 +248,6 @@ def freshness(ctx: Context) -> dict[str, Any]:
     }
 
 
-DEFAULT_REGIONS = ("us", "cnhk", "intl")
 
 
 def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = pit.DATA) -> Report:
@@ -583,7 +575,7 @@ _RUN_RE = re.compile(r"\d{8}T\d{12}Z-[0-9a-f]{8}\Z")
 
 
 def normalize_regions(regions: str | Sequence[str]) -> tuple[str, ...]:
-    """Known region names, lower-cased, de-duplicated, in canonical order (`REGION_MODULES` first).
+    """Known region names, lower-cased, de-duplicated, in canonical order (`DEFAULT_REGIONS` first).
 
     Raises ValueError for an empty list, a malformed name or an unknown region."""
     items = regions.split(",") if isinstance(regions, str) else list(regions)
@@ -594,12 +586,12 @@ def normalize_regions(regions: str | Sequence[str]) -> tuple[str, ...]:
             continue
         if not _REGION_RE.match(name):
             raise ValueError(f"malformed region {raw!r}")
-        if name not in REGION_MODULES and name not in REGIONS:
-            raise ValueError(f"unknown region {name!r}; choose from {sorted(REGION_MODULES)}")
+        if name not in REGIONS:
+            raise ValueError(f"unknown region {name!r}; choose from {sorted(REGIONS)}")
         names.append(name)
     if not names:
         raise ValueError("no region given")
-    order = {r: i for i, r in enumerate(REGION_MODULES)}
+    order = {r: i for i, r in enumerate(DEFAULT_REGIONS)}
     return tuple(sorted(names, key=lambda r: (order.get(r, len(order)), r)))
 
 
@@ -767,7 +759,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     today = datetime.now(LOCAL).date().isoformat()
     parser.add_argument("--asof", default=today, help="YYYY-MM-DD")
     parser.add_argument("--regions", default=",".join(DEFAULT_REGIONS),
-                        help="comma list of: " + ",".join(REGION_MODULES))
+                        help="comma list of: " + ",".join(DEFAULT_REGIONS))
     parser.add_argument("--fetch", action="store_true", help="download inputs first")
     parser.add_argument("--root", type=Path, default=pit.DATA)
     parser.add_argument("--out", type=Path, default=None)

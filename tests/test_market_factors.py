@@ -129,13 +129,6 @@ def test_alert_series_walks_hysteresis() -> None:
     assert list(out.columns) == [*regime.ALERTS, "advice"]
 
 
-def test_vix_state_labels() -> None:
-    assert regime.vix_state(30, TH) == "panic"
-    assert regime.vix_state(13, TH) == "complacent"
-    assert regime.vix_state(20, TH) == "normal"
-    assert regime.vix_state(None, TH) is None
-
-
 # ---------- valuation bands ----------
 
 

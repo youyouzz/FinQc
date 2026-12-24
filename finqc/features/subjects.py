@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from functools import cache
 from types import ModuleType
 from typing import Any
@@ -285,16 +285,6 @@ def _instrument_rows(
     return out
 
 
-def _texts(value: Any, field: str, where: str) -> list[str]:
-    if value is None:
-        return []
-    if not isinstance(value, list) or not all(
-        isinstance(v, str) and v.strip() for v in value
-    ):
-        raise ValueError(f"{where}: {field} must be a list of non-empty strings")
-    return list(dict.fromkeys(value))
-
-
 def _apply_local(cat: dict[str, dict[str, Any]], local: Mapping[str, Any]) -> None:
     """Local topics, industries and extra links. Shape: `{"subjects": [...], "links": [[a, b]]}`."""
     if not isinstance(local, Mapping):
@@ -342,13 +332,13 @@ def _apply_local(cat: dict[str, dict[str, Any]], local: Mapping[str, Any]) -> No
             "kind": kind,
             "symbol": None,
             "related": [],
-            "tags": _texts(raw.get("tags"), "tags", where),
-            "aliases": _texts(raw.get("aliases"), "aliases", where),
+            "tags": instruments.texts(raw.get("tags"), "tags", where),
+            "aliases": instruments.texts(raw.get("aliases"), "aliases", where),
             "parent": parent,
             "note": note,
             "origin": "local",
         }
-        pending.append((sid, _texts(raw.get("related"), "related", where), parent))
+        pending.append((sid, instruments.texts(raw.get("related"), "related", where), parent))
     for sid, related, parent in pending:
         if parent is not None and (
             parent not in cat or cat[parent]["kind"] not in LOCAL_KINDS
@@ -500,16 +490,6 @@ def lookup(cat: Mapping[str, Mapping[str, Any]], ref: str) -> str | None:
     if len(named) > 1:
         raise ValueError(f"ambiguous subject reference {ref!r}: {named}")
     return named[0] if named else None
-
-
-def linked(
-    cat: Mapping[str, Mapping[str, Any]], sid: str, kinds: Iterable[str] | None = None
-) -> list[str]:
-    """Related ids of `sid`, optionally only of the given kinds, in link order."""
-    wanted = None if kinds is None else set(kinds)
-    return [
-        r for r in cat[sid]["related"] if wanted is None or cat[r]["kind"] in wanted
-    ]
 
 
 def main() -> None:

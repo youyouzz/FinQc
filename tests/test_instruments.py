@@ -10,7 +10,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from finqc.features import commodities, instruments, monitor, pit
+from finqc.features import instruments, monitor, pit
 from finqc.ingest import shfe
 
 NOW = datetime(2025, 5, 5, 14, 0, tzinfo=UTC)
@@ -168,22 +168,6 @@ def test_invalid_universe_shapes_raise() -> None:
         instruments.resolve({"groups": {}, "instruments": {"id": "x"}})
     with pytest.raises(TypeError):
         instruments.resolve({"groups": {}, "instruments": ["sec:X.US"]})
-
-
-def test_with_peers_reads_config_and_keeps_local_groups() -> None:
-    assert commodities.ALUMINUM_PEERS == {
-        row["symbol"]: row["name"]
-        for row in instruments.resolve({}).values()
-        if row["industry"] == "电解铝"
-    }
-    groups = {"电解铝行业对照": {"X.SH": "local"}, "other": {"002532.SZ": "mine"}}
-    result = commodities.with_peers(groups)
-    assert result["other"] == {"002532.SZ": "mine"}
-    assert result["电解铝行业对照"] == {
-        "X.SH": "local",
-        "000933.SZ": "神火股份",
-        "000807.SZ": "云铝股份",
-    }
 
 
 def test_prices_panel_queries_each_symbol_once(
