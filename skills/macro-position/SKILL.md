@@ -65,7 +65,7 @@ description: 宏观位置、跨市场资金流向、ETF 净申赎和行业轮动
 
 ## 4. 存档（可选）
 
-用户要求存档，或者要求出"周报"时，把第 3 节的分析写到 `ledger/briefs/YYYYMMDD-macro-position.md`。文件开头先放报告中的确定性区块（一句话、支柱表、极端项、警报，原样复制），再放分析。同时写明报告版本（报告首行，目前是 `macro_position_report@3`）、as-of、本次存档目录（`<asof>/<scope>/<run_id>`）、`manifest.json` 里两个文件的 sha256、FinQc commit（`git rev-parse --short HEAD`），以及工作区是否有未提交的改动。
+用户要求存档，或者要求出"周报"时，把第 3 节的分析写到 `ledger/briefs/YYYYMMDD-macro-position.md`。文件开头先放报告中的确定性区块（一句话、支柱表、极端项、警报，原样复制），再放分析。同时写明报告版本（报告首行，目前是 `macro_position_report@4`）、as-of、本次存档目录（`<asof>/<scope>/<run_id>`）、`manifest.json` 里两个文件的 sha256、FinQc commit（`git rev-parse --short HEAD`），以及工作区是否有未提交的改动。
 
 台账只追加。用 Python 的 `open(path, "x", encoding="utf-8")` 独占创建，遇到 `FileExistsError` 时从 `YYYYMMDD-macro-position-2.md` 开始逐个递增后缀重试，不改旧文件。
 

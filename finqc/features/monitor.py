@@ -58,7 +58,7 @@ class Series:
 
 
 CNY = Series.of(mi.USDCNY, "美元兑人民币")
-HKD = Series("美元兑港元", "DEXHKUS", H10, "HKD/USD")
+HKD = Series.of(mi.USDHKD, "美元兑港元")
 CREDIT = Series.of(mi.HY_OAS, "美高收益债利差")
 BILL = Series.of(mi.UST3M, "美债 3 月")
 PINK_SHEET = tuple(

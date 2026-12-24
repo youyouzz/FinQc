@@ -115,7 +115,7 @@ INPUTS: tuple[Input, ...] = (
     Input.of("sofr", mi.SOFR, "A"),
     _fred("iorb", "IORB", D1, "A"),
     _fred("walcl", "WALCL", D1, "A"),
-    _fred("tga", "WTREGEN", D1, "A"),
+    _fred("tga", "WDTGAL", D1, "A", "Wednesday level, as WALCL; WTREGEN is a weekly average"),
     _fred("rrp", "RRPONTSYD", R("D", 0), "A"),
     # commodities and gold
     Input.of("brent", mi.BRENT, "A", "EIA spot, released weekly"),
@@ -302,7 +302,7 @@ FACTORS: tuple[Factor, ...] = (
     F("mp_liq_netliq_yoy", "liq", "净流动性同比（资产负债表−TGA−RRP）", "%",
       ("walcl", "tga", "rrp"),
       lambda c: kchange(net_liquidity(c), net_liquidity(c, 12), lambda a, b: (a / b - 1.0) * 100.0),
-      direction=-1),
+      version="2", direction=-1, note="资产负债表与 TGA 同取周三值"),
     # -- commodities and gold (checklist; high = hotter / dearer)
     F("mp_cmd_real_gold", "cmd", "实际金价（金价 ÷ CPI）", "$/指数", ("wb_gold", "cpi"),
       lambda c: c.known(_ratio(c.obs("wb_gold"), c.obs("cpi"))), decimals=2),
@@ -315,8 +315,9 @@ FACTORS: tuple[Factor, ...] = (
       lambda c: c.known(gold_ry_beta(c)), direction=0, decimals=1,
       anchor=Anchor(0.0, "≥0 = 与实际利率脱钩"), note="2016–21 年约 −10%/pp"),
     F("mp_cmd_gold_spy_corr", "cmd", "GLD–SPY 相关（63 日）", "", ("gld", "spy"),
-      lambda c: c.known(gold_spy_corr(c)), direction=0,
-      anchor=Anchor(0.3, ">0.3 = 流动性抛售"), note="2016–21 年约 0"),
+      lambda c: c.known(gold_spy_corr(c)), version="2", direction=0,
+      anchor=Anchor(0.3, ">0.3 = 同向，不分涨跌"),
+      note="2016–21 年约 0。高相关不等于抛售，要看两者是否同跌"),
     # -- readings with preregistered evidence (kept apart from the description)
     F("mp_ev_us_trend", "ev", "美股 vs 10 个月均线（us_trend_sma10m@1）", "%", ("spy",),
       lambda c: c.known(c.obs("spy").monthly("last").map(
@@ -368,7 +369,7 @@ ALERTS: tuple[AlertRule, ...] = (
               (">=", 1.0), (">=", 0.7)),
     AlertRule("mp_alert_gold_decouple", "金价与实际利率脱钩（β ≥ 0）", "mp_cmd_gold_ry_beta",
               (">=", 0.0), (">=", -3.0)),
-    AlertRule("mp_alert_gold_liquidation", "GLD–SPY 正相关 > 0.3（流动性抛售时常见）", "mp_cmd_gold_spy_corr",
+    AlertRule("mp_alert_gold_liquidation", "GLD–SPY 正相关 > 0.3（同涨或同跌）", "mp_cmd_gold_spy_corr",
               (">=", 0.3), (">=", 0.2)),
 )
 

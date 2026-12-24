@@ -75,7 +75,8 @@ from finqc.research.archive import LOCAL
 #: @2 (2026-12-10): the US `pol` block is a checklist panel, no longer a pillar; panels leave out
 #: non-headline factors as the extremes list does; intl region.
 #: @3: optional separately versioned flow appendix. It has no vote.
-VERSION = "macro_position_report@3"
+#: @4 (2026-12-24): a stale reading gives no verdict in the checks and alerts.
+VERSION = "macro_position_report@4"
 REGIONS: dict[str, FactorSet] = {name: module.FACTOR_SET for name, module in subjects.FACTOR_SETS}
 DEFAULT_REGIONS = tuple(REGIONS)
 
@@ -229,6 +230,13 @@ def pillar_state(
                        hi, lo, note)
 
 
+def unusable(r: Reading | None) -> str:
+    """Why a check or alert cannot be judged on this reading; empty when it can."""
+    if r is None:
+        return "unknown factor"
+    return r.missing or (f"数据停在 {r.data_date}，已过期" if r.stale else "")
+
+
 def freshness(ctx: Context) -> dict[str, Any]:
     used = sorted(set(ctx.meta) | set(ctx.errors))
     stale = [k for k in ctx.meta if ctx.input_stale(k)]
@@ -325,23 +333,22 @@ def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = p
         if r.grade == "C" and not r.missing
     ]
 
-    checks = []
+    checks: list[dict[str, Any]] = []
     for c in fs.checks:
         r = readings.get(c.factor)
-        if r is None or r.missing:
+        if r is None or unusable(r):
             checks.append({"id": c.id, "label": c.label, "holds": None, "since": None,
-                           "why": r.missing if r else "unknown factor"})
+                           "why": unusable(r)})
             continue
         holds, since = check_state(r.history, r.value, c)
         checks.append({"id": c.id, "label": c.label, "holds": holds, "since": since,
                        "factor": c.factor, "value": r.value})
 
-    alerts = []
+    alerts: list[dict[str, Any]] = []
     for a in fs.alerts:
         r = readings.get(a.factor)
-        if r is None or r.missing:
-            alerts.append({"id": a.id, "label": a.label, "on": None,
-                           "why": r.missing if r else "unknown factor"})
+        if r is None or unusable(r):
+            alerts.append({"id": a.id, "label": a.label, "on": None, "why": unusable(r)})
             continue
         on, since, share, count = alert_state(r.history, r.value, a, ctx.asof)
         alerts.append({"id": a.id, "label": a.label, "on": on, "since": since,
@@ -390,6 +397,8 @@ def sentence(rep: Report) -> list[str]:
     lines.append(
         ("开启的警报：" + "、".join(a["label"] for a in on) + "。") if on else "没有开启的警报。"
     )
+    if unknown := [a["label"] for a in rep.alerts if a["on"] is None]:
+        lines.append("无法判断的警报：" + "、".join(unknown) + "。")
     return lines
 
 
@@ -443,13 +452,14 @@ def to_markdown(rep: Report) -> str:
     out += [f"- {s}" for s in rep.sensitive] or ["- 无"]
     out += ["", "## 周期清单", ""]
     for c in rep.checks:
-        mark = "缺数据" if c["holds"] is None else ("✔" if c["holds"] else "✘")
+        mark = "无法判断" if c["holds"] is None else ("✔" if c["holds"] else "✘")
         since = f"（自 {c['since']}）" if c.get("since") else ""
+        since += f"（{c['why']}）" if c.get("why") else ""
         out.append(f"- {mark} {c['label']}{since} `{c['id']}`")
     out += ["", "## 警报（进入 / 保持两个阈值）", ""]
     for a in rep.alerts:
         if a["on"] is None:
-            out.append(f"- 缺数据 {a['label']} `{a['id']}`：{a.get('why', '')}")
+            out.append(f"- 无法判断 {a['label']} `{a['id']}`：{a.get('why', '')}")
             continue
         state = f"**开启**（自 {a['since']}）" if a["on"] else "未开启"
         out.append(

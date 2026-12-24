@@ -54,7 +54,7 @@ def test_every_catalog_entry_is_shared() -> None:
 def test_monitor_and_map_share_the_expected_columns() -> None:
     map_keys = {f"{i.source}/{i.series}/{i.column}" for i in INPUTS}
     shared = {s.key for s in MONITOR} & map_keys
-    assert len(shared) == 20
+    assert len(shared) == 21
     assert {
         mi.UST10.key,
         mi.WB_GOLD.key,
@@ -71,12 +71,12 @@ def test_map_inputs_take_the_revision_rule_from_the_catalog() -> None:
             assert i.revised == raw.revised, i.key
     fixed = {name for name, raw in CATALOG.items() if not raw.revised}
     assert fixed == {
-        "FED_TARGET_UPPER", "FED_TARGET_LOWER", "FED_TARGET", "FED_FUNDS_M", "SOFR",
+        "USDHKD", "FED_TARGET_UPPER", "FED_TARGET_LOWER", "FED_TARGET", "FED_FUNDS_M", "SOFR",
         "UST3M", "UST2", "UST10", "TIPS10", "USDJPY", "BRENT", "WB_GOLD", "CNY_FIXING",
         "USDCNY", "EURUSD", "GBPUSD", "CGB2", "CGB10", "UST10_MATCHED",
         "SOUTHBOUND", "CN_MARGIN", "HIBOR_1M", "ECB_DFR", "JP_CALL", "UK_BANK_RATE",
     }
-    assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@4"
+    assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@5"
 
 
 def test_pink_sheet_columns_share_one_release() -> None:

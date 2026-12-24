@@ -83,8 +83,7 @@ INPUTS: tuple[Input, ...] = (
     # Hong Kong
     Input.of("hk_hibor1m", mi.HIBOR_1M, "A", "HKMA 1-month HIBOR fixing"),
     _in("hk_aggbal", "hkma", "aggregate_balance", D0, "A", "closing aggregate balance, HKD m"),
-    _in("hk_usdhkd", "hkma", "usdhkd", D0, "A", "HKMA closing rate, posted a few days late",
-        max_age=14),
+    Input.of("hk_usdhkd", mi.USDHKD, "A", "H.10 noon rate, released weekly", max_age=17),
     Input.of("hk_sofr", mi.SOFR, "A"),
     _in("hk_bill1m", "fred", "DGS1MO", D1, "A", "USD short rate before SOFR",
         history_only=True),
@@ -308,9 +307,10 @@ FACTORS: tuple[Factor, ...] = (
       note="HKMA 1M HIBOR minus SOFR from 2018-04-03, the 1-month T-bill (DGS1MO, or DGS3MO "
            "when not stored) before: the splice and tenor mismatch are not adjusted. Negative "
            "= carry trade pushes HKD to the weak side. Part of hk_peg_state@1."),
-    F("mp_hk_fund_usdhkd", "1", "hk_fund", "美元兑港元（7.75–7.85 区间）", "HKD",
+    F("mp_hk_fund_usdhkd", "2", "hk_fund", "美元兑港元（7.75–7.85 区间）", "HKD",
       ("hk_usdhkd",), _usdhkd, direction=-1, anchor=Anchor(7.85, "弱方兑换保证"), decimals=4,
-      note="HKMA closing rate since the two-sided band (2005-05-18). Near 7.85 = loose HKD "
+      note="Fed H.10 noon rate since the two-sided band (2005-05-18); @1 used the HKMA close, "
+           "which its API posts up to a month late. Near 7.85 = loose HKD "
            "liquidity (weak side); the HKMA then drains the aggregate balance. Part of "
            "hk_peg_state@1."),
     F("mp_hk_fund_aggbal_6m", "1", "hk_fund", "总结余 6 个月对数变化", "%",

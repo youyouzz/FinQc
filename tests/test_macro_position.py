@@ -342,6 +342,19 @@ def test_merge_rejects_colliding_keys() -> None:
         report.merge([fs, fs])
 
 
+def test_stale_reading_gives_no_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    series = _walk(3000)
+    monkeypatch.setitem(report.REGIONS, "toy", _toy_set(series + 100.0))  # above every threshold
+    last = series.index[-1]
+    fresh = report.build(last, ["toy"], tmp_path)
+    assert fresh.checks[0]["holds"] and fresh.alerts[0]["on"]
+    late = report.build(last + pd.Timedelta(days=60), ["toy"], tmp_path)
+    assert late.checks[0]["holds"] is None and late.alerts[0]["on"] is None
+    assert last.date().isoformat() in late.alerts[0]["why"]
+    text = report.to_markdown(late)
+    assert "无法判断 alert" in text and "无法判断的警报：alert" in text
+
+
 def test_us_factor_set_is_consistent() -> None:
     fs = report.region("us")
     ids = [f.id for f in fs.factors]
@@ -353,10 +366,10 @@ def test_us_factor_set_is_consistent() -> None:
     for item in (*fs.checks, *fs.alerts):
         assert item.factor in ids
     # Policy and real rates: members move against each other, so a panel, not a pillar
-    # (macro_position_report@3; notebooks/macro_position_coherence.py).
+    # (since macro_position_report@2; notebooks/macro_position_coherence.py).
     assert fs.pillars["pol"].kind == "checklist"
     assert [c for c, p in fs.pillars.items() if p.kind == "pillar"] == ["inf", "gro", "cred", "val"]
-    assert report.VERSION == "macro_position_report@3"
+    assert report.VERSION == "macro_position_report@4"
 
 
 # ---------------------------------------------------------------------------------------------

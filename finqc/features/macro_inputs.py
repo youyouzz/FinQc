@@ -1,4 +1,4 @@
-"""Raw macro series shared by several panels (macro_inputs@4).
+"""Raw macro series shared by several panels (macro_inputs@5).
 
 One definition per stored column: `data/macro/<source>/<series>/` column `column`, its
 publication rule, the unit of the stored value and whether the source revises published values.
@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 from finqc.features import pit
 
-VERSION = "macro_inputs@4"
+VERSION = "macro_inputs@5"
 R = pit.Release
 D0 = R("D", 0)
 D1 = R("D", 1)  # daily market series posted the next morning
@@ -101,6 +101,7 @@ USDCNY = fred("DEXCHUS", H10, "CNY/USD", revised=False)
 EURUSD = fred("DEXUSEU", H10, "USD/EUR", revised=False)
 GBPUSD = fred("DEXUSUK", H10, "USD/GBP", revised=False)
 USDJPY = fred("DEXJPUS", H10, "JPY/USD", revised=False)
+USDHKD = fred("DEXHKUS", H10, "HKD/USD", revised=False)
 BRENT = fred("DCOILBRENTEU", R("D", 8), "美元/桶", revised=False)  # EIA spot, released weekly
 WB_GOLD = pink_sheet("gold", "美元/金衡盎司", revised=False)
 US_CAPE = Raw("shiller", "ie_data", R("M", 5), "cape", "倍")
