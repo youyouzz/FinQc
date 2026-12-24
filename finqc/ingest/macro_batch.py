@@ -36,6 +36,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from finqc.ingest.macro_common import content_hash, read_vintage, validate, vintages
+
 ENV = "FINQC_MACRO_BATCH"
 STAMP = "%Y%m%dT%H%M%SZ"
 ID_RE = re.compile(r"(\d{8}T\d{6}Z)-[0-9a-f]{12}")
@@ -88,8 +90,6 @@ def reusable(
     root: Path, source: str, series: str, columns: tuple[str, ...], batch: Batch
 ) -> dict[str, Any] | None:
     """The logged fetch of this series in this batch if its vintage is still valid, else None."""
-    from finqc.ingest import macro  # imported late: macro imports this module
-
     directory = root / source / series
     record = last_record(directory)
     if not record or record.get("batch") != batch.id:
@@ -102,11 +102,11 @@ def reusable(
         )
         if not batch.started - SKEW <= fetched <= batch.started + MAX_AGE:
             return None
-        existing = macro.vintages(directory)
+        existing = vintages(directory)
         if not existing:
             return None
-        frame = macro.validate(macro.read_vintage(existing[-1]), columns)
-        if macro.content_hash(frame) != record["sha256"]:
+        frame = validate(read_vintage(existing[-1]), columns)
+        if content_hash(frame) != record["sha256"]:
             return None
     except Exception:  # noqa: BLE001 -- any doubt means fetch again
         return None

@@ -26,6 +26,8 @@ from datetime import UTC, datetime
 import numpy as np
 import pandas as pd
 
+from finqc.ingest.macro_common import MacroError, Source, http_get, xlsx_grid
+
 BASE = "https://www.ssga.com/library-content/products/fund-data/etfs/us"
 FIELDS = {"Shares Outstanding": "shares", "NAV": "nav", "Total Net Assets": "aum"}
 VALUES = list(FIELDS.values())
@@ -45,15 +47,11 @@ def url(symbol: str) -> str:
 
 def fetch_us(symbol: str, end: datetime) -> pd.DataFrame:
     """Download one fund's workbook. Raises when State Street does not serve the symbol."""
-    from finqc.ingest.macro import http_get
-
     return parse_us(http_get(url(symbol), browser=False).content, symbol, end)
 
 
 def parse_us(content: bytes, symbol: str, end: datetime) -> pd.DataFrame:
     """Read the bytes of a navhist workbook, keeping days closed (16:00 New York) by `end`."""
-    from finqc.ingest.macro import MacroError, xlsx_grid
-
     ticker = _ticker(symbol)
     if end.utcoffset() is None:
         raise ValueError("end needs a timezone")
@@ -139,4 +137,4 @@ TICKERS = (
     "XLRE",
 )
 SYMBOLS = tuple(t + ".US" for t in TICKERS)
-SOURCES = {"etf": (("shares", "nav", "aum", "split"), SYMBOLS, _history)}
+SOURCES = {"etf": Source(("shares", "nav", "aum", "split"), SYMBOLS, _history)}

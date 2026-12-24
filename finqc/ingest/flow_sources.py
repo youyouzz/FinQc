@@ -1,6 +1,6 @@
 """Flow and position sources without an equivalent in the repo: US cash, TIC, gold, CFTC.
 
-`SOURCES` maps a source name to (columns, series, fetch), the contract `macro._register` reads;
+`SOURCES` maps a source name to its `macro_common.Source`, the contract `macro._register` reads;
 `FRED_SERIES` lists the extra series for the existing ``fred`` source. All are public official
 endpoints without a key. Register with ``_register("flow_sources", "flow and position")``; none
 belongs in `macro.DAILY` by default. This module must not import `macro` at import time: under
@@ -76,24 +76,15 @@ from __future__ import annotations
 
 import io
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
-from typing import Any, NamedTuple
+from typing import Any
 from urllib.parse import urlencode
 
 import pandas as pd
 import requests
 
-Fetched = tuple[str, pd.DataFrame]
-
-
-class Source(NamedTuple):
-    """Same fields as `macro.Source`, and unpackable as `macro._register` expects."""
-
-    columns: tuple[str, ...]
-    series: tuple[str, ...]
-    fetch: Callable[[str], Fetched]
-
+from finqc.ingest.macro_common import Fetched, Source, http_get, xlsx_grid
 
 FRED_SERIES = ("DPSACBW027SBOG", "LTDACBW027SBOG", "RMFNS", "BOGZ1FL663067003Q")
 
@@ -165,9 +156,7 @@ GRAMS_PER_TROY_OUNCE = 31.1034768
 def _get(
     url: str, params: dict[str, Any] | None = None, browser: bool = False
 ) -> requests.Response:
-    from finqc.ingest import macro  # not at import time, see the module docstring
-
-    return macro.http_get(url, params, browser=browser)
+    return http_get(url, params, browser=browser)
 
 
 def _frame(columns: Mapping[str, pd.Series]) -> pd.DataFrame:
@@ -263,10 +252,8 @@ def parse_boe_gold(grid: Mapping[int, Mapping[str, str]]) -> pd.DataFrame:
 
 
 def fetch_boe_gold(series: str) -> Fetched:
-    from finqc.ingest import macro
-
     content = _get(BOE_GOLD_URL, browser=True).content
-    return BOE_GOLD_URL, parse_boe_gold(macro.xlsx_grid(content, BOE_GOLD_SHEET))
+    return BOE_GOLD_URL, parse_boe_gold(xlsx_grid(content, BOE_GOLD_SHEET))
 
 
 SOURCES: dict[str, Source] = {

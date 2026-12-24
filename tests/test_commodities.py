@@ -129,7 +129,7 @@ def test_short_week_and_no_daily_job_change(monkeypatch: pytest.MonkeyPatch) -> 
         return r
 
     monkeypatch.setattr(shfe, "datetime", Clock)
-    monkeypatch.setattr(macro, "http_get", get)
+    monkeypatch.setattr(shfe, "http_get", get)
     assert shfe.fetch("al")[1].iloc[0]["date"] == DAY - timedelta(days=1)
     assert len(fetched) == 2
     assert not {"shfe", "shfe_stock", "worldbank"}.intersection(macro.DAILY)

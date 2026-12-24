@@ -46,7 +46,6 @@ that collect (source, series) pairs should group them with `plan` and fetch with
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import io
 import json
@@ -54,33 +53,31 @@ import math
 import os
 import re
 import sys
-import time
-import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from itertools import pairwise
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
-import requests
-from lxml import etree
 
 from finqc.ingest import macro_batch
+from finqc.ingest.macro_common import (
+    Fetched,
+    MacroError,
+    Source,
+    content_hash,
+    eastmoney_rows,
+    http_get,
+    read_vintage,
+    validate,
+    vintages,
+    write_vintage,
+    xlsx_grid,
+)
 
 ROOT = Path("data/macro")
 STAMP = "%Y%m%dT%H%M%SZ"
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-)
-TIMEOUT = 30
-RETRIES = 3
-
 FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 CSINDEX_URL = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
 EASTMONEY_URL = "https://datacenter.eastmoney.com/api/data/v1/get"
@@ -90,9 +87,6 @@ EASTMONEY_COLUMNS = {
     "EMG00001310": "us10y",
 }
 EASTMONEY_PAGE_SIZE = 500
-EASTMONEY_PAUSE = (
-    0.5  # seconds between pages: Eastmoney blocks rapid consecutive requests
-)
 DKW_URL = "https://www.federalreserve.gov/econres/notes/feds-notes/DKW_updates.csv"
 GSW_URL = "https://www.federalreserve.gov/data/yield-curve-tables/feds200805.csv"
 HLW_URL = (
@@ -127,53 +121,7 @@ WORLDBANK_LABELS = {
     "gas_us": "Natural gas, US", "gas_eu": "Natural gas, Europe",
     "maize": "Maize", "wheat": "Wheat, US HRW", "soybeans": "Soybeans",
 }
-XLSX_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-XLSX_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 EXCEL_EPOCH = pd.Timestamp("1899-12-30")
-
-
-class MacroError(RuntimeError):
-    pass
-
-
-# ---------------------------------------------------------------------------------------------
-# HTTP
-
-
-_dead_hosts: set[str] = set()
-
-
-def http_get(
-    url: str, params: dict[str, Any] | None = None, browser: bool = True
-) -> requests.Response:
-    """GET with a timeout and a few backed-off retries; a host that exhausts them is skipped.
-
-    Domestic sites expect a browser User-Agent; FRED stalls on a browser User-Agent without
-    the rest of a browser's headers, so it gets the plain requests default (`browser=False`).
-    """
-    host = urlparse(url).hostname or url
-    if host in _dead_hosts:
-        raise MacroError(f"{host} failed earlier in this run; skipped")
-    last: Exception | None = None
-    for attempt in range(RETRIES):
-        try:
-            response = requests.get(
-                url,
-                params=params,
-                headers={"User-Agent": USER_AGENT} if browser else None,
-                timeout=TIMEOUT,
-            )
-        except requests.RequestException as error:
-            last = error
-        else:
-            if response.status_code != 429 and response.status_code < 500:
-                response.raise_for_status()
-                return response
-            last = MacroError(f"HTTP {response.status_code} from {host}")
-        if attempt < RETRIES - 1:
-            time.sleep(3 * (attempt + 1))
-    _dead_hosts.add(host)
-    raise MacroError(f"{host}: {last}") from last
 
 
 # ---------------------------------------------------------------------------------------------
@@ -211,14 +159,6 @@ def parse_csindex(payload: dict[str, Any]) -> pd.DataFrame:
     return frame.reset_index(drop=True)
 
 
-def parse_eastmoney_page(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
-    """One RPTA_WEB_TREASURYYIELD page: (rows, total page count)."""
-    result = payload.get("result")
-    if not isinstance(result, dict) or not isinstance(result.get("data"), list):
-        raise MacroError(f"eastmoney payload has no result: {payload.get('message')}")
-    return result["data"], int(result["pages"])
-
-
 def eastmoney_frame(rows: Sequence[dict[str, Any]]) -> pd.DataFrame:
     frame = pd.DataFrame(
         {"date": pd.to_datetime([str(row["SOLAR_DATE"]) for row in rows]).date}
@@ -235,9 +175,6 @@ def eastmoney_frame(rows: Sequence[dict[str, Any]]) -> pd.DataFrame:
 
 # ---------------------------------------------------------------------------------------------
 # Fetchers: series name -> (url without secrets, frame)
-
-
-Fetched = tuple[str, pd.DataFrame]
 
 
 def fetch_fred(series: str) -> Fetched:
@@ -257,8 +194,6 @@ def fetch_csindex(series: str) -> Fetched:
 
 
 def fetch_eastmoney(series: str) -> Fetched:
-    if series != "treasury_yields":
-        raise MacroError(f"unknown eastmoney series: {series}")
     base = {
         "reportName": "RPTA_WEB_TREASURYYIELD",
         "columns": "SOLAR_DATE," + ",".join(EASTMONEY_COLUMNS),
@@ -266,50 +201,8 @@ def fetch_eastmoney(series: str) -> Fetched:
         "sortTypes": -1,
         "pageSize": EASTMONEY_PAGE_SIZE,
     }
-    rows: list[dict[str, Any]] = []
-    page = 1
-    while True:
-        payload = http_get(EASTMONEY_URL, base | {"pageNumber": page}).json()
-        data, pages = parse_eastmoney_page(payload)
-        rows.extend(data)
-        if page >= pages:
-            break
-        page += 1
-        time.sleep(EASTMONEY_PAUSE)
+    rows = eastmoney_rows(lambda params: http_get(EASTMONEY_URL, params), base)
     return f"{EASTMONEY_URL}?{urlencode(base)}", eastmoney_frame(rows)
-
-
-def xlsx_grid(content: bytes, sheet: str) -> dict[int, dict[str, str]]:
-    """Cell text of one worksheet of an .xlsx file: {row number: {column letters: text}}.
-
-    A small reader on the standard library and lxml, so the project needs no Excel package."""
-    with zipfile.ZipFile(io.BytesIO(content)) as z:
-        shared: list[str] = []
-        if "xl/sharedStrings.xml" in z.namelist():
-            root = etree.fromstring(z.read("xl/sharedStrings.xml"))
-            shared = ["".join(si.itertext()) for si in root.findall("m:si", XLSX_NS)]
-        book = etree.fromstring(z.read("xl/workbook.xml"))
-        rels = etree.fromstring(z.read("xl/_rels/workbook.xml.rels"))
-        sheets = book.find("m:sheets", XLSX_NS)
-        rid = next(
-            (s.get(XLSX_REL) for s in (sheets if sheets is not None else []) if s.get("name") == sheet),
-            None,
-        )
-        if rid is None:
-            raise MacroError(f"no worksheet named {sheet!r}")
-        target = next(r.get("Target") for r in rels if r.get("Id") == rid)
-        path = "xl/" + str(target).removeprefix("/xl/").removeprefix("/")
-        grid: dict[int, dict[str, str]] = {}
-        for row in etree.fromstring(z.read(path)).iter(f"{{{XLSX_NS['m']}}}row"):
-            for cell in row.findall("m:c", XLSX_NS):
-                value = cell.find("m:v", XLSX_NS)
-                if value is None or value.text is None:
-                    continue
-                ref = str(cell.get("r"))
-                letters = ref.rstrip("0123456789")
-                text = shared[int(value.text)] if cell.get("t") == "s" else value.text
-                grid.setdefault(int(ref[len(letters):]), {})[letters] = text
-    return grid
 
 
 def _number(text: str | None) -> float:
@@ -425,34 +318,24 @@ def parse_shiller_rows(rows: Sequence[Sequence[object]]) -> pd.DataFrame:
 
 
 def fetch_dkw(series: str) -> Fetched:
-    if series != "updates":
-        raise MacroError(f"unknown dkw series: {series}")
     response = http_get(DKW_URL, browser=False)
     return DKW_URL, parse_fedboard_csv(response.text, DKW_COLUMNS)
 
 
 def fetch_gsw(series: str) -> Fetched:
-    if series != "tips":
-        raise MacroError(f"unknown gsw series: {series}")
     response = http_get(GSW_URL, browser=False)
     return GSW_URL, parse_fedboard_csv(response.text, GSW_COLUMNS)
 
 
 def fetch_hlw(series: str) -> Fetched:
-    if series != "estimates":
-        raise MacroError(f"unknown hlw series: {series}")
     return HLW_URL, parse_hlw(http_get(HLW_URL).content)
 
 
 def fetch_lm(series: str) -> Fetched:
-    if series != "estimates":
-        raise MacroError(f"unknown lm series: {series}")
     return LM_URL, parse_lm(http_get(LM_URL).content)
 
 
 def fetch_worldbank(series: str) -> Fetched:
-    if series != "cmo":
-        raise MacroError(f"unknown worldbank series: {series}")
     page = http_get(WORLDBANK_PAGE).text
     match = re.search(r"https://[^\"']*CMO-Historical-Data-Monthly\.xlsx", page)
     if match is None:
@@ -462,8 +345,6 @@ def fetch_worldbank(series: str) -> Fetched:
 
 def fetch_shiller(series: str) -> Fetched:
     """Shiller's ie_data.xls; its URL changes with every update, so read it from the home page."""
-    if series != "ie_data":
-        raise MacroError(f"unknown shiller series: {series}")
     try:
         import xlrd  # type: ignore[import-untyped]  # optional: legacy .xls reader
     except ImportError as error:
@@ -505,13 +386,6 @@ POSITION_FRED = (
 )
 
 
-@dataclass(frozen=True)
-class Source:
-    columns: tuple[str, ...]
-    series: tuple[str, ...]
-    fetch: Callable[[str], Fetched]
-
-
 SOURCES: dict[str, Source] = {
     "fred": Source(
         ("value",),
@@ -535,7 +409,6 @@ SOURCES: dict[str, Source] = {
 }
 
 
-
 #: What a plain `python -m finqc.ingest.macro` (the daily job) fetches: the original sources and
 #: series only. The macro position map's inputs are fetched on demand by
 #: `python -m finqc.research.macro_position --fetch`, or here with explicit `--source`.
@@ -556,10 +429,10 @@ def _register(module: str, label: str) -> None:
     except Exception as error:  # noqa: BLE001
         print(f"macro: {label} sources unavailable: {error}", file=sys.stderr)
         return
-    for name, (columns, series, fetch) in mod.SOURCES.items():
+    for name, spec in mod.SOURCES.items():
         if name in SOURCES:
             raise MacroError(f"duplicate macro source {name!r}")
-        SOURCES[name] = Source(columns, series, fetch)
+        SOURCES[name] = spec
     extra = tuple(s for s in getattr(mod, "FRED_SERIES", ()) if s not in SOURCES["fred"].series)
     if extra:
         fred = SOURCES["fred"]
@@ -574,67 +447,7 @@ _register("flow_sources", "cash, cross-border securities, custody and futures")
 
 
 # ---------------------------------------------------------------------------------------------
-# Validation, hashing and storage
-
-
-def validate(frame: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
-    """Return the frame with exactly `date` + `columns`, or raise if it is unusable."""
-    if list(frame.columns) != ["date", *columns]:
-        raise MacroError(f"columns {list(frame.columns)} != {['date', *columns]}")
-    if frame.empty:
-        raise MacroError("no rows")
-    if frame["date"].isna().any():
-        raise MacroError("null date")
-    dates = list(frame["date"])
-    if any(not isinstance(d, date) for d in dates):
-        raise MacroError("dates must be datetime.date values")
-    if any(b <= a for a, b in pairwise(dates)):
-        raise MacroError("dates must be strictly increasing")
-    values = frame[list(columns)].astype("float64")
-    if values.isna().all(axis=1).any():
-        raise MacroError("a row has no value")
-    if (values.abs() == math.inf).any().any():
-        raise MacroError("non-finite value")
-    out = values.copy()
-    out.insert(0, "date", dates)
-    return out.reset_index(drop=True)
-
-
-def content_hash(frame: pd.DataFrame) -> str:
-    """SHA-256 of a canonical text form of dates and values (independent of file encoding)."""
-    digest = hashlib.sha256()
-    columns = [c for c in frame.columns if c != "date"]
-    digest.update(("date," + ",".join(columns) + "\n").encode())
-    for row in frame.itertuples(index=False):
-        cells = [row[0].isoformat()]
-        cells += ["" if pd.isna(v) else repr(float(v)) for v in row[1:]]
-        digest.update((",".join(cells) + "\n").encode())
-    return digest.hexdigest()
-
-
-def vintages(directory: Path) -> list[Path]:
-    return sorted(p for p in directory.glob("*.parquet") if not p.name.startswith("."))
-
-
-def read_vintage(path: Path) -> pd.DataFrame:
-    table = pq.read_table(path)
-    frame = table.to_pandas()
-    frame["date"] = [d for d in table.column("date").to_pylist()]
-    return frame
-
-
-def write_vintage(path: Path, frame: pd.DataFrame) -> None:
-    fields: list[pa.Field[Any]] = [pa.field("date", pa.date32(), nullable=False)]
-    fields += [pa.field(c, pa.float64()) for c in frame.columns if c != "date"]
-    schema = pa.schema(fields)
-    arrays: list[pa.Array[Any]] = [pa.array(list(frame["date"]), pa.date32())]
-    arrays += [
-        pa.array(frame[c].astype("float64"), pa.float64()) for c in frame.columns[1:]
-    ]
-    table = pa.Table.from_arrays(arrays, schema=schema)
-    temporary = path.with_name(f".{path.name}.tmp")
-    pq.write_table(table, temporary)
-    temporary.rename(path)
+# Storage
 
 
 def store(

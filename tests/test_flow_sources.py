@@ -18,7 +18,7 @@ def test_sources_register_into_macro(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(macro, "SOURCES", base)
     macro._register("flow_sources", "flow and position")
     for name, source in flow.SOURCES.items():
-        assert macro.SOURCES[name] == macro.Source(*source)
+        assert macro.SOURCES[name] == source
         assert len(set(source.columns)) == len(source.columns)
     assert set(flow.FRED_SERIES) <= set(macro.SOURCES["fred"].series)
     assert not set(flow.SOURCES) & set(macro.DAILY)
@@ -75,7 +75,7 @@ def test_fetch_cot_asks_for_one_contract_and_refuses_truncation(
         seen.update(params, url=url)
         return Response()
 
-    monkeypatch.setattr(macro, "http_get", http_get)
+    monkeypatch.setattr(flow, "http_get", http_get)
     url, frame = flow.SOURCES["cftc_disagg"].fetch("gold")
     assert "72hh-3qpy" in url and len(frame) == 2
     assert seen["$where"] == "cftc_contract_market_code='088691'"

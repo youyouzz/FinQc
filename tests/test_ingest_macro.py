@@ -9,7 +9,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
-from finqc.ingest import macro
+from finqc.ingest import macro, macro_common
 
 FRED_TEXT = (
     "observation_date,VIXCLS\n2024-01-02,13.20\n2024-01-03,.\n2024-01-04,14.10\n"
@@ -88,7 +88,7 @@ def test_eastmoney_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
         return Response(pages[params["pageNumber"]])
 
     monkeypatch.setattr(macro, "http_get", fake_get)
-    monkeypatch.setattr(macro, "EASTMONEY_PAUSE", 0)
+    monkeypatch.setattr(macro_common, "EASTMONEY_PAUSE", 0)
     url, frame = macro.fetch_eastmoney("treasury_yields")
     assert requested == [1, 2]
     assert "pageNumber" not in url

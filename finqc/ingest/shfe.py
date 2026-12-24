@@ -11,6 +11,8 @@ import pandas as pd
 import requests
 from lxml import html
 
+from finqc.ingest.macro_common import Fetched, Source, http_get
+
 BASE = "https://www.shfe.com.cn/data/tradedata/future"
 PRODUCTS = {
     "al": ("沪铝", "元/吨"),
@@ -141,10 +143,8 @@ def parse_stock(content: bytes, day: date) -> pd.DataFrame:
     )
 
 
-def fetch(series: str) -> tuple[str, pd.DataFrame]:
+def fetch(series: str) -> Fetched:
     """Start on the last completed Friday. A short holiday week may end earlier."""
-    from finqc.ingest.macro import http_get
-
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     closed = now.date() - timedelta(days=int(now.hour < 18))
     friday = closed - timedelta(days=(closed.weekday() - 4) % 7)
@@ -164,6 +164,6 @@ def fetch(series: str) -> tuple[str, pd.DataFrame]:
 
 
 SOURCES = {
-    "shfe": (QUOTE_COLUMNS, ("weekly",), fetch),
-    "shfe_stock": (STOCK_COLUMNS, STOCKS, fetch),
+    "shfe": Source(QUOTE_COLUMNS, ("weekly",), fetch),
+    "shfe_stock": Source(STOCK_COLUMNS, STOCKS, fetch),
 }

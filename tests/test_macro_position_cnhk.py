@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -13,7 +14,7 @@ import pytest
 
 from finqc.features import macro_position_cnhk as cnhk
 from finqc.features.macro_position import Context, Factor, Known, Obs, read_factor
-from finqc.ingest import macro, macro_cnhk
+from finqc.ingest import macro, macro_cnhk, macro_common
 
 # ---------------------------------------------------------------------------------------------
 # Parsers
@@ -93,7 +94,7 @@ def test_safe_page_gives_cny_per_usd() -> None:
     frame = macro_cnhk.parse_safe_html(SAFE_HTML)
     assert list(frame["date"]) == [date(2026, 12, 2), date(2026, 12, 4)]
     assert frame["value"].tolist() == pytest.approx([6.7079, 6.705])
-    with pytest.raises(macro_cnhk.CnhkError):
+    with pytest.raises(macro.MacroError):
         macro_cnhk.parse_safe_html("<html><table><tr><td>x</td></tr></table></html>")
 
 
@@ -108,12 +109,11 @@ def test_southbound_page() -> None:
             ],
         }
     }
-    rows, pages = macro_cnhk.parse_southbound_page(payload)
-    frame = macro_cnhk.southbound_frame(rows)
-    assert pages == 1
+    frame = macro_cnhk.southbound_frame(payload["result"]["data"])
     assert list(frame["date"]) == [date(2026, 12, 3), date(2026, 12, 4)]
-    with pytest.raises(macro_cnhk.CnhkError):
-        macro_cnhk.parse_southbound_page({"result": None, "message": "busy"})
+    busy = SimpleNamespace(json=lambda: {"result": None, "message": "busy"})
+    with pytest.raises(macro.MacroError, match="busy"):
+        macro_common.eastmoney_rows(lambda params: busy, {})
 
 
 # ---------------------------------------------------------------------------------------------

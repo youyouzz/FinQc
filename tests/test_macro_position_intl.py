@@ -20,9 +20,8 @@ from finqc.research import macro_position as report
 
 
 def test_sources_and_fred_series_are_registered_with_macro() -> None:
-    for name, (columns, series, _) in macro_intl.SOURCES.items():
-        assert macro.SOURCES[name].columns == columns
-        assert macro.SOURCES[name].series == series
+    for name, source in macro_intl.SOURCES.items():
+        assert macro.SOURCES[name] == source
     assert set(macro_intl.FRED_SERIES) <= set(macro.SOURCES["fred"].series)
     assert len(set(macro.SOURCES["fred"].series)) == len(macro.SOURCES["fred"].series)
 
@@ -39,9 +38,9 @@ def test_parse_eurostat_csv() -> None:
     assert list(frame["value"]) == [3.8, 3.7]
     macro.validate(frame, ("value",))
     two = text + "ESTAT:PRC_HICP_MINR(1.0),01/12/26 11:00:00,M,RCH_A,TOTAL,EU,2026-11,3.9,,\n"
-    with pytest.raises(macro_intl.IntlError, match="2 series"):
+    with pytest.raises(macro.MacroError, match="2 series"):
         macro_intl.parse_eurostat_csv(two)
-    with pytest.raises(macro_intl.IntlError):
+    with pytest.raises(macro.MacroError):
         macro_intl.parse_eurostat_csv("<S:Fault>INVALID_QUERY</S:Fault>")
 
 
@@ -87,7 +86,7 @@ def test_parse_boj_json_drops_holidays_and_raises_on_errors() -> None:
     values = macro_intl.parse_boj_json(payload)
     assert list(values.index) == [pd.Timestamp("2026-12-05"), pd.Timestamp("2026-12-08")]
     assert list(values) == [1.229, 1.231]
-    with pytest.raises(macro_intl.IntlError, match="BoJ API"):
+    with pytest.raises(macro.MacroError, match="BoJ API"):
         macro_intl.parse_boj_json({"STATUS": 400, "MESSAGE": "Invalid code"})
 
 
@@ -134,7 +133,7 @@ def test_parse_boe_csv() -> None:
     assert list(frame["date"]) == [date(1975, 1, 2), date(1982, 1, 4), date(2026, 12, 7)]
     assert frame["bank_rate"].tolist() == [11.5, 14.375, 4.0]
     assert np.isnan(frame["y10"].iloc[0]) and frame["real10"].iloc[-1] == 2.038
-    with pytest.raises(macro_intl.IntlError, match="lacks"):
+    with pytest.raises(macro.MacroError, match="lacks"):
         macro_intl.parse_boe_csv("DATE,IUDBEDR\n02 Jan 1975,11.5\n")
 
 

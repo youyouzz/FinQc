@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 
 from finqc.ingest import us_etf
-from finqc.ingest.macro import MacroError
+from finqc.ingest.macro_common import MacroError
 
 END = datetime(2026, 12, 24, 12, tzinfo=UTC)
 HEADER = ("Date", "NAV", "Shares Outstanding", "Total Net Assets")
@@ -165,7 +165,7 @@ def test_fetch_uses_the_issuer_file_without_a_browser_disguise(monkeypatch):
         calls.append((url, browser))
         return SimpleNamespace(content=workbook(days((100, 1e6)), ticker="GLD®"))
 
-    monkeypatch.setattr("finqc.ingest.macro.http_get", get)
+    monkeypatch.setattr(us_etf, "http_get", get)
     assert len(us_etf.fetch_us("GLD.US", END)) == 1
     assert calls == [(f"{us_etf.BASE}/navhist-us-en-gld.xlsx", False)]
     for symbol in ("SPY", "spy.US", "../x.US"):

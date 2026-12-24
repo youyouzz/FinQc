@@ -44,23 +44,14 @@ from __future__ import annotations
 
 import csv
 import io
-import time
-from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 import pandas as pd
-import requests
 
-Fetch = Callable[[str], tuple[str, pd.DataFrame]]
-
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-)
-TIMEOUT = 90
-RETRIES = 3
+from finqc.ingest.macro_common import Fetched, MacroError, Source, http_request
 
 EUROSTAT_URL = "https://ec.europa.eu/eurostat/api/dissemination/sdmx/2.1/data"
 BUNDESBANK_URL = "https://api.statistiken.bundesbank.de/rest/data/BBSIS"
@@ -74,34 +65,7 @@ BOE_URL = "https://www.bankofengland.co.uk/boeapps/database/_iadb-fromshowcolumn
 ONS_URL = "https://www.ons.gov.uk/generator"
 
 
-class IntlError(RuntimeError):
-    pass
-
-
-# ---------------------------------------------------------------------------------------------
-# HTTP and frames
-
-
-def _get(url: str, params: dict[str, Any] | None = None) -> requests.Response:
-    """GET with a browser User-Agent, a timeout and a few backed-off retries."""
-    host = urlparse(url).hostname or url
-    last: Exception | None = None
-    for attempt in range(RETRIES):
-        try:
-            response = requests.get(
-                url, params=params, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT
-            )
-        except requests.RequestException as error:
-            last = error
-        else:
-            if response.status_code < 400:
-                return response
-            last = IntlError(f"HTTP {response.status_code} from {host}")
-            if response.status_code < 500 and response.status_code != 429:
-                break
-        if attempt < RETRIES - 1:
-            time.sleep(5 * (attempt + 1))
-    raise IntlError(f"{host}: {last}") from last
+_get = partial(http_request, timeout=90, backoff=5)
 
 
 def _url(base: str, params: dict[str, Any]) -> str:
@@ -140,19 +104,17 @@ def parse_eurostat_csv(text: str) -> pd.DataFrame:
     """SDMX-CSV of one monthly series -> (date = first of month, value)."""
     rows = list(csv.DictReader(io.StringIO(text)))
     if not rows or "TIME_PERIOD" not in rows[0] or "OBS_VALUE" not in rows[0]:
-        raise IntlError(f"unexpected Eurostat payload: {text[:200]!r}")
+        raise MacroError(f"unexpected Eurostat payload: {text[:200]!r}")
     keys = {tuple(v for k, v in r.items() if k not in ("TIME_PERIOD", "OBS_VALUE", "OBS_FLAG",
                                                          "CONF_STATUS", "LAST UPDATE")) for r in rows}
     if len(keys) != 1:
-        raise IntlError(f"Eurostat payload holds {len(keys)} series, expected one")
+        raise MacroError(f"Eurostat payload holds {len(keys)} series, expected one")
     index = pd.to_datetime([r["TIME_PERIOD"] for r in rows], format="%Y-%m")
     values = pd.Series([r["OBS_VALUE"] or None for r in rows], index=index)
     return _value_frame(values)
 
 
-def fetch_eurostat(series: str) -> tuple[str, pd.DataFrame]:
-    if series not in EUROSTAT_SERIES:
-        raise IntlError(f"unknown eurostat series: {series}")
+def fetch_eurostat(series: str) -> Fetched:
     dataset, key = EUROSTAT_SERIES[series]
     url = f"{EUROSTAT_URL}/{dataset}/{key}"
     params = {"format": "SDMX-CSV"}
@@ -179,13 +141,11 @@ def parse_bundesbank_csv(text: str) -> pd.Series:
         if row[1].strip() not in ("", "."):
             values[pd.Timestamp(row[0])] = row[1]
     if not values:
-        raise IntlError("no observations in the Bundesbank payload")
+        raise MacroError("no observations in the Bundesbank payload")
     return pd.Series(values).sort_index()
 
 
-def fetch_bundesbank(series: str) -> tuple[str, pd.DataFrame]:
-    if series != "bund":
-        raise IntlError(f"unknown bundesbank series: {series}")
+def fetch_bundesbank(series: str) -> Fetched:
     params = {"format": "csv", "lang": "en"}
     columns = {
         name: parse_bundesbank_csv(_get(f"{BUNDESBANK_URL}/{key}", params).text)
@@ -220,15 +180,13 @@ def parse_mof_csv(text: str) -> pd.DataFrame:
         y2.append(cells.get("2Y"))
         y10.append(cells.get("10Y"))
     if header is None or not dates:
-        raise IntlError("no observations in the MOF payload")
+        raise MacroError("no observations in the MOF payload")
     index = pd.DatetimeIndex(dates)
     clean = lambda xs: pd.Series([None if x in (None, "", "-") else x for x in xs], index=index)
     return _frame({"y2": clean(y2), "y10": clean(y10)})
 
 
-def fetch_mof(series: str) -> tuple[str, pd.DataFrame]:
-    if series != "jgb":
-        raise IntlError(f"unknown mof series: {series}")
+def fetch_mof(series: str) -> Fetched:
     history = parse_mof_csv(_get(MOF_HISTORY_URL).text)
     current = parse_mof_csv(_get(MOF_CURRENT_URL).text)
     both = pd.concat([history, current]).set_index("date")
@@ -246,10 +204,10 @@ BOJ_SERIES = {"call_rate": ("FM01", "STRDCLUCON", "199801")}
 def parse_boj_json(payload: dict[str, Any]) -> pd.Series:
     """One getDataCode result -> values by survey date (YYYYMMDD); null values dropped."""
     if payload.get("STATUS") != 200:
-        raise IntlError(f"BoJ API: {payload.get('MESSAGE')}")
+        raise MacroError(f"BoJ API: {payload.get('MESSAGE')}")
     result = payload.get("RESULTSET") or []
     if len(result) != 1:
-        raise IntlError(f"BoJ API returned {len(result)} series, expected one")
+        raise MacroError(f"BoJ API returned {len(result)} series, expected one")
     block = result[0].get("VALUES") or {}
     pairs = [
         (pd.Timestamp(str(d)), v)
@@ -259,9 +217,7 @@ def parse_boj_json(payload: dict[str, Any]) -> pd.Series:
     return pd.Series(dict(pairs), dtype=float).sort_index()
 
 
-def fetch_boj(series: str) -> tuple[str, pd.DataFrame]:
-    if series not in BOJ_SERIES:
-        raise IntlError(f"unknown boj series: {series}")
+def fetch_boj(series: str) -> Fetched:
     db, code, start = BOJ_SERIES[series]
     params: dict[str, Any] = {"format": "json", "lang": "en", "db": db, "code": code,
                               "startDate": start}
@@ -274,7 +230,7 @@ def fetch_boj(series: str) -> tuple[str, pd.DataFrame]:
             break
         params["startPosition"] = nxt
     else:
-        raise IntlError("BoJ API kept paging")
+        raise MacroError("BoJ API kept paging")
     values = pd.concat(parts)
     return _url(BOJ_URL, {k: v for k, v in params.items() if k != "startPosition"}), _value_frame(values)
 
@@ -292,15 +248,15 @@ def parse_statjp_csv(raw: bytes) -> pd.DataFrame:
     rows = list(csv.reader(io.StringIO(raw.decode("shift_jis", errors="replace"))))
     codes_row = next((r for r in rows if r and "符号" in r[0]), None)
     if codes_row is None:
-        raise IntlError("no item-code row in the Statistics Bureau CPI file")
+        raise MacroError("no item-code row in the Statistics Bureau CPI file")
     position = {}
     for name, code in STATJP_ITEMS.items():
         if code not in codes_row:
-            raise IntlError(f"item {code} missing from the Statistics Bureau CPI file")
+            raise MacroError(f"item {code} missing from the Statistics Bureau CPI file")
         position[name] = codes_row.index(code)  # first occurrence (the national series)
     data = [r for r in rows if r and len(r[0]) == 6 and r[0].isdigit()]
     if not data:
-        raise IntlError("no monthly rows in the Statistics Bureau CPI file")
+        raise MacroError("no monthly rows in the Statistics Bureau CPI file")
     index = pd.to_datetime([r[0] for r in data], format="%Y%m")
     return pd.DataFrame(
         {name: pd.to_numeric(pd.Series([r[i] if i < len(r) else None for r in data]),
@@ -318,13 +274,11 @@ def statjp_yoy(levels: dict[str, pd.DataFrame]) -> pd.DataFrame:
         yoy = ((full / full.shift(12) - 1.0) * 100.0).round(4).dropna(how="all")
         out = yoy if out is None else yoy.combine_first(out)
     if out is None or out.empty:
-        raise IntlError("no year-on-year rates in the Statistics Bureau CPI files")
+        raise MacroError("no year-on-year rates in the Statistics Bureau CPI files")
     return _frame({c: out[c] for c in STATJP_ITEMS})
 
 
-def fetch_statjp(series: str) -> tuple[str, pd.DataFrame]:
-    if series != "cpi":
-        raise IntlError(f"unknown statjp series: {series}")
+def fetch_statjp(series: str) -> Fetched:
     levels = {b: parse_statjp_csv(_get(STATJP_URL.format(base=b)).content) for b in STATJP_BASES}
     return STATJP_URL.format(base=STATJP_BASES[-1]), statjp_yoy(levels)
 
@@ -340,11 +294,11 @@ def parse_boe_csv(text: str) -> pd.DataFrame:
     """IADB CSV (DATE, one column per series code, dates like '02 Jan 1975')."""
     rows = list(csv.reader(io.StringIO(text.lstrip("﻿"))))
     if not rows or rows[0][0].upper() != "DATE":
-        raise IntlError(f"unexpected Bank of England payload: {text[:200]!r}")
+        raise MacroError(f"unexpected Bank of England payload: {text[:200]!r}")
     header = rows[0]
     missing = [c for c in BOE_CODES.values() if c not in header]
     if missing:
-        raise IntlError(f"Bank of England payload lacks {missing}")
+        raise MacroError(f"Bank of England payload lacks {missing}")
     body = [r for r in rows[1:] if r and r[0].strip()]
     index = pd.to_datetime([r[0] for r in body], format="%d %b %Y")
     columns = {
@@ -355,9 +309,7 @@ def parse_boe_csv(text: str) -> pd.DataFrame:
     return _frame(columns)
 
 
-def fetch_boe(series: str) -> tuple[str, pd.DataFrame]:
-    if series != "rates":
-        raise IntlError(f"unknown boe series: {series}")
+def fetch_boe(series: str) -> Fetched:
     params = {
         "csv.x": "yes", "Datefrom": "01/Jan/1975", "Dateto": "now",
         "SeriesCodes": ",".join(BOE_CODES.values()), "CSVF": "TN", "UsingCodes": "Y",
@@ -389,13 +341,11 @@ def parse_ons_csv(text: str) -> pd.DataFrame:
             dates.append(datetime.strptime(f"{parts[0]} {parts[1].title()}", "%Y %b"))
             values.append(row[1])
     if not dates:
-        raise IntlError("no monthly rows in the ONS payload")
+        raise MacroError("no monthly rows in the ONS payload")
     return _value_frame(pd.Series(values, index=pd.DatetimeIndex(dates)))
 
 
-def fetch_ons(series: str) -> tuple[str, pd.DataFrame]:
-    if series not in ONS_SERIES:
-        raise IntlError(f"unknown ons series: {series}")
+def fetch_ons(series: str) -> Fetched:
     params = {"format": "csv", "uri": ONS_SERIES[series]}
     return _url(ONS_URL, params), parse_ons_csv(_get(ONS_URL, params).text)
 
@@ -403,14 +353,14 @@ def fetch_ons(series: str) -> tuple[str, pd.DataFrame]:
 # ---------------------------------------------------------------------------------------------
 
 
-SOURCES: dict[str, tuple[tuple[str, ...], tuple[str, ...], Fetch]] = {
-    "eurostat": (("value",), tuple(EUROSTAT_SERIES), fetch_eurostat),
-    "bundesbank": (tuple(BUNDESBANK_KEYS), ("bund",), fetch_bundesbank),
-    "mof": (("y2", "y10"), ("jgb",), fetch_mof),
-    "boj": (("value",), tuple(BOJ_SERIES), fetch_boj),
-    "statjp": (tuple(STATJP_ITEMS), ("cpi",), fetch_statjp),
-    "boe": (tuple(BOE_CODES), ("rates",), fetch_boe),
-    "ons": (("value",), tuple(ONS_SERIES), fetch_ons),
+SOURCES = {
+    "eurostat": Source(("value",), tuple(EUROSTAT_SERIES), fetch_eurostat),
+    "bundesbank": Source(tuple(BUNDESBANK_KEYS), ("bund",), fetch_bundesbank),
+    "mof": Source(("y2", "y10"), ("jgb",), fetch_mof),
+    "boj": Source(("value",), tuple(BOJ_SERIES), fetch_boj),
+    "statjp": Source(tuple(STATJP_ITEMS), ("cpi",), fetch_statjp),
+    "boe": Source(tuple(BOE_CODES), ("rates",), fetch_boe),
+    "ons": Source(("value",), tuple(ONS_SERIES), fetch_ons),
 }
 
 #: FRED series the international factors read (fetched by `macro.py`'s FRED source).

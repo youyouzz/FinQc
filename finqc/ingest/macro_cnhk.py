@@ -1,6 +1,6 @@
 """China and Hong Kong sources for the macro position map (registered into `macro.SOURCES`).
 
-`SOURCES` maps a source name to (columns, series names, fetch function); each fetch function takes
+`SOURCES` maps a source name to its `macro_common.Source`; each fetch function takes
 a series name and returns (url without secrets, DataFrame with a `date` column of
 `datetime.date` values followed by the float columns, strictly increasing dates). `macro.py`
 validates and stores the frames as vintages exactly like its own sources.
@@ -40,22 +40,20 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
-from functools import cache
+from functools import cache, partial
 from typing import Any, Protocol
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 import pandas as pd
-import requests
 from lxml import html as lxml_html
 
-Fetch = Callable[[str], tuple[str, pd.DataFrame]]
-
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+from finqc.ingest.macro_common import (
+    Fetched,
+    MacroError,
+    Source,
+    eastmoney_rows,
+    http_request,
 )
-TIMEOUT = 60
-RETRIES = 3
 
 HKMA_LIQUIDITY_URL = (
     "https://api.hkma.gov.hk/public/market-data-and-statistics/"
@@ -71,37 +69,10 @@ SAFE_CHUNKS = (("1994-01-01", "2005-12-31"), ("2006-01-01", "2015-12-31"), ("201
 SAFE_PAUSE = 6.0  # seconds between SAFE requests
 EASTMONEY_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 EASTMONEY_PAGE = 500
-EASTMONEY_PAUSE = 0.5
 
 
-class CnhkError(RuntimeError):
-    pass
-
-
-# ---------------------------------------------------------------------------------------------
-# HTTP
-
-
-def _request(method: str, url: str, **kwargs: Any) -> requests.Response:
-    """GET/POST with a browser User-Agent, a timeout and a few backed-off retries."""
-    host = urlparse(url).hostname or url
-    last: Exception | None = None
-    for attempt in range(RETRIES):
-        try:
-            response = requests.request(
-                method, url, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT, **kwargs
-            )
-        except requests.RequestException as error:
-            last = error
-        else:
-            if response.status_code < 400:
-                return response
-            last = CnhkError(f"HTTP {response.status_code} from {host}")
-            if response.status_code < 500 and response.status_code not in (404, 429):
-                break
-        if attempt < RETRIES - 1:
-            time.sleep(5 * (attempt + 1))
-    raise CnhkError(f"{host}: {last}") from last
+#: SAFE answers 404 to rapid consecutive requests, so a 404 is retried here.
+_request = partial(http_request, timeout=60, backoff=5, retry=(404, 429))
 
 
 def _frame(dates: Sequence[object], values: Sequence[object]) -> pd.DataFrame:
@@ -216,7 +187,7 @@ def _tushare_chunks(api: str, fields: str, chunks: Sequence[dict[str, str]]) -> 
     parts = [_tushare_call(api, fields, tuple(sorted(c.items()))) for c in chunks]
     parts = [p for p in parts if len(p)]
     if not parts:
-        raise CnhkError(f"tushare {api}: no rows")
+        raise MacroError(f"tushare {api}: no rows")
     return pd.concat(parts, ignore_index=True)
 
 
@@ -263,9 +234,7 @@ TUSHARE_SERIES: dict[str, tuple[str, Callable[[], pd.DataFrame]]] = {
 }
 
 
-def fetch_tushare(series: str) -> tuple[str, pd.DataFrame]:
-    if series not in TUSHARE_SERIES:
-        raise CnhkError(f"unknown tushare series: {series}")
+def fetch_tushare(series: str) -> Fetched:
     api, run = TUSHARE_SERIES[series]
     return f"tushare://{api}", run()
 
@@ -291,10 +260,10 @@ def _hkma_records(url: str, date_key: str, fields: str) -> tuple[dict[str, Any],
             "sortby": date_key,
             "sortorder": "asc",
         }
-        payload = _request("GET", url, params=params).json()
+        payload = _request(url, params=params).json()
         header = payload.get("header", {})
         if not header.get("success", False):
-            raise CnhkError(f"HKMA error: {header.get('err_msg')}")
+            raise MacroError(f"HKMA error: {header.get('err_msg')}")
         batch = payload["result"]["records"]
         records.extend(batch)
         if len(batch) < HKMA_PAGE:
@@ -312,9 +281,7 @@ HKMA_SERIES: dict[str, tuple[str, str, str]] = {
 }
 
 
-def fetch_hkma(series: str) -> tuple[str, pd.DataFrame]:
-    if series not in HKMA_SERIES:
-        raise CnhkError(f"unknown hkma series: {series}")
+def fetch_hkma(series: str) -> Fetched:
     url, date_key, field = HKMA_SERIES[series]
     fields = ",".join(
         [date_key] + sorted({f for u, k, f in HKMA_SERIES.values() if u == url})
@@ -350,19 +317,17 @@ def parse_safe_html(text: str) -> pd.DataFrame:
         frame = _frame(dates, values)
         frame["value"] = frame["value"] / 100.0
         return frame
-    raise CnhkError("SAFE page has no central-parity table")
+    raise MacroError("SAFE page has no central-parity table")
 
 
-def fetch_safe(series: str) -> tuple[str, pd.DataFrame]:
-    if series != "cny_fixing":
-        raise CnhkError(f"unknown safe series: {series}")
+def fetch_safe(series: str) -> Fetched:
     parts = []
     for i, (start, end) in enumerate(SAFE_CHUNKS):
         if i:
             time.sleep(SAFE_PAUSE)
         stop = end or datetime.now(UTC).date().isoformat()
         data = {"startDate": start, "endDate": stop, "queryYN": "true"}
-        parts.append(parse_safe_html(_request("POST", SAFE_URL, data=data).text))
+        parts.append(parse_safe_html(_request(SAFE_URL, data=data).text))
     frame = pd.concat(parts, ignore_index=True)
     frame = frame.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
     return SAFE_URL, frame
@@ -372,21 +337,11 @@ def fetch_safe(series: str) -> tuple[str, pd.DataFrame]:
 # Eastmoney southbound flows
 
 
-def parse_southbound_page(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
-    """One RPT_MUTUAL_DEAL_HISTORY page: (rows, total page count)."""
-    result = payload.get("result")
-    if not isinstance(result, dict) or not isinstance(result.get("data"), list):
-        raise CnhkError(f"eastmoney payload has no result: {payload.get('message')}")
-    return result["data"], int(result["pages"])
-
-
 def southbound_frame(rows: Sequence[dict[str, Any]]) -> pd.DataFrame:
     return _frame([str(r["TRADE_DATE"])[:10] for r in rows], [r.get("NET_DEAL_AMT") for r in rows])
 
 
-def fetch_southbound(series: str) -> tuple[str, pd.DataFrame]:
-    if series != "southbound_net":
-        raise CnhkError(f"unknown eastmoney_hsgt series: {series}")
+def fetch_southbound(series: str) -> Fetched:
     base = {
         "reportName": "RPT_MUTUAL_DEAL_HISTORY",
         "columns": "TRADE_DATE,NET_DEAL_AMT",
@@ -395,22 +350,13 @@ def fetch_southbound(series: str) -> tuple[str, pd.DataFrame]:
         "sortTypes": 1,
         "pageSize": EASTMONEY_PAGE,
     }
-    rows: list[dict[str, Any]] = []
-    page = 1
-    while True:
-        payload = _request("GET", EASTMONEY_URL, params=base | {"pageNumber": page}).json()
-        data, pages = parse_southbound_page(payload)
-        rows.extend(data)
-        if page >= pages:
-            break
-        page += 1
-        time.sleep(EASTMONEY_PAUSE)
+    rows = eastmoney_rows(lambda params: _request(EASTMONEY_URL, params), base)
     return f"{EASTMONEY_URL}?{urlencode(base)}", southbound_frame(rows)
 
 
-SOURCES: dict[str, tuple[tuple[str, ...], tuple[str, ...], Fetch]] = {
-    "tushare": (("value",), tuple(TUSHARE_SERIES), fetch_tushare),
-    "hkma": (("value",), tuple(HKMA_SERIES), fetch_hkma),
-    "safe": (("value",), ("cny_fixing",), fetch_safe),
-    "eastmoney_hsgt": (("value",), ("southbound_net",), fetch_southbound),
+SOURCES = {
+    "tushare": Source(("value",), tuple(TUSHARE_SERIES), fetch_tushare),
+    "hkma": Source(("value",), tuple(HKMA_SERIES), fetch_hkma),
+    "safe": Source(("value",), ("cny_fixing",), fetch_safe),
+    "eastmoney_hsgt": Source(("value",), ("southbound_net",), fetch_southbound),
 }

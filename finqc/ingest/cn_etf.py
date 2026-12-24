@@ -39,7 +39,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
-from finqc.ingest.macro_cnhk import USER_AGENT, TushareClient, tushare_rows
+from finqc.ingest.macro_cnhk import TushareClient, tushare_rows
+from finqc.ingest.macro_common import USER_AGENT
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 COLUMNS = ("date", "shares", "nav", "aum", "split")
