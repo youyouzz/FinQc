@@ -146,15 +146,8 @@ CASES: dict[str, Callable[[pd.Series, pd.Series], pd.Series]] = {
 
 
 def test_every_registered_feature_has_a_causality_case() -> None:
-    # Statement-based scopes are tested for point-in-time use elsewhere: `fundamental` in
-    # tests/test_fundamentals.py, `fundamental_score` in tests/test_cap_tilt.py and
-    # tests/test_sector_tilt.py. `reference` (today's static labels, no time axis) in
-    # tests/test_sector_tilt.py.
-    series = {
-        spec.id
-        for spec in FEATURES.values()
-        if spec.scope not in ("fundamental", "fundamental_score", "reference")
-    }
+    # Statement-based factors are tested for point-in-time use in tests/test_fundamentals.py.
+    series = {spec.id for spec in FEATURES.values() if spec.scope != "fundamental"}
     assert series == set(CASES)
     assert {s.id for s in FEATURES.values() if s.scope == "fundamental"} == set(
         fundamentals.FACTORS

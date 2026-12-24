@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from finqc.features import fundamentals, macro, market, pit, price, stock, tilt_scores
+from finqc.features import fundamentals, macro, market, price, stock
 
 
 @dataclass(frozen=True)
@@ -22,8 +22,6 @@ class FeatureSpec:
         "instrument",
         "cross_section",
         "fundamental",
-        "fundamental_score",
-        "reference",
     ]
     fn: Callable[..., Any]
     description: str
@@ -218,56 +216,6 @@ _SPECS += tuple(
         ),
     )
     for name in fundamentals.FACTORS
-)
-
-# D2 profitability / buyback tilt (`docs/fundamental-loop/directions/D2-盈利回购倾斜.md`): flags
-# and scores of the statement items known at the session (`FundamentalTable.at`), the scores
-# ranked within the universe (`tilt_scores`). Scope `fundamental_score`; point-in-time use is
-# tested in tests/test_cap_tilt.py.
-_SPECS += (
-    FeatureSpec(
-        "financial_proxy",
-        "1",
-        "fundamental_score",
-        tilt_scores.financial_proxy,
-        "revenue missing or <= 0, assets / revenue > 6, gross profit >= 0.97 x revenue, "
-        "or gross profit <= 0",
-    ),
-    FeatureSpec(
-        "profitability_score",
-        "1",
-        "fundamental_score",
-        tilt_scores.profitability_score,
-        "gross profit / assets ranked to [-1, 1] among non-financial_proxy stocks; else 0",
-    ),
-    FeatureSpec(
-        "buyback_score",
-        "1",
-        "fundamental_score",
-        tilt_scores.buyback_score,
-        "-share_growth ranked to [-1, 1] within the universe; missing 0",
-    ),
-)
-
-# D7 in-sector profitability + value tilt (`docs/fundamental-loop/directions/D7-行业内盈利价值倾斜.md`):
-# today's sector labels (not point-in-time) and the score ranked within one group of stocks.
-# Point-in-time use is tested in tests/test_sector_tilt.py.
-_SPECS += (
-    FeatureSpec(
-        "sector_label",
-        "1",
-        "reference",
-        pit.us_sector_labels,
-        "today's IndexOne sector / industry per US instrument (not point-in-time, not GICS)",
-    ),
-    FeatureSpec(
-        "gp_value_score",
-        "1",
-        "fundamental_score",
-        tilt_scores.gp_value_score,
-        "pct of (pct gross profit / assets + pct book / market cap) / 2 among non-financial_proxy "
-        "stocks with assets, book > 0 in the given group; 0 otherwise or if fewer than 3",
-    ),
 )
 
 FEATURES: dict[str, FeatureSpec] = {spec.key: spec for spec in _SPECS}

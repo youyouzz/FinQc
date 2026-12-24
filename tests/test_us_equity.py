@@ -7,7 +7,9 @@ ledger and `docs/*/trials.csv` cite it, so code changes must leave the hashes be
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +17,12 @@ from typing import Any
 import pytest
 
 from finqc.research import us_equity
+from finqc.research.us_equity import (
+    POLICY,
+    cost_params,
+    cost_policy,
+    parse_vintage,
+)
 
 VINTAGE = "20261130T144616Z"
 SESSIONS = [
@@ -85,3 +93,41 @@ def test_configuration_hashes_match_the_recorded_runs(
     options: str, expected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert config_hash(monkeypatch, *options.split()) == expected
+
+
+def test_slippage_option_changes_only_the_slippage() -> None:
+    assert cost_policy(Decimal(10)) == POLICY
+    assert cost_policy(Decimal(20)) == replace(POLICY, slippage_ppm=2000)
+    assert cost_policy(Decimal("12.5")).slippage_ppm == 1250
+    for bad in ("-1", "0.001"):
+        with pytest.raises(ValueError):
+            cost_policy(Decimal(bad))
+    assert cost_params(Decimal(10)) == {}
+    assert cost_params(Decimal("10.0")) == {}
+    assert cost_params(Decimal(20)) == {"slippage_bp": "20"}
+    assert cost_params(Decimal("12.50")) == {"slippage_bp": "12.5"}
+
+
+def test_vintage_names_are_utc_times() -> None:
+    assert parse_vintage(VINTAGE).isoformat() == "2026-11-30T14:46:16+00:00"
+    with pytest.raises(ValueError):
+        parse_vintage("2026-11-30")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "--slippage-bp 0.001",
+        "--fundamentals-vintage yesterday",
+        "--max-weight 0.1",  # Equal weights.
+        "--strategy momentum --weighting cap",
+    ],
+)
+def test_command_line_refuses_bad_combinations(
+    options: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    argv = ["us_equity", str(tmp_path / "no-snapshot"), *options.split()]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as stop:
+        us_equity.main()
+    assert stop.value.code == 2

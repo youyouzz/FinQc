@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
@@ -32,18 +31,11 @@ from finqc.strategies.overlay import (
 )
 from finqc.strategies.portfolio import (
     WEIGHTINGS,
-    cap_weights,
     drop_untraded,
     holding_weights,
     is_rebalance,
     select_universe,
 )
-from finqc.strategies.sector_tilt import (
-    SectorTilt,
-    SectorTiltParams,
-    sector_tilted_weights,
-)
-from finqc.strategies.tilt import TiltParams, tilt_multipliers, tilted_caps
 
 MARKET_CAP = "market_cap"  # Snapshot feature: eligible stocks' market cap, else None.
 
@@ -81,8 +73,6 @@ class MonthlySelection:
         self.last_rebalance: date | None = None
         self.targets: dict[str, Decimal] = {}  # The selection before the overlay.
         self.applied: float | None = None
-        # The rebalance `weights` is deciding: it may read the account and unadjusted closes.
-        self.decision: BacktestDay | None = None
 
     def weights(self, session: date, closes: Closes, caps: Caps) -> dict[str, Decimal]:
         raise NotImplementedError
@@ -136,7 +126,6 @@ class MonthlySelection:
             for symbol in universe
         }
         self.last_rebalance = day.session
-        self.decision = day
         self.targets = self.weights(day.session, closes, {s: caps[s] for s in universe})
         return self.targets
 
@@ -259,18 +248,6 @@ class Universe(MonthlySelection):
 
     With `weighting="cap"`, `universe_size=500` and no overlay this replicates a cap-weighted
     large-cap index rebalanced monthly. Calendar, exits and overlays are `MonthlySelection`'s.
-
-    With `tilt` (`cap_tilt_qp@1`, `finqc.strategies.tilt`; needs `weighting="cap"`, no
-    `max_weight`, and `fundamentals`), each rebalance scores the held stocks on the statements
-    known at the session (`fundamentals.at`) and weights cap * multiplier instead of cap. Each
-    rebalance appends its session and a frame (`LOG_COLUMNS` plus `market_cap`, `cap_weight`
-    and `weight`) to `tilt_log`.
-
-    With `sector_tilt` (`cap_tilt_gpv_sn50@1`, `finqc.strategies.sector_tilt`; same conditions,
-    plus `sectors`, today's sector label per stock), each rebalance tilts ranks 51 and below
-    inside their sector on the statements known at the session. Its whole-share rule reads the
-    account equity and the unadjusted closes at the decision. Each rebalance appends its session
-    and its `SectorTilt` (with the strategy's table) to `sector_tilt_log`.
     """
 
     window = 1  # Only today's close: is the stock trading?
@@ -285,28 +262,8 @@ class Universe(MonthlySelection):
         exposure: ExposureSchedule | None = None,
         vol_target: VolTarget | None = None,
         rebalance_on: frozenset[date] | None = None,
-        tilt: TiltParams | None = None,
-        fundamentals: FundamentalTable | None = None,
-        sector_tilt: SectorTiltParams | None = None,
-        sectors: Mapping[str, object] | None = None,
     ) -> None:
         super().__init__(exposure, vol_target, rebalance_on)
-        if (tilt is not None or sector_tilt is not None) and (
-            weighting != "cap" or max_weight is not None or fundamentals is None
-        ):
-            raise ValueError(
-                "a tilt needs cap weighting without max_weight, and fundamentals"
-            )
-        if tilt is not None and sector_tilt is not None:
-            raise ValueError("choose one tilt")
-        if sector_tilt is not None and sectors is None:
-            raise ValueError("a sector tilt needs sector labels")
-        self.tilt = tilt
-        self.fundamentals = fundamentals
-        self.sector_tilt = sector_tilt
-        self.sectors = sectors
-        self.tilt_log: list[tuple[date, pd.DataFrame]] = []
-        self.sector_tilt_log: list[tuple[date, SectorTilt]] = []
         if universe_size < 1 or universe_skip < 0:
             raise ValueError(
                 "universe_size must be positive, universe_skip nonnegative"
@@ -324,44 +281,9 @@ class Universe(MonthlySelection):
         held = [s for s in caps if closes[s] and closes[s][-1] is not None]
         if not held:
             return {}
-        if self.sector_tilt is not None:
-            return self._sector_weights(session, held, caps)
-        if self.tilt is None:
-            return holding_weights(
-                held, caps, len(held), self.invested, self.weighting, self.max_weight
-            )
-        assert self.fundamentals is not None  # Checked in __init__.
-        held_caps = {s: caps[s] for s in held}
-        table = tilt_multipliers(self.fundamentals.at(session, held), self.tilt)
-        weights = cap_weights(tilted_caps(held_caps, table["m"]), self.invested)
-        plain = cap_weights(held_caps, self.invested)
-        table["market_cap"] = pd.Series(held_caps, dtype=float)
-        table["cap_weight"] = [float(plain.get(s, 0)) for s in table.index]
-        table["weight"] = [float(weights.get(s, 0)) for s in table.index]
-        self.tilt_log.append((session, table))
-        return weights
-
-    def _sector_weights(
-        self, session: date, held: list[str], caps: Caps
-    ) -> dict[str, Decimal]:
-        assert self.fundamentals is not None and self.sector_tilt is not None
-        assert self.sectors is not None  # Checked in __init__.
-        equity, prices = None, None
-        day = self.decision  # Set by `_select`; None only outside a backtest.
-        if day is not None:
-            equity = day.account.equity
-            prices = {s: day.closes(s, adjusted=False, limit=1)[-1] for s in held}
-        result = sector_tilted_weights(
-            {s: caps[s] for s in held},
-            self.fundamentals.at(session, held),
-            {s: self.sectors.get(s) for s in held},
-            self.sector_tilt,
-            self.invested,
-            equity,
-            prices,
+        return holding_weights(
+            held, caps, len(held), self.invested, self.weighting, self.max_weight
         )
-        self.sector_tilt_log.append((session, result))
-        return result.weights
 
 
 def check_weighting(weighting: str, max_weight: Decimal | None) -> None:
