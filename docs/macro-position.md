@@ -212,8 +212,5 @@ NFCI、STLFSI4、KCFSI、OFR FSI 只作外部对照行，不计入汇总，以�
 - 调研与原型：[survey_existing.md](macro-position/survey_existing.md)、[methodology.md](macro-position/methodology.md)、[factor_inventory.md](macro-position/factor_inventory.md)、[prototype_probe.md](macro-position/prototype_probe.md)、[cnhk_probe.md](macro-position/cnhk_probe.md)、[intl.md](macro-position/intl.md)（欧元区 / 日本 / 英国）
 - 审计：[audit_probe.md](macro-position/audit_probe.md)（复现、不寻常度调和、类比与衰退结果）、[audit_design.md](macro-position/audit_design.md)（一致性、统一 v1 规格、红队、实施计划、事实抽查）
 - 脚本：`notebooks/macro_position_*.py`（共动复查：`coherence`）
-  - 原型：`probe`、`cnhk_probe`，以及 AKShare 辅助脚本 `cnhk_ak_fetch`（只在临时 venv 里运行）。
-  - 方法论演示：`method_demo`、`neff_demo`。
-  - 综述的本地检验：`alert_track`、`fci_redundancy`，参数是 FRED 下载目录。
-  - 审计：`audit_readings`、`audit_sens`。
-  - 数据缓存在会话 scratchpad，不持久。
+  - 原型：`probe`、`cnhk_probe`，数据缓存在会话 scratchpad，不持久。
+  - 综述、方法论演示和审计用的七个一次性脚本已删，在标签 `closed-research-20261224`。它们的数字见上面各篇文档。
