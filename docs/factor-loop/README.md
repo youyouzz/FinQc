@@ -48,6 +48,8 @@ git worktree add ../finqc-closed closed-research-20261224
 
 F4 的代码保留（`models/weighting.py`），因为 `combined_cluster` 还没拍板。
 
+五份复算审计 `families/F*-审计-复算.md` 也只在这个标签里。结论都是逐值复现、通过；F1 只有一处记录笔误，已在 `trials.csv` 追加更正行。
+
 `trials.csv` 有些行是先跑、后提交，`finqc_commit` 记的那个提交里还没有当时用的代码。复算时用下面这些首次包含代码的提交，或直接用上面的标签：
 
 | 行 | 记录的提交 | 首次包含代码的提交 |

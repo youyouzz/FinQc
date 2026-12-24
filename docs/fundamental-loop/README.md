@@ -128,6 +128,8 @@ time_utc,direction,trial_id,kind,config,snapshot,finqc_commit,run_dir,cagr,spy_c
 
 D2、D7 未通过，倾斜代码和诊断脚本已于 2026-12-24 从主干删除，标签 `closed-research-20261224` 保留全部实现和测试（`git worktree add ../finqc-closed closed-research-20261224`）。方向文件里提到的 `--tilt`、`strategies/tilt.py`、`notebooks/d2_diagnostics.py`、`notebooks/d7_diagnostics.py` 只在那里有。不选股的参照组合 R0e4 仍在主干，结果不变。
 
+四轮的提案和挑刺（`提案/`，8 份）也只在这个标签里，取舍理由和先验见 `总结.md`，发现的数据问题见 `待拍板.md` 第 9–12 条。
+
 `trials.csv` 里 D2-X00 记的提交 9793dda 还没有倾斜代码，首次包含它的是 4f1aae2。
 
 ## 机器限制（Mac mini M6 32GB）
