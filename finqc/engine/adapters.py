@@ -11,17 +11,8 @@ from trademaster.backtest import BacktestDay
 
 from finqc.features.fundamentals import FundamentalTable, factors
 from finqc.models.weighting import ModelSchedule
-from finqc.strategies.buffer import (
-    BufferRule,
-    Selection,
-    buffered_selection,
-)
 from finqc.strategies.momentum import MomentumParams, momentum_weights
-from finqc.strategies.multifactor import (
-    MultiFactorParams,
-    multifactor_scores,
-    multifactor_weights,
-)
+from finqc.strategies.multifactor import MultiFactorParams, multifactor_weights
 from finqc.strategies.overlay import (
     ExposureSchedule,
     VolTarget,
@@ -155,12 +146,9 @@ class MultiFactor(MonthlySelection):
     Fundamental factors need `fundamentals`, the statements as known at each session; their
     price ratios use the snapshot's as-of market cap. With `models` (a weighted model,
     `finqc.models.weighting`), each rebalance uses the composite scheduled for that session in
-    place of `params.model`, whose factors it may only reweight. With `construction` (a
-    `buffer@1` rule, `finqc.strategies.buffer`), the scores (from the scheduled model, if any)
-    become holdings through the rank buffer and minimum hold instead of the top `holdings`; each
-    rebalance is appended to `selection_log`. With `weighting="cap"`, the holdings are weighted
-    by their as-of market cap (`cap_weight@1`, at most `max_weight` each) summing to
-    `params.invested`, instead of `params.invested / params.holdings` each.
+    place of `params.model`, whose factors it may only reweight. With `weighting="cap"`, the
+    holdings are weighted by their as-of market cap (`cap_weight@1`, at most `max_weight` each)
+    summing to `params.invested`, instead of `params.invested / params.holdings` each.
     """
 
     def __init__(
@@ -171,7 +159,6 @@ class MultiFactor(MonthlySelection):
         vol_target: VolTarget | None = None,
         rebalance_on: frozenset[date] | None = None,
         models: ModelSchedule | None = None,
-        construction: BufferRule | None = None,
         weighting: str = "equal",
         max_weight: Decimal | None = None,
     ) -> None:
@@ -179,13 +166,9 @@ class MultiFactor(MonthlySelection):
         self.params = params or MultiFactorParams()
         self.fundamentals = fundamentals
         self.models = models
-        self.construction = construction
         self.weighting = weighting
         self.max_weight = max_weight
         check_weighting(weighting, max_weight)
-        # Rebalances each intended holding was held through (with `construction`).
-        self.ages: dict[str, int] = {}
-        self.selection_log: list[tuple[date, Selection]] = []
         self.universe_size = self.params.universe_size
         self.universe_skip = self.params.universe_skip
         self.window = self.params.window
@@ -195,44 +178,17 @@ class MultiFactor(MonthlySelection):
             raise ValueError(
                 "scheduled models may only reweight the params model's factors"
             )
-        if construction is not None and construction.exit_rank < self.params.holdings:
-            raise ValueError("construction.exit_rank must be at least params.holdings")
 
     def weights(self, session: date, closes: Closes, caps: Caps) -> dict[str, Decimal]:
-        """Targets for the rebalance at `session`.
-
-        With `construction`, the previous intended holdings are `self.targets`: `_select` calls
-        this method before it assigns the new targets, and between rebalances it has already
-        removed the holdings `drop_untraded` exited (tests/test_buffer.py checks the order).
-        """
         params = self.params
         if self.models is not None:
             params = replace(params, model=self.models.at(session))
         fundamental = fundamental_values(self.fundamentals, session, caps)
-        if self.construction is None:
-            chosen = multifactor_weights(closes, params, fundamental)
-            if self.weighting == "equal":
-                return chosen
-            return holding_weights(
-                list(chosen),
-                caps,
-                params.holdings,
-                params.invested,
-                self.weighting,
-                self.max_weight,
-            )
-        scores = multifactor_scores(closes, params, fundamental)
-        previous = {s: self.ages.get(s, 0) for s in self.targets}
-        selection = buffered_selection(
-            {str(k): float(v) for k, v in scores.items()},
-            previous,
-            params.holdings,
-            self.construction,
-        )
-        self.ages = dict(selection.ages)
-        self.selection_log.append((session, selection))
+        chosen = multifactor_weights(closes, params, fundamental)
+        if self.weighting == "equal":
+            return chosen
         return holding_weights(
-            selection.holdings,
+            list(chosen),
             caps,
             params.holdings,
             params.invested,
