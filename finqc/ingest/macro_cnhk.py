@@ -25,8 +25,11 @@ Sources and series:
 - ``safe`` (State Administration of Foreign Exchange): ``cny_fixing``, the USD/CNY central parity
   (CNY per USD; SAFE quotes CNY per 100 USD).
 - ``eastmoney_hsgt`` (Eastmoney datacenter ``RPT_MUTUAL_DEAL_HISTORY``, type 006 = Shanghai +
-  Shenzhen Connect southbound): ``southbound_net``, daily net buying in CNY million. Tushare's
-  ``moneyflow_hsgt`` changed its definitions in 2024 and is not used.
+  Shenzhen Connect southbound): ``southbound_net``, daily net buying in HKD million over the
+  whole history (2014-11-17+), as HKEX publishes it; never convert it. The unit change of
+  2024-08 is in SSE's own statistics (CNY before, HKD after), not here: checks in
+  docs/macro-modules.md. Tushare's ``moneyflow_hsgt`` changed its definitions in 2024 and is
+  not used.
 
 Network: Eastmoney and SAFE need a direct connection (``NO_PROXY=eastmoney.com,...`` as for
 `macro.py`; SAFE answers 404 to rapid consecutive requests, so its chunks are spaced out).

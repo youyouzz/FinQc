@@ -1,0 +1,275 @@
+"""Point-in-time macro watch. All observations live in disposable roots."""
+
+from __future__ import annotations
+
+import json
+import sys
+from datetime import UTC, datetime, timedelta
+
+import pandas as pd
+import pytest
+
+from finqc.ai.briefs import long_term
+from finqc.features import macro_inputs as mi
+from finqc.features import macro_watch as watch
+from finqc.features import monitor, subjects
+from finqc.ingest.china import FEEDS, storage
+from finqc.research import macro_watch as review
+
+NOW = datetime.fromisoformat("2026-12-24T15:00:00+08:00")
+EARLIER = NOW - timedelta(hours=1)
+VAT = "cn:mof_fiscal.vat"
+
+
+def market(root, raw, dates, values, when=EARLIER, **columns):
+    folder = root / "macro" / raw.source / raw.series
+    folder.mkdir(parents=True, exist_ok=True)
+    file = when.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ.parquet")
+    pd.DataFrame({"date": dates, raw.column: values, **columns}).to_parquet(
+        folder / file, index=False
+    )
+
+
+def bulletin(root, feed, records, when=EARLIER):
+    rows = {
+        period: {
+            "period": period,
+            "feed": feed,
+            "url": "https://www.mof.gov.cn/example",
+            "published": when.date().isoformat(),
+            "seen": when.isoformat(),
+            "id": i,
+            "values": values,
+        }
+        for i, (period, values) in enumerate(records.items(), start=1)
+    }
+    storage.write_vintage(root, feed, FEEDS[feed], rows, when)
+
+
+def test_cross_quotes_calendar_cutoffs_and_pit(tmp_path):
+    dates = ["2026-09-18", "2026-11-17", "2026-12-09", "2026-12-17", "2026-12-18"]
+    market(tmp_path, mi.USDCNY, dates, [5, 5, 5, 6, 999])
+    market(tmp_path, mi.EURUSD, dates, [1, 1, 1, 1.2, 999])
+    market(tmp_path, mi.USDJPY, dates, [125, 125, 125, 150, 999])
+    market(tmp_path, mi.GBPUSD, dates[:-2] + ["2026-12-16"], [1, 1, 1, 2])
+    market(tmp_path, mi.USDCNY, dates, [100] * 5, NOW + timedelta(seconds=1))
+    rows = watch.panel(NOW, tmp_path)["rows"]
+    assert rows["eur_cny"]["value"] == pytest.approx(7.2)
+    assert rows["eur_cny"]["period"] == "2026-12-17"
+    assert rows["jpy_cny"]["value"] == 4
+    assert rows["gbp_cny"]["period"] == "2026-12-09"
+    assert rows["gbp_cny"]["value"] == 5
+    assert rows["eur_cny"]["windows"]["7"]["period"] == "2026-12-09"
+    assert set(rows["eur_cny"]["windows"]) == {"7", "30", "90"}
+    assert rows["eur_cny"]["windows"]["90"]["change"] == pytest.approx(44)
+    assert not watch.panel(EARLIER - timedelta(seconds=1), tmp_path)["rows"][
+        "eur_cny"
+    ].get("value")
+    with pytest.raises(ValueError, match="aware"):
+        watch.panel(NOW.replace(tzinfo=None), tmp_path)
+
+
+def test_rates_same_day_basis_points_and_quarterly_levels(tmp_path):
+    market(
+        tmp_path,
+        mi.CGB10,
+        ["2026-12-15", "2026-12-22", "2026-12-23"],
+        [2, 2.25, 2.2],
+        cn2y=[1, 1.2, 1.1],
+        us10y=[4, 4, None],
+    )
+    market(
+        tmp_path,
+        mi.US_NET_LENDING,
+        ["2026-04-01", "2026-07-01", "2026-10-01"],
+        [-100, -250, -500],
+    )
+    market(
+        tmp_path, mi.US_M2, ["2025-09-01", "2026-09-01", "2026-10-01"], [100, 101, 103]
+    )
+    rows = watch.panel(NOW, tmp_path)["rows"]
+    assert rows["cn_curve"]["value"] == pytest.approx(1.1)
+    assert rows["cn_us"]["value"] == -1.75
+    assert rows["cn_us"]["period"] == "2026-12-22"
+    assert rows["cn_us"]["windows"]["7"]["change"] == 25
+    assert "30" not in rows["cn_us"]["windows"]
+    assert rows["us_net_lending"]["period"] == "2026-Q3"
+    assert rows["us_net_lending"]["change"] == -150
+    assert rows["us_net_lending"]["unit"] == "十亿美元/年"
+    assert rows["us_m2"]["period"] == "2026-10"
+    assert rows["us_m2"]["status"] == "missing"
+
+
+def test_tax_money_and_debt_comparators(tmp_path):
+    bulletin(
+        tmp_path,
+        "mof_fiscal",
+        {
+            "2025-11": {
+                "vat": 100,
+                "interest": 5,
+                "fiscal_revenue": 100,
+                "personal_tax": 0,
+            },
+            "2026-10": {"vat": 110, "corporate_tax": 50},
+            "2026-11": {
+                "vat": 121,
+                "fiscal_spending": 240,
+                "fiscal_revenue": 200,
+                "tax_revenue": 170,
+                "interest": 8,
+                "personal_tax": 5,
+            },
+        },
+    )
+    bulletin(
+        tmp_path,
+        "pbc_money",
+        {
+            "2025-11": {"household_loans_ytd": -2},
+            "2026-10": {"m1_yoy": 8, "m2_yoy": 8},
+            "2026-11": {
+                "m1_yoy": 4,
+                "m2_yoy": 6,
+                "gov_bonds": 5,
+                "tsf": 20,
+                "household_loans_ytd": -1,
+            },
+        },
+    )
+    bulletin(
+        tmp_path,
+        "mof_debt",
+        {
+            "2026-10": {
+                "local_issuance": 0,
+                "local_refinancing": 10,
+                "local_debt": 100,
+            },
+        },
+    )
+    result = review.build(NOW, tmp_path)
+    rows = result["rows"]
+    assert rows[VAT]["change"] == pytest.approx(21)
+    assert rows[VAT]["base"]["period"] == "2025-11"
+    assert rows["cn:mof_fiscal.corporate_tax"]["status"] == "missing"
+    assert rows["cn:mof_fiscal.personal_tax"]["change"] is None
+    assert rows["tax_share"]["value"] == 85
+    assert rows["gap"]["value"] == 40
+    assert rows["interest_share"]["change"] == -1
+    assert rows["m1_m2"]["change"] == -2
+    assert rows["bond_share"]["value"] == 25
+    assert rows["cn:pbc_money.household_loans_ytd"]["change"] == 1
+    assert rows["refinancing_share"]["status"] == "missing"
+    assert rows["cn:mof_debt.local_debt"]["waiting"] == "2026-11"
+    assert "待 2026-11" in review.render(result, compact=True)
+    assert not result["alerts"]
+
+
+def test_same_period_revision_uses_base_and_no_duplicate_public_event(tmp_path):
+    bulletin(tmp_path, "mof_fiscal", {"2025-11": {"vat": 100}, "2026-11": {"vat": 110}})
+    first = review.build(EARLIER, tmp_path)
+    bulletin(
+        tmp_path, "mof_fiscal", {"2025-11": {"vat": 105}, "2026-11": {"vat": 110}}, NOW
+    )
+    updated = review.build(NOW, tmp_path, first)
+    assert updated["alerts"] == [VAT]
+    assert updated["rows"][VAT]["state"] == "revision"
+    assert review.matching(updated, {watch.TAX}, [], EARLIER.isoformat()) == [VAT]
+    assert not review.matching(updated, {watch.FISCAL}, [], None)
+    assert not review.matching(updated, {VAT}, [], NOW.isoformat())
+    assert not review.matching(
+        updated, {VAT}, [{"subjects": [VAT], "edition": 1}], None
+    )
+    assert not review.build(NOW, tmp_path, updated)["alerts"]
+    failed = review.build(NOW, tmp_path, first, ("cn_official/mof_fiscal",))
+    assert failed["rows"][VAT]["state"] == "failed" and not failed["alerts"]
+    stale = review.build(NOW + timedelta(days=120), tmp_path, first)
+    assert stale["rows"][VAT]["state"] == "stale" and not stale["alerts"]
+
+
+def test_market_alerts_recovery_and_repeated_snapshots(tmp_path):
+    for raw, before, now in (
+        (mi.USD_BROAD, 100, 101),
+        (mi.UST2, 4.1, 4.1),
+        (mi.UST10, 4, 4.11),
+        (mi.ECB_DFR, 2, 2.1),
+        (mi.HY_OAS, 3.2, 3.45),
+    ):
+        market(tmp_path, raw, ["2026-12-14"], [before])
+        market(tmp_path, raw, ["2026-12-14", "2026-12-15"], [before, now], NOW)
+    initial = review.build(EARLIER, tmp_path)
+    changed = review.build(NOW, tmp_path, initial)
+    assert set(changed["alerts"]) == {"broad_usd", "us_curve", "ecb", "hy"}
+    assert not review.matching(changed, {watch.RATES}, [], NOW.isoformat())
+    assert not review.build(NOW, tmp_path, changed)["alerts"]
+    error = review.build(NOW, tmp_path, initial, ("fred/DGS10",))
+    assert "us_curve" not in error["alerts"]
+    assert review.build(NOW, tmp_path, error)["rows"]["us_curve"]["state"] == "restored"
+    assert (
+        review.build(EARLIER, tmp_path, changed)["rows"]["us_curve"]["state"] == "older"
+    )
+
+
+def test_sources_in_refresh_and_catalog(tmp_path, monkeypatch):
+    failed = review.build(NOW, tmp_path, failed=("fred/DEXCHUS",))
+    assert failed["rows"]["jpy_cny"]["state"] == "failed"
+    assert failed["rows"]["hk_hibor"]["state"] == "missing"
+    plans = []
+    monkeypatch.setattr(
+        long_term.macro, "run_plan", lambda root, planned: plans.append(planned) or []
+    )
+    monkeypatch.setattr(long_term.etf, "update_cn", lambda *args, **kwargs: [])
+    assert not long_term.refresh(monitor.WEEKLY)
+    (plan,) = plans
+    for raw in watch.INPUTS:
+        assert plan[raw.source].count(raw.series) == 1
+    cat = subjects.catalog()
+    rows = watch.panel(NOW, tmp_path)["rows"]
+    assert (
+        set(watch.TOPICS)
+        == set(review.HEADLINES)
+        == {r["topic"] for r in rows.values()}
+    )
+    for row in rows.values():
+        assert set(row["subjects"]) <= set(cat[row["topic"]]["related"])
+    assert all(
+        rows[k]["topic"] == t for t, ids in review.HEADLINES.items() for k in ids
+    )
+
+
+def test_preview_empty_root_writes_nothing(tmp_path, monkeypatch, capsys):
+    missing = tmp_path / "empty"
+    args = ["watch", "--root", str(missing), "--json", "--as-of"]
+    monkeypatch.setattr(sys, "argv", [*args, "2022-12-31T12:00:00+08:00"])
+    review.main()
+    result = json.loads(capsys.readouterr().out)
+    assert not result["alerts"] and all(
+        r["state"] == "missing" for r in result["rows"].values()
+    )
+    for bad in ("2022-12-31", "2999-01-01T00:00:00+00:00"):
+        monkeypatch.setattr(sys, "argv", [*args, bad])
+        with pytest.raises(SystemExit) as exc:
+            review.main()
+        assert exc.value.code == 2
+    assert not missing.exists()
+
+
+def test_lag_release_after_a_note_is_new_even_for_an_older_file(tmp_path):
+    prior = NOW - timedelta(days=1)
+    market(tmp_path, mi.USD_BROAD, ["2026-12-16", "2026-12-17"], [100, 102], prior)
+    initial = review.build(prior, tmp_path)
+    updated = review.build(NOW, tmp_path, initial)
+    assert review.matching(updated, {watch.FX}, [], prior.isoformat()) == ["broad_usd"]
+    assert not review.matching(updated, {watch.FX}, [], NOW.isoformat())
+
+
+def test_fixing_compares_quote_values_not_vintage_names(tmp_path):
+    quotes = {"2026-12-17": {"usd_cny": 7.0}, "2026-12-24": {"usd_cny": 7.07}}
+    bulletin(tmp_path, "safe_fx", quotes)
+    first = review.build(EARLIER, tmp_path)
+    bulletin(tmp_path, "safe_fx", quotes, NOW)
+    second = review.build(NOW, tmp_path, first)
+    row = second["rows"]["cn:safe_fx.usd_cny"]
+    assert row["state"] == "same" and row["windows"]["7"]["change"] == pytest.approx(1)
+    assert not second["alerts"]

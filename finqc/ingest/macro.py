@@ -14,7 +14,7 @@ Sources and series:
 - ``fred``: ``fredgraph.csv`` (no API key), column ``value``; VIXCLS, BAMLH0A0HYM2, T10Y3M.
   FRED serves the ICE BofA spread (BAMLH0A0HYM2) for roughly the last three years only.
 - ``csindex``: China Securities Index daily performance, columns ``close`` and ``pe``; 000300,
-  H00300 (CSI 300 total return), 000922, H00922 (CSI Dividend total return). Total-return
+  000922, dividend low-volatility, and CSI 300/500/1000 total-return benchmarks. Total-return
   indices carry no PE, so ``pe`` stays null for them.
 - ``eastmoney``: ``treasury_yields`` with columns ``cn2y``, ``cn10y``, ``us10y`` (percent).
 - Macro position map (``finqc.features.macro_position_us``): more FRED series, plus
@@ -526,7 +526,8 @@ SOURCES: dict[str, Source] = {
     "shiller": Source(("price", "earnings", "cpi", "cape"), ("ie_data",), fetch_shiller),
     "worldbank": Source(tuple(WORLDBANK_LABELS), ("cmo",), fetch_worldbank),
     "csindex": Source(
-        ("close", "pe"), ("000300", "H00300", "000922", "H00922"), fetch_csindex
+        ("close", "pe"), ("000300", "H00300", "000922", "H00922",
+                          "H20269", "H20955", "H00905", "H00852"), fetch_csindex
     ),
     "eastmoney": Source(
         ("cn2y", "cn10y", "us10y"), ("treasury_yields",), fetch_eastmoney
@@ -568,6 +569,8 @@ def _register(module: str, label: str) -> None:
 _register("macro_cnhk", "China/HK")
 _register("macro_intl", "euro area / Japan / UK")
 _register("shfe", "SHFE weekly futures and warehouse reports")
+_register("us_etf", "State Street ETF histories")
+_register("flow_sources", "cash, cross-border securities, custody and futures")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -642,9 +645,11 @@ def store(
     frame: pd.DataFrame,
     fetched_at: datetime,
     batch: str | None = None,
+    *,
+    columns: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Validate and store one fetch; write a new vintage only if its content changed."""
-    frame = validate(frame, SOURCES[source].columns)
+    """Also accept an explicit schema for sources fetched in a batch outside run()."""
+    frame = validate(frame, SOURCES[source].columns if columns is None else columns)
     directory = root / source / series
     directory.mkdir(parents=True, exist_ok=True)
     sha = content_hash(frame)

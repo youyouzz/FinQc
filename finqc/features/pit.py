@@ -749,6 +749,7 @@ def released_frame(
     days = published(index, release)
     result = frame[days <= pd.Timestamp(cutoff.date())].sort_index()
     result.attrs["vintage"] = versions[-1][1].name
+    result.attrs["fetched_at"] = versions[-1][0].isoformat()
     return result
 
 

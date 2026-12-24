@@ -6,7 +6,7 @@ from collections import defaultdict
 
 import pytest
 
-from finqc.features import china_macro, monitor, pit
+from finqc.features import china_macro, macro_watch, market_flows, monitor, pit
 from finqc.features import macro_inputs as mi
 from finqc.features import macro_position_cnhk as cnhk
 from finqc.features import macro_position_intl as intl
@@ -23,6 +23,11 @@ def _uses() -> dict[str, list[tuple[str, pit.Release]]]:
     uses: dict[str, list[tuple[str, pit.Release]]] = defaultdict(list)
     for s in MONITOR:
         uses[s.key].append((f"monitor:{s.label}", s.release))
+    for key, spec in macro_watch.MARKETS.items():
+        for raw in spec.inputs:
+            uses[raw.key].append((f"weekly:{key}", raw.release))
+    for label, raw in market_flows.CHANNELS.items():
+        uses[raw.key].append((f"flows:{label}", raw.release))
     for i in INPUTS:
         uses[f"{i.source}/{i.series}/{i.column}"].append((f"map:{i.key}", i.release))
     for feed, field, raw, _ in china_macro.PAIRS:
@@ -68,8 +73,10 @@ def test_map_inputs_take_the_revision_rule_from_the_catalog() -> None:
     assert fixed == {
         "FED_TARGET_UPPER", "FED_TARGET_LOWER", "FED_TARGET", "FED_FUNDS_M", "SOFR",
         "UST3M", "UST2", "UST10", "TIPS10", "USDJPY", "BRENT", "WB_GOLD", "CNY_FIXING",
+        "USDCNY", "EURUSD", "GBPUSD", "CGB2", "CGB10", "UST10_MATCHED",
+        "SOUTHBOUND", "CN_MARGIN", "HIBOR_1M", "ECB_DFR", "JP_CALL", "UK_BANK_RATE",
     }
-    assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@2"
+    assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@4"
 
 
 def test_pink_sheet_columns_share_one_release() -> None:
@@ -113,4 +120,4 @@ def test_display_units_that_switch_monitor_logic_are_unchanged() -> None:
     # "倍" turns on the valuation percentile in macro_panel.
     assert {s.code for s in MONITOR if s.unit == "倍"} == {"csi300_pe_ttm", "ie_data"}
     assert {s.unit for s in monitor.MONTHLY if s.yoy} == {"%"}
-    assert monitor.VERSION == "monitor@3"
+    assert monitor.VERSION == "monitor@4"

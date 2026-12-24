@@ -13,8 +13,9 @@ varies): official PMI on the month's last day (1); CPI / PPI around the 9th–10
 the Spring Festival (15); M1 / M2 / TSF between the 10th and 15th, not on a fixed day (20);
 quarterly GDP within three weeks (25); Tushare index valuation, margin balances and Eastmoney
 yields the next day (1); HKMA HIBOR fixings, aggregate balance and closing rates, SAFE's central
-parity and southbound flows the same day (0); H.10 dollar rates weekly (7); SOFR and bills next
-day (1). Local A-share and HK aggregates are known at each session's close.
+parity the same day and southbound flows that evening, after the close (0); H.10 dollar rates
+weekly (7); SOFR and bills next day (1). Local A-share and HK aggregates are known at each
+session's close.
 
 Not built because the only source is AKShare (not a FinQc dependency): HSI dividend yield
 (legulegu), Caixin PMI (Jin10), AH premium (Sina, history from 2026-07 only), LPR / benchmark
@@ -54,6 +55,8 @@ D0, D1 = R("D", 0), R("D", 1)
 
 PEG_BAND_START = "2005-05-18"  # two-sided 7.75-7.85 Convertibility Undertakings in force
 SOFR_START = "2018-04-03"  # first SOFR fixing; earlier USD short rate: 1-month bill
+# Southbound trades on every day both markets open; before, it also closed ahead of holidays.
+SOUTHBOUND_CALENDAR_START = "2023-04-24"
 
 
 def _in(
@@ -86,14 +89,14 @@ INPUTS: tuple[Input, ...] = (
     # China markets
     Input.of("cn_csi300_pe", mi.CSI300_PE, "B",
              "CSI 300 PE TTM (Tushare index_dailybasic, 2005-04+)"),
-    _in("cn_margin", "tushare", "margin_rzye", D1, "A", "SSE + SZSE financing balance, CNY"),
-    _in("cn_cgb10", "eastmoney", "treasury_yields", D1, "A", column="cn10y"),
-    _in("cn_ust10", "eastmoney", "treasury_yields", D1, "A", column="us10y"),
+    Input.of("cn_margin", mi.CN_MARGIN, "A", "SSE + SZSE financing balance, CNY"),
+    Input.of("cn_cgb10", mi.CGB10, "A"),
+    Input.of("cn_ust10", mi.UST10_MATCHED, "A"),
     Input.of("cn_fixing", mi.CNY_FIXING, "A", "USD/CNY central parity (SAFE)"),
     Input.of("cnhk_usd_broad", mi.USD_BROAD, "B",
              "H.10 broad dollar, weekly; revised with trade weights", max_age=17),
     # Hong Kong
-    _in("hk_hibor1m", "hkma", "hibor_1m", D0, "A", "HKMA 1-month HIBOR fixing"),
+    Input.of("hk_hibor1m", mi.HIBOR_1M, "A", "HKMA 1-month HIBOR fixing"),
     _in("hk_aggbal", "hkma", "aggregate_balance", D0, "A", "closing aggregate balance, HKD m"),
     _in("hk_usdhkd", "hkma", "usdhkd", D0, "A", "HKMA closing rate, posted a few days late",
         max_age=14),
@@ -102,8 +105,8 @@ INPUTS: tuple[Input, ...] = (
         history_only=True),
     Input.of("hk_bill3m", mi.UST3M, "A", "fallback when DGS1MO is not stored",
              history_only=True),
-    _in("hk_southbound", "eastmoney_hsgt", "southbound_net", D0, "A",
-        "Connect southbound net buying, CNY m"),
+    Input.of("hk_southbound", mi.SOUTHBOUND, "A",
+        "Connect southbound net buying, HKD m throughout"),
 )
 
 
@@ -245,9 +248,13 @@ def _cn_margin(ctx: Context) -> Known:
 
 
 def _southbound(ctx: Context) -> Known:
-    flow20 = ctx.known(ctx.obs("hk_southbound").rolling(20, "sum"))
-    # CNY million over HKD market value: the currency gap (HKD/CNY ~1.1) is left in.
-    return flow20 * 1e8 / ctx.known("hk_mcap")
+    # HKD million over HKD market value. A day both markets traded without a stored flow leaves
+    # the sums over it empty instead of stretching the window to an older day.
+    flow = ctx.obs("hk_southbound")
+    both = ctx.obs("hk_mcap").values.index.intersection(ctx.obs("cn_circ_mv").values.index)
+    due = both[(both >= SOUTHBOUND_CALENDAR_START) & (both <= flow.values.index[-1])]
+    flow20 = flow.map(lambda s: s.reindex(s.index.union(due)).rolling(20).sum())
+    return ctx.known(flow20) * 1e8 / ctx.known("hk_mcap")
 
 
 def _hibor_usd(ctx: Context) -> Known:
@@ -365,10 +372,11 @@ FACTORS: tuple[Factor, ...] = (
       decimals=1,
       note="Local IndexOne HK data (2010+): top 200 by market value at the previous month "
            "end, adjusted closes. Moves with the HSI 200-day deviation (0.92), kept instead."),
-    F("mp_hk_mkt_southbound", "1", "hk_mkt", "南向 20 日净买入 / 港股市值", "%",
-      ("hk_southbound", "hk_mcap"), _southbound, decimals=3,
-      note="Eastmoney Connect southbound net buying (2014-11+) over local HK market value; "
-           "existing id hk_southbound@1. CNY over HKD, currency gap not removed."),
+    F("mp_hk_mkt_southbound", "2", "hk_mkt", "南向 20 日净买入 / 港股市值", "%",
+      ("hk_southbound", "hk_mcap", "cn_circ_mv"), _southbound, decimals=3,
+      note="Eastmoney Connect southbound net buying (2014-11+) over local HK market value, both "
+           "HKD; existing id hk_southbound@1. @2 corrects the unit label (values unchanged) and "
+           "leaves 20-day sums over a missing trading day empty."),
     F("mp_hk_mkt_turnover", "1", "hk_mkt", "港股换手率（20 日均）", "%",
       ("hk_turnover",), _mean20_pct("hk_turnover"), decimals=3,
       note="Volume × close over market value of tradable HK securities (local IndexOne, "

@@ -1,4 +1,4 @@
-"""Forward-only observation panels for long-horizon research (monitor@3).
+"""Forward-only observation panels for long-horizon research (monitor@4).
 
 Series shared with other panels come from `finqc.features.macro_inputs`.
 """
@@ -14,15 +14,15 @@ from typing import Any
 
 import pandas as pd
 
+from finqc.features import instruments, pit
 from finqc.features import macro_inputs as mi
-from finqc.features import pit
 from finqc.features.basic_stats import (
     midrank_percentile,
     percent_change,
     relative_change,
 )
 
-VERSION = "monitor@3"
+VERSION = "monitor@4"
 R = pit.Release
 DAY = mi.D1
 H10 = mi.H10
@@ -57,9 +57,9 @@ class Series:
         )
 
 
-CNY = Series("美元兑人民币", "DEXCHUS", H10, "CNY/USD")
+CNY = Series.of(mi.USDCNY, "美元兑人民币")
 HKD = Series("美元兑港元", "DEXHKUS", H10, "HKD/USD")
-CREDIT = Series("美高收益债利差", "BAMLH0A0HYM2", DAY)
+CREDIT = Series.of(mi.HY_OAS, "美高收益债利差")
 BILL = Series.of(mi.UST3M, "美债 3 月")
 PINK_SHEET = tuple(
     Series.of(mi.pink_sheet(column, "美元/" + unit), label)
@@ -100,7 +100,7 @@ MONTHLY = (
     Series.of(mi.US_PAYROLLS, "美国非农就业同比", yoy=True),
     Series("美国实际可支配收入同比", "DSPIC96", R("M", 31), yoy=True),
     Series("美国实际消费同比", "PCEC96", R("M", 31), yoy=True),
-    Series("美国 M2 同比", "M2SL", R("M", 30), yoy=True),
+    Series.of(mi.US_M2, "美国 M2 同比", yoy=True),
     Series("非农企业劳动份额", "PRS85006173", QUARTER, "2017=100"),
     Series("非农企业每小时产出同比", "OPHNFB", QUARTER, yoy=True),
     Series("美国全职实际周薪中位数同比", "LES1252881600Q", R("Q", 35), yoy=True),
@@ -109,9 +109,9 @@ MONTHLY = (
     Series("美国 M2 流通速度", "M2V", QUARTER, "次/年"),
     Series("美国家庭还本付息/可支配收入", "TDSP", R("Q", 80)),
     Series("美国银行信用卡贷款逾期率", "DRCCLACBS", QUARTER),
-    Series("联邦债务/GDP", "GFDEGDQ188S", QUARTER),
-    Series("美国政府净贷出（负为净借入）", "AD01RC1Q027SBEA", QUARTER, "十亿美元/年"),
-    Series("美国联邦利息支出", "A091RC1Q027SBEA", QUARTER, "十亿美元/年"),
+    Series.of(mi.US_DEBT_GDP, "联邦债务/GDP"),
+    Series.of(mi.US_NET_LENDING, "美国政府净贷出（负为净借入）"),
+    Series.of(mi.US_INTEREST, "美国联邦利息支出"),
     Series.of(mi.CN_CPI, "中国 CPI 同比"),
     Series.of(mi.CN_PPI, "中国 PPI 同比"),
     Series.of(mi.CN_PMI, "中国制造业 PMI"),
@@ -145,6 +145,11 @@ def percentile(values: pd.Series, minimum: int) -> float | None:
     return midrank_percentile(history.to_numpy(), float(values.iloc[-1]))
 
 
+def max_age(rule: pit.Release) -> int:
+    """Publication lag plus the normal interval to the next observation and a buffer."""
+    return rule.lag_days + {"D": 10, "W": 14, "M": 45, "Q": 110}[rule.period]
+
+
 def macro_panel(specs: Iterable[Series], when: datetime, root: Path) -> dict[str, dict]:
     result = {}
     pink_sheet = None
@@ -171,8 +176,7 @@ def macro_panel(specs: Iterable[Series], when: datetime, root: Path) -> dict[str
             stale=pit.stale_on(
                 day.date(),
                 when.date(),
-                spec.release.lag_days
-                + {"D": 10, "M": 45, "Q": 110}[spec.release.period],
+                max_age(spec.release),
                 spec.release.period,
             ),
         )
@@ -249,7 +253,13 @@ def company(history: pd.DataFrame, quote: pd.Series, currency: str) -> dict:
     return out
 
 
-def prices_panel(groups: dict[str, dict[str, str]], when: datetime, root: Path) -> dict:
+def prices_panel(
+    groups: dict[str, dict[str, str]],
+    when: datetime,
+    root: Path,
+    *,
+    financials: bool = True,
+) -> dict:
     """One row per symbol, queried once. `group` is the first group listing the symbol and
     its name comes from there; `groups` lists every group in order (see `instruments`)."""
     rows: dict[str, dict[str, Any]] = {}
@@ -258,6 +268,7 @@ def prices_panel(groups: dict[str, dict[str, str]], when: datetime, root: Path) 
             row = rows.setdefault(s, {"name": name, "group": group, "groups": []})
             if group not in row["groups"]:
                 row["groups"].append(group)
+    funds = instruments.fund_symbols()
     for market, ends, currency in (
         ("us", (".US",), "USD"),
         ("hk", (".HK",), "HKD"),
@@ -271,14 +282,19 @@ def prices_panel(groups: dict[str, dict[str, str]], when: datetime, root: Path) 
         except FileNotFoundError:
             continue
         statements = None
-        if market != "cn" and not prices.empty:
+        if financials and market != "cn" and not prices.empty and set(symbols) - funds:
+            ids = prices.loc[~prices.symbol.isin(funds), "source_id"].unique().tolist()
             try:
-                statements = pit.fundamentals(
-                    market,
-                    vintage=when,
-                    root=root,
-                    source_ids=prices.source_id.unique().tolist(),
-                    availability=pit.CONSERVATIVE,
+                statements = (
+                    pit.fundamentals(
+                        market,
+                        vintage=when,
+                        root=root,
+                        source_ids=ids,
+                        availability=pit.CONSERVATIVE,
+                    )
+                    if ids
+                    else None
                 )
             except FileNotFoundError:
                 pass
@@ -297,8 +313,12 @@ def prices_panel(groups: dict[str, dict[str, str]], when: datetime, root: Path) 
             )
             if market != "cn":
                 row["source_id"] = str(q.source_id)
-            if len(adj) > 5:
-                row["week"] = float(q.adjusted / adj.iloc[-6] - 1)
+            for days, key in ((5, "week"), (20, "twenty")):
+                if len(adj) > days:
+                    row[key] = float(q.adjusted / adj.iloc[-days - 1] - 1)
+                    row[key + "_start"] = str(frame.session.iloc[-days - 1].date())
+            if symbol in funds:
+                continue
             if market == "cn":
                 row.update(
                     pe=float(q.pe) if q.pe > 0 else None, rank=percentile(frame.pe, 488)

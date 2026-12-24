@@ -1,4 +1,4 @@
-"""Raw macro series shared by several panels (macro_inputs@2).
+"""Raw macro series shared by several panels (macro_inputs@4).
 
 One definition per stored column: `data/macro/<source>/<series>/` column `column`, its
 publication rule, the unit of the stored value and whether the source revises published values.
@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 from finqc.features import pit
 
-VERSION = "macro_inputs@2"
+VERSION = "macro_inputs@4"
 R = pit.Release
 D0 = R("D", 0)
 D1 = R("D", 1)  # daily market series posted the next morning
@@ -70,6 +70,12 @@ UST2 = fred("DGS2", D1, revised=False)
 UST10 = fred("DGS10", D1, revised=False)
 TIPS10 = fred("DFII10", D1, revised=False)
 
+HY_OAS = fred("BAMLH0A0HYM2", D1)
+US_M2 = fred("M2SL", R("M", 30), "十亿美元")
+US_DEBT_GDP = fred("GFDEGDQ188S", R("Q", 60))
+US_NET_LENDING = fred("AD01RC1Q027SBEA", R("Q", 60), "十亿美元/年")
+US_INTEREST = fred("A091RC1Q027SBEA", R("Q", 60), "十亿美元/年")
+
 # --- US prices and labour
 US_CPI = fred("CPIAUCSL", R("M", 15), "1982-84=100")
 US_CORE_CPI = fred("CPILFESL", R("M", 15), "1982-84=100")
@@ -77,6 +83,9 @@ US_PAYROLLS = fred("PAYEMS", R("M", 7), "千人")
 
 # --- dollar, commodities, US valuation
 USD_BROAD = fred("DTWEXBGS", H10, "2006-01=100")  # trade weights revised
+USDCNY = fred("DEXCHUS", H10, "CNY/USD", revised=False)
+EURUSD = fred("DEXUSEU", H10, "USD/EUR", revised=False)
+GBPUSD = fred("DEXUSUK", H10, "USD/GBP", revised=False)
 USDJPY = fred("DEXJPUS", H10, "JPY/USD", revised=False)
 BRENT = fred("DCOILBRENTEU", R("D", 8), "美元/桶", revised=False)  # EIA spot, released weekly
 WB_GOLD = pink_sheet("gold", "美元/金衡盎司", revised=False)
@@ -93,7 +102,18 @@ CN_GDP_YTD = tushare("gdp_cum", R("Q", 25), "亿元")
 CSI300_PE = tushare("csi300_pe_ttm", D1, "倍")
 CNY_FIXING = Raw("safe", "cny_fixing", D0, unit="CNY/USD", revised=False)
 
+CN_MARGIN = Raw("tushare", "margin_rzye", D1, unit="元", revised=False)
+SOUTHBOUND = Raw("eastmoney_hsgt", "southbound_net", D0, unit="百万港元", revised=False)
+
+CGB2 = Raw("eastmoney", "treasury_yields", D1, "cn2y", "%", revised=False)
+CGB10 = Raw("eastmoney", "treasury_yields", D1, "cn10y", "%", revised=False)
+UST10_MATCHED = Raw("eastmoney", "treasury_yields", D1, "us10y", "%", revised=False)
+HIBOR_1M = Raw("hkma", "hibor_1m", D0, unit="%", revised=False)
+
 # --- euro area, Japan, United Kingdom
+ECB_DFR = fred("ECBDFR", D1, revised=False)
+JP_CALL = Raw("boj", "call_rate", R("D", 2), unit="%", revised=False)
+UK_BANK_RATE = Raw("boe", "rates", R("D", 3), "bank_rate", "%", revised=False)
 EA_HICP = Raw("eurostat", "hicp_ea", R("M", 8), unit="%")
 EA_UNEMP = Raw("eurostat", "unemp_ea", R("M", 35), unit="%")
 JP_CPI = Raw("statjp", "cpi", R("M", 25), "all", "%")

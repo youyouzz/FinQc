@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime
 
+from finqc.research import macro_watch
 from finqc.research.archive import LOCAL
 
-VERSION = "instrument-reviews@2"
+VERSION = "instrument-reviews@4"
 CADENCES = {"weekly": "周度", "monthly": "月度", "quarterly": "季度"}
 
 
@@ -96,7 +97,28 @@ def agenda(
     }
     routine: dict[str, list[str]] = defaultdict(list)
     alerts: dict[str, list[str]] = defaultdict(list)
+    groups = s.get("market_flows", {}).get("groups", {})
+    prior_groups = old.get("market_flows", {}).get("groups", {})
+    # Benchmarks carry the weekly review once, irrespective of the number of wrappers.
+    for key, group in groups.items():
+        if "expected" not in group:
+            continue
+        bid = f"benchmark:{key}"
+        if full or run["weekly"] or key not in prior_groups:
+            routine["基金基准"].append(bid)
+        quote = group["quote"]
+        prior = prior_groups.get(key, {}).get("quote", {})
+        if (
+            quote.get("day", "") > prior.get("day", "")
+            and abs(quote.get("week", 0)) >= 0.05
+            and not quote.get("refresh_failed")
+        ):
+            alerts[bid].append(
+                f"基准近五日 {quote['week']:+.1%}，核对成分、跟踪偏差与申赎"
+            )
     for iid, item in active.items():
+        if item.get("benchmark") in groups:
+            continue
         cadence = item["cadence"]
         prior = old.get("instruments", {}).get(iid)
         if not prior or prior.get("retired"):
@@ -113,6 +135,11 @@ def agenda(
                             f"{item['name']}发生变化，核对成本与售价敞口"
                         )
 
+    watch = s.get("macro_watch", {})
+    if watch and (full or run["weekly"] or not old.get("macro_watch")):
+        routine["宏观专题"].extend(
+            dict.fromkeys(r["topic"] for r in watch["rows"].values())
+        )
     objects = catalog if catalog is not None else registry
     research = s.get("research", {})
     issued = {
@@ -150,10 +177,29 @@ def agenda(
             and not obj.get("retired")
             and e["id"] not in cited
             and links.intersection(e["subjects"])
+            and not macro_watch.already_seen(e, old.get("macro_watch", {}), links)
             and (
                 not note.get("created_at")
                 or issued[e["ref"]] > datetime.fromisoformat(note["created_at"])
             )
+        ]
+        # Watching a field does not subscribe the question to every sibling in its topic.
+        monitored = {sid, *note.get("watch", [])}
+        if not sid.startswith("topic:"):
+            monitored.update(link for link in links if not link.startswith("topic:"))
+        updates = (
+            macro_watch.matching(watch, monitored, triggers, note.get("created_at"))
+            if obj and not obj.get("retired")
+            else []
+        )
+        for target in note.get("watch", []):
+            if benchmark := objects.get(target, {}).get("benchmark"):
+                monitored.add(f"benchmark:{benchmark}")
+        flows = s.get("market_flows", {})
+        flow_updates = [
+            key
+            for key in flows.get("changes", {})
+            if obj and not obj.get("retired") and f"benchmark:{key}" in monitored
         ]
         pending.append(
             {
@@ -175,6 +221,8 @@ def agenda(
                 "due": bool(due and date.fromisoformat(due) <= day),
                 "active": bool(obj and not obj.get("retired")),
                 "triggers": triggers,
+                "macro_updates": updates,
+                "flow_updates": flow_updates,
                 "watch": note.get("watch", []),
                 "citations": note.get("citations", []),
                 "identity_changed": bool(previous and current and previous != current),
@@ -186,7 +234,7 @@ def agenda(
     pending.sort(
         key=lambda n: (
             not n["due"],
-            not n["triggers"],
+            not (n["triggers"] or n["macro_updates"] or n["flow_updates"]),
             n["next_review"] or "9999-12-31",
             n["id"],
         )

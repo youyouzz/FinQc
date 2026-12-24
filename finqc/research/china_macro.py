@@ -150,6 +150,16 @@ def calculate_fx(args, data):
     }
 
 
+def refresh_due(root: Path) -> list[str]:
+    """Refresh all due releases once, without publishing a report or forecast."""
+    try:
+        with storage.lock(root):
+            result = refresh(root, FEEDS, datetime.now(LOCAL), clock=lambda: datetime.now(LOCAL))
+    except (OSError, ValueError):
+        return ["cn_official"]
+    return [f"cn_official/{feed}" for feed in sorted(result["errors"])]
+
+
 def refresh(
     root: Path, feeds: dict, now: datetime, *, force=False, retry=False, clock=None
 ) -> dict:

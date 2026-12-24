@@ -19,6 +19,7 @@
 | 官方指标 | [公报定义](../finqc/ingest/china/)及取数、校验和按时点读取 | 生成 `cn:<feed>.<field>`，按模块关联到 `topic:cn_<module>` |
 | 宏观因子 | 对应地区的 `finqc/features/macro_position_*.py` | 使用 `factor:<id>` 跟踪，原报告保留计算版本 `id@version` |
 | 多处共用的原始列 | [macro_inputs.py](../finqc/features/macro_inputs.py) | 按来源、序列、列名关联。某列已有商品 id 时沿用该 id |
+| 每期宏观跟踪 | [指标、派生计算与专题](../finqc/features/macro_watch.py)和[复核及摘要](../finqc/research/macro_watch.py) | 公报用 `FIELDS`，同份公报派生项用 `CALCULATIONS`，市场序列用 `MARKETS`。专题包含 `topic:global_rates` 和 `topic:us_fiscal`，周报重点列在 `HEADLINES` |
 | 本机专题、行业或额外关系 | 本机观察池的可选 `research` 字段 | 用 `topic:`、`industry:` 和直接关联表达研究范围 |
 
 [subjects.py](../finqc/features/subjects.py) 从这些定义生成目录。进入目录不会增加下载或例行检查。希望每期获取行情的证券仍需按标的手册登记。添加本机行业时，只把下面的字段合并到 `data/private/research/universe.private.json`，保留现有 `as_of` 和分组。示例只用公开信息。
@@ -68,7 +69,7 @@ JSON
 
 1. `append` 仅读取和校验。正式登记时用相同输入运行 `append --write`，保存正式返回的 `id`。用 `report_ref` 时对象必须出现在报告中，`watch` 只接受公开对象。本机专题或行业以最新研究目录名 `snapshot` 开题，使用该期的对象清单。两种入口二选一。
 2. 新一期快照的 `research.reports` 固定证据版本，`research.events` 列新增变化。公报按来源和版本识别补录或修订。宏观位置保留符合条件的极端项和已开启的警报。事后数据、C 级、过期和缺失读数不触发。相同事件持续出现时不重复提醒。
-3. 在 `tracking.pending` 看 `original`、`citations` 和 `triggers`。按问题本身、直接关系和显式 `watch` 匹配新证据。提醒只安排核查，论点与结案状态须另行判断。文字形式的 `next_event` 仍需人工查证。
+3. 在 `tracking.pending` 看 `original`、`citations` 和公开报告的 `triggers`。本地数据变化另列在 `macro_updates`，按键查 `macro_watch.rows`，同一公报版本已触发公开提醒时合并。只跟踪企业所得税用 `cn:mof_fiscal.corporate_tax`，需要整个税收专题用 `topic:cn_tax`，也可通过 `watch` 关注利率等其他专题。提醒只安排核查，论点与结案状态须另行判断。文字形式的 `next_event` 仍需人工查证。
 4. 用 `.venv/bin/python -m finqc.research.tracking history --subject cn:mof_fiscal.fiscal_revenue` 查原判断。跟进时沿用 `subject_id`，以最新研究目录名作 `snapshot`，用 `follows` 指向该问题最新记录。可用 `references` 数组附上该快照截止时可见的公开报告引用，填写 `thesis`、`actual`、`deviation` 和 [状态](long-term-research.md#追加和复盘)。旧版 `instrument_id` 及原记录仍可用。
 
 追踪记录独占追加在本机研究区。以公开报告开题时文件在研究区根目录，以快照登记时在对应期次目录。不要写入账户、持仓或交易资料。

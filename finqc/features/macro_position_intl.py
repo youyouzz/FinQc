@@ -72,7 +72,6 @@ from finqc.features.macro_position import (
 
 R = pit.Release
 D1 = R("D", 1)
-H10 = mi.H10  # H.10 dollar rates, released weekly
 
 
 def _in(
@@ -92,7 +91,7 @@ def _in(
 
 INPUTS: tuple[Input, ...] = (
     # --- euro area
-    _in("ea_dfr", "fred", "ECBDFR", D1, "A", "ECB deposit facility rate (1999+)"),
+    Input.of("ea_dfr", mi.ECB_DFR, "A", "ECB deposit facility rate (1999+)"),
     _in("ea_bund2", "bundesbank", "bund", D1, "A", "Bundesbank Svensson 2Y (1997-08+)",
         column="y2"),
     _in("ea_bund10", "bundesbank", "bund", D1, "A", "Bundesbank Svensson 10Y (1997-08+)",
@@ -106,9 +105,9 @@ INPUTS: tuple[Input, ...] = (
         "HICP excl. energy, food, alcohol and tobacco y/y (2000-12+)"),
     Input.of("ea_unemp", mi.EA_UNEMP, "B", "unemployment rate, SA (2000+)"),
     _in("ea_assets", "fred", "ECBASSETSW", R("W", 6), "A", "Eurosystem total assets, weekly"),
-    _in("ea_eurusd", "fred", "DEXUSEU", H10, "A", "USD per EUR, H.10", max_age=17),
+    Input.of("ea_eurusd", mi.EURUSD, "A", "USD per EUR, H.10", max_age=17),
     # --- Japan
-    _in("jp_call", "boj", "call_rate", R("D", 2), "A",
+    Input.of("jp_call", mi.JP_CALL, "A",
         "uncollateralised overnight call rate, daily average (1998+)"),
     _in("jp_call_m", "fred", "IRSTCI01JPM156N", R("M", 40), "A",
         "OECD Japan call rate, monthly (1985-07+): history before the BoJ daily series",
@@ -128,7 +127,7 @@ INPUTS: tuple[Input, ...] = (
     _in("jp_assets", "fred", "JPNASSETS", R("M", 10), "A", "BoJ total assets, 100m yen (1998-04+)"),
     Input.of("jp_usdjpy", mi.USDJPY, "A", "JPY per USD, H.10", max_age=17),
     # --- United Kingdom
-    _in("uk_bank_rate", "boe", "rates", R("D", 3), "A", "Bank Rate (1975+)", column="bank_rate"),
+    Input.of("uk_bank_rate", mi.UK_BANK_RATE, "A", "Bank Rate (1975+)"),
     _in("uk_gilt5", "boe", "rates", R("D", 3), "A", "BoE nominal 5Y spot (1982+)", column="y5"),
     _in("uk_gilt10", "boe", "rates", R("D", 3), "A", "BoE nominal 10Y spot (1982+)",
         column="y10"),
@@ -140,7 +139,7 @@ INPUTS: tuple[Input, ...] = (
     Input.of("uk_unemp", mi.UK_UNEMP, "B",
              "unemployment rate 16+, SA, three months to the month; LFS published late",
              max_age=115),
-    _in("uk_gbpusd", "fred", "DEXUSUK", H10, "A", "USD per GBP, H.10", max_age=17),
+    Input.of("uk_gbpusd", mi.GBPUSD, "A", "USD per GBP, H.10", max_age=17),
     # --- United States, for the cross-country rows (same FRED series as the US region,
     #     separate keys so both regions can run together)
     Input.of("xc_tar_u", mi.FED_TARGET_UPPER, "A"),

@@ -49,7 +49,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from finqc.features import macro_inputs, pit
+from finqc.features import instruments, macro_inputs, pit
+from finqc.features import macro_watch as watch_inputs
 from finqc.features.macro_position import (
     NOT_YET,
     Context,
@@ -63,12 +64,19 @@ from finqc.features.macro_position import (
     check_state,
     read_factor,
 )
-from finqc.research import evidence, report_index
+from finqc.research import (
+    china_macro,
+    evidence,
+    macro_watch,
+    market_flows,
+    report_index,
+)
 from finqc.research.archive import LOCAL
 
 #: @2 (2026-12-10): the US `pol` block is a checklist panel, no longer a pillar; panels leave out
 #: non-headline factors as the extremes list does; intl region.
-VERSION = "macro_position_report@2"
+#: @3: optional separately versioned flow appendix. It has no vote.
+VERSION = "macro_position_report@3"
 #: Region -> module holding its FACTOR_SET (imported only when the region is asked for).
 REGION_MODULES = {
     "us": "finqc.features.macro_position_us",
@@ -165,6 +173,8 @@ class Report:
     freshness: dict[str, Any]
     sentence: list[str]
     hindsight: set[str] = field(default_factory=set)
+    flows: dict | None = None
+    watch: dict | None = None
 
 
 def pct5(p: float) -> int | None:
@@ -431,6 +441,10 @@ def to_markdown(rep: Report) -> str:
             f"- **{REGION_NAMES.get(c.region, c.region)} · {c.name}**：{len(c.extreme)}/{c.total} 项极端"
             + (f"：{'；'.join(c.extreme)}" if c.extreme else "")
         )
+    if rep.watch:
+        out += ["", macro_watch.render(rep.watch, compact=True, preview=True)]
+    if rep.flows:
+        out += ["", market_flows.render(rep.flows, compact=True)]
     out += ["", "## 所有窗口都极端（A/B 级，E ≥ 40）", ""]
     out += [f"- {e}" for e in rep.extremes] or ["- 无"]
     out += ["", "## 窗口敏感（窗口不同，结论相反）", ""]
@@ -552,6 +566,8 @@ def to_dict(rep: Report) -> dict[str, Any]:
         "hindsight_values": rep.hindsight_values,
         "decompositions": [vars(d) for d in rep.decompositions],
         "freshness": rep.freshness, "readings": readings,
+        **({"market_flows": rep.flows} if rep.flows else {}),
+        **({"macro_watch": rep.watch} if rep.watch else {}),
     })
 
 
@@ -668,10 +684,11 @@ def archive(
             REPORT_JSON: _write_new(tmp / REPORT_JSON, js_text),
         }
         ids, events = evidence.position(data)
+        benchmarks = market_flows.covered_benchmarks(rep.flows) if rep.flows else []
         manifest = report_index.manifest(
-            report_index.POSITION, run_id, scope, rep.asof, created, VERSION, files, ids, events,
+            report_index.POSITION, run_id, scope, rep.asof, created, VERSION, files, ids + benchmarks, events,
             historical=historical,
-            coverage=[f"factor:{key.rsplit('@', 1)[0]}" for key in data["readings"]],
+            coverage=[f"factor:{key.rsplit('@', 1)[0]}" for key in data["readings"]] + benchmarks,
         ) | {
             "asof": rep.asof, "regions": list(normalize_regions(rep.regions)),
             "created_utc": created.isoformat(), "inputs_version": macro_inputs.VERSION,
@@ -723,16 +740,25 @@ def latest(
     return runs[-1] if runs else None
 
 
-def fetch(regions: Sequence[str], root: Path = pit.DATA) -> list[dict[str, Any]]:
+def fetch(regions: Sequence[str], root: Path = pit.DATA, *, flows: bool = False) -> list[dict[str, Any]]:
     """Download the stored inputs of the selected regions (new vintage only on change)."""
     from finqc.ingest import macro
 
     fs = merge([region(r) for r in regions])
-    planned, unknown = macro.plan((i.source, i.series) for i in fs.inputs)
+    pairs = [(i.source, i.series) for i in fs.inputs]
+    if flows:
+        pairs.extend(market_flows.inputs())
+        pairs.extend((r.source, r.series) for r in watch_inputs.INPUTS)
+    planned, unknown = macro.plan(pairs)
     results = macro.run_plan(root / "macro", planned)
+    if flows:
+        from finqc.ingest import etf
+
+        unknown.extend(etf.update_cn(root / "macro", instruments.fund_symbols()))
+        unknown.extend(china_macro.refresh_due(root))
     for key in unknown:
-        source, series = key.split("/", 1)
-        results.append({"ok": False, "source": source, "series": series, "error": "unregistered input"})
+        source, _, series = key.partition("/")
+        results.append({"ok": False, "source": source, "series": series, "error": "input unavailable"})
     return results
 
 
@@ -745,19 +771,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--fetch", action="store_true", help="download inputs first")
     parser.add_argument("--root", type=Path, default=pit.DATA)
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--flows", action="store_true", help="add cross-market flows, outside pillar votes")
     parser.add_argument("--print", action="store_true", help="also print the markdown")
     args = parser.parse_args(argv)
     try:
         regions = list(normalize_regions(args.regions))
     except ValueError as error:
         parser.error(str(error))
+    bad = []
     if args.fetch:
-        results = fetch(regions, args.root)
+        results = fetch(regions, args.root, flows=args.flows)
         bad = [r for r in results if not r["ok"]]
         print(f"fetch: {len(results) - len(bad)} ok, {len(bad)} failed")
         for r in bad:
             print(f"  {r['source']}/{r['series']}: {r['error'][:120]}")
     rep = build(args.asof, regions, args.root)
+    if args.flows:
+        end = datetime.fromisoformat(rep.asof + "T23:59:59.999999").replace(tzinfo=LOCAL)
+        failed = tuple(f"{r['source']}/{r['series']}".rstrip("/") for r in bad)
+        cutoff = min(end, datetime.now(LOCAL))
+        rep.flows = market_flows.build(cutoff, args.root, failed=failed)
+        rep.watch = macro_watch.build(cutoff, args.root, failed=failed)
     out = args.out or (args.root / "reports" / "macro_position")
     run = archive(rep, out, historical=rep.asof != today)
     if args.print:

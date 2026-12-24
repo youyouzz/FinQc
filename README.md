@@ -1,5 +1,8 @@
 # FinQc
 
+[跨市场资金与资产配置复核](docs/market-flows.md) · `.venv/bin/python -m finqc.research.market_flows` 只读公开数据。
+
+
 经济、投资与个人金融研究系统。覆盖中国经济公报、全球宏观位置、长期理财和 A 股、港股、美股量化研究。TradeMaster 负责回测执行。规则与目录说明见 [AGENTS.md](AGENTS.md)。
 
 ## 初始化
@@ -28,6 +31,7 @@ cd .. && git add TradeMaster && git commit -m "Bump TradeMaster"
 |---|---|
 | 调整长期理财研究的目的、执行顺序或运行模式 | [long-term-investment 主入口](skills/long-term-investment/SKILL.md) |
 | 改周报结构、月度问题或季度分析 | [每周报告](skills/long-term-investment/references/weekly.md) · [月度宏观](skills/long-term-investment/references/monthly.md) · [季度企业](skills/long-term-investment/references/quarterly.md) |
+| 只读查看汇率、货币信用、利率与财政税收 | `.venv/bin/python -m finqc.research.macro_watch` · [每期宏观跟踪](docs/long-term-research.md#每期宏观跟踪) |
 | 新增公开标的、行业关系或复核频率 | [标的注册表](finqc/features/instruments.toml) · [本地配置和跟踪示例](docs/long-term-research.md#标的与跨期跟踪) |
 | 维护资产方法、行业研究和企业复核 | [资产](skills/long-term-investment/references/assets/) · [行业](skills/long-term-investment/references/industries/) · [企业模板](skills/long-term-investment/references/company.md) |
 | 调整商品供需和资源股研究 | [大宗商品](skills/long-term-investment/references/assets/commodities.md) · [铝产业链](skills/long-term-investment/references/industries/aluminum.md) |

@@ -359,3 +359,43 @@ def test_first_review_ignores_reprinted_edition_and_labels_backfills(clock):
     )
     assert event["url"] == event["period"] == "2025-01"
     assert event["latest_period"] == "2025-02"
+
+
+@pytest.mark.parametrize("with_report", [False, True])
+def test_weekly_release_updates_without_running_another_skill(clock, with_report):
+    folder = archive.private_dir("research")
+    (folder / "universe.private.json").write_text('{"as_of":"2020-01-01"}')
+    release(clock.stamp)
+    first = long_term.run(False, None)
+    clock.stamp += timedelta(seconds=1)
+    tracking.append(
+        folder,
+        {"subject_id": SUBJECT, "snapshot": first.parent.name, "thesis": "复核收入"},
+        write=True,
+    )
+    clock.stamp += timedelta(seconds=1)
+    release(clock.stamp, 2)
+    if with_report:
+        china(clock.stamp)
+    second = long_term.run(False, None)
+    snap = pit.local_record(second.with_name("snapshot.private.json"), clock.stamp)
+    assert "china_macro" not in snap and not snap["monthly"]
+    assert snap["macro_watch"]["alerts"] == [SUBJECT]
+    assert "宏观跟踪" in second.read_text() and "有新证据" in second.read_text()
+    (item,) = snap["tracking"]["pending"]
+    assert item["macro_updates"] == ([] if with_report else [SUBJECT])
+    assert len(item["triggers"]) == int(with_report)
+    for subject in (SUBJECT, "topic:cn_fiscal"):
+        entries = index.query(ROOT, clock.stamp, subject=subject, include_research=True)
+        assert any(e["skill"] == index.LONG_TERM for e in entries)
+    if not with_report:
+        assert not (ROOT / "reports").exists()
+        # Delayed publication of a report on that exact edition is not a second change.
+        china(clock.stamp)
+    clock.stamp += timedelta(seconds=1)
+    third = long_term.run(False, None)
+    again = pit.local_record(third.with_name("snapshot.private.json"), clock.stamp)
+    assert again["macro_watch"]["alerts"] == []
+    assert not again["tracking"]["pending"][0]["macro_updates"]
+    assert not again["tracking"]["pending"][0]["triggers"]
+    assert not Path("ledger").exists()

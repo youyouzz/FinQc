@@ -10,7 +10,7 @@ Nothing here is hand-copied: every subject below is derived from the module that
 | `factor:<factor id>` | `macro_factor` | the three `macro_position_*.FACTOR_SET`s; `version` kept apart |
 | `raw:<source>.<series>.<column>` | `raw_series` | shared stored columns of `macro_inputs` |
 | `benchmark:<key>` | `benchmark` | `instruments.benchmarks` |
-| `topic:cn_<module>` | `topic` | China release modules (`finqc.ingest.china.MODULES`) |
+| `topic:cn_<module>`, `topic:global_rates`, `topic:us_fiscal` | `topic` | China releases and `macro_watch.TOPICS` |
 | `topic:<name>`, `industry:<name>` | `topic`, `industry` | local additions (`local=`), never in Git |
 
 Links follow the stored column, `<source>/<series>/<column>`: a factor relates to the raw
@@ -39,12 +39,13 @@ from finqc.features import (
     macro_position_cnhk,
     macro_position_intl,
     macro_position_us,
+    macro_watch,
 )
 from finqc.features import macro_inputs as mi
 from finqc.features.macro_position import MarketColumn
 from finqc.ingest.china import FEEDS
 
-VERSION = "subjects@1"
+VERSION = "subjects@2"
 GENERATED_KINDS = ("china_release", "macro_factor", "raw_series", "benchmark", "topic")
 LOCAL_KINDS = ("topic", "industry")
 KINDS = (*instruments.KINDS, *GENERATED_KINDS, "industry")
@@ -200,6 +201,22 @@ def _generated() -> dict[str, dict[str, Any]]:
                 },
             )
             _link(cat, sid, f"topic:cn_{module}")
+    for topic, title in macro_watch.TOPICS.items():
+        if topic not in cat:
+            _add(cat, {"id": topic, "name": title, "kind": "topic"})
+    for market in macro_watch.MARKETS.values():
+        for raw in market.inputs:
+            _link(cat, market.topic, raw_id(raw.source, raw.series, raw.column))
+    for field in macro_watch.FIELDS["pbc_money"]:
+        _link(
+            cat,
+            macro_watch.official_topic("pbc_money", field),
+            china_id("pbc_money", field),
+        )
+    for feed, definitions in macro_watch.CALCULATIONS.items():
+        for _, _, topic, left, right, _ in definitions:
+            for field in (left, right):
+                _link(cat, topic, china_id(feed, field))
     for feed, field, vendor, _ in china_macro.PAIRS:
         sid = china_id(feed, field)
         rid = raw_id(vendor.source, vendor.series, vendor.column)

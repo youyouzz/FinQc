@@ -12,8 +12,12 @@ VERSION = "shfe_weekly@1"
 
 
 def public_groups() -> dict[str, dict[str, str]]:
-    """Public comparator securities by group, from `instruments.toml`."""
-    return instruments.groups_for_prices(instruments.resolve({}))
+    """Only comparators linked to a commodity or future belong here."""
+    registry = instruments.resolve({})
+    return instruments.groups_for_prices({
+        k: v for k, v in registry.items()
+        if any(registry[r]["kind"] in ("commodity", "future") for r in v["related"])
+    })
 
 
 def _producers(benchmark: str) -> dict[str, str]:

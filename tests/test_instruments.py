@@ -28,7 +28,7 @@ UNIVERSE: dict[str, Any] = {
 def test_public_defaults_cover_existing_feeds() -> None:
     registry = instruments.resolve({})
     json.dumps(registry, allow_nan=False)
-    assert instruments.version() == "instruments@1"
+    assert instruments.version() == "instruments@2"
     futures = {k: v for k, v in registry.items() if v["kind"] == "future"}
     assert {v["series"] for v in futures.values()} == {
         f"shfe/weekly/{code}" for code in shfe.PRODUCTS
@@ -44,7 +44,7 @@ def test_public_defaults_cover_existing_feeds() -> None:
     for key, row in goods.items():
         assert (row["name"], row["unit"]) == (pink[key].label, pink[key].unit)
         assert row["symbol"] is None and row["cadence"] == "monthly"
-    peers = {v["symbol"]: v for v in registry.values() if v["kind"] == "security"}
+    peers = {v["symbol"]: v for v in registry.values() if v["industry"] == "电解铝"}
     assert set(peers) == {"002532.SZ", "000933.SZ", "000807.SZ"}
     assert all(
         v["market"] == "cn" and v["industry"] == "电解铝" for v in peers.values()
@@ -80,7 +80,8 @@ def test_local_universe_keeps_names_order_and_adds_every_group() -> None:
     assert peer["tags"] == ["sample_a", "电解铝行业对照"]
     assert peer["industry"] == "电解铝" and peer["origin"] == ["local", "public"]
     groups = instruments.groups_for_prices(registry)
-    assert list(groups) == ["sample_a", "sample_b", "电解铝行业对照"]
+    assert list(groups)[:3] == ["sample_a", "sample_b", "电解铝行业对照"]
+    assert groups["美股宽基"]["SPY.US"].startswith("标普500")
     assert groups["sample_b"] == {"AAA.US": "Sample A", "BBB.HK": "Sample B"}
     assert groups["电解铝行业对照"]["000933.SZ"] == "local name"
     assert len(groups["电解铝行业对照"]) == 3
@@ -173,7 +174,7 @@ def test_with_peers_reads_config_and_keeps_local_groups() -> None:
     assert commodities.ALUMINUM_PEERS == {
         row["symbol"]: row["name"]
         for row in instruments.resolve({}).values()
-        if row["kind"] == "security"
+        if row["industry"] == "电解铝"
     }
     groups = {"电解铝行业对照": {"X.SH": "local"}, "other": {"002532.SZ": "mine"}}
     result = commodities.with_peers(groups)
@@ -217,7 +218,8 @@ def test_prices_panel_queries_each_symbol_once(
     for _, symbols in calls:
         assert len(symbols) == len(set(symbols))
     assert sorted(s for _, symbols in calls for s in symbols) == sorted(rows)
-    assert ("us", ["AAA.US"]) in calls
+    assert [market for market, _ in calls].count("us") == 1
+    assert {"AAA.US", "SPY.US", "BRK-B.US"} <= set(dict(calls)["us"])
     aaa = rows["AAA.US"]
     assert aaa["group"] == "sample_a" and aaa["groups"] == ["sample_a", "sample_b"]
     assert aaa["name"] == "Sample A" and aaa["price"] == 16.0

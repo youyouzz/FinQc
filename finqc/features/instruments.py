@@ -137,7 +137,7 @@ def _layer(entries: Iterable[Any], name: str) -> dict[str, dict[str, Any]]:
 
 
 @cache
-def _config() -> tuple[str, dict[str, str], dict[str, dict[str, Any]]]:
+def _config() -> tuple[str, dict[str, str], dict[str, dict[str, Any]], dict[str, dict]]:
     text = resources.files(__package__).joinpath("instruments.toml").read_text("utf-8")
     data = tomllib.loads(text)
     if data.get("schema") != SCHEMA:
@@ -148,14 +148,53 @@ def _config() -> tuple[str, dict[str, str], dict[str, dict[str, Any]]]:
     benchmarks = data.get("benchmarks", {})
     if not all(isinstance(v, str) for v in benchmarks.values()):
         raise ValueError("benchmark names must be strings")
-    layer = _layer(data.get("instruments", []), "instruments.toml")
+    entries = data.get("instruments", [])
+    funds = data.get("funds", {})
+    for key, group in funds.items():
+        symbols = group["symbols"]
+        markets = {security_market(s) for s in symbols}
+        if key in benchmarks or len(markets) != 1 or None in markets:
+            raise ValueError(f"{key}: each fund benchmark needs its own market")
+        benchmarks[key] = group["name"]
+        for symbol in symbols:
+            entries.append(
+                {
+                    "symbol": symbol,
+                    "name": group["name"] + " " + symbol.split(".")[0],
+                    "tags": [group["tag"]],
+                    "benchmark": key,
+                }
+            )
+        if code := group.get("tr"):
+            if markets != {"cn"} or not re.fullmatch(r"H[0-9]{5}", code):
+                raise ValueError(f"{key}: invalid CSI total-return code")
+            entries.append(
+                {
+                    "id": f"index:{code}",
+                    "name": group["name"] + "全收益",
+                    "kind": "index",
+                    "market": "cn",
+                    "benchmark": key,
+                    "series": f"csindex/{code}/close",
+                }
+            )
+    layer = _layer(entries, "instruments.toml")
     unknown = {e["benchmark"] for e in layer.values()} - set(benchmarks) - {None}
     if unknown:
         raise ValueError(f"unknown benchmarks {sorted(unknown)}")
     for entry in layer.values():
         if entry["kind"] == "security" and not entry["tags"] and not entry["retired"]:
             raise ValueError(f"{entry['id']}: a public security needs a tag")
-    return version, dict(benchmarks), layer
+    return version, dict(benchmarks), layer, funds
+
+
+def fund_groups() -> dict[str, dict]:
+    """Public product coverage only. Never pass local additions to data providers."""
+    return {k: dict(g, symbols=tuple(g["symbols"])) for k, g in _config()[3].items()}
+
+
+def fund_symbols() -> set[str]:
+    return {s for g in fund_groups().values() for s in g["symbols"]}
 
 
 def version() -> str:
@@ -213,7 +252,7 @@ def resolve(universe: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     extra = universe.get("instruments", [])
     if not isinstance(extra, list):
         raise TypeError("universe instruments must be a list")
-    _, _, public = _config()
+    _, _, public, _ = _config()
     for origin, layer in (
         ("universe", _layer(extra, "universe.instruments")),
         ("public", public),
@@ -274,7 +313,7 @@ def benchmarks(registry: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str,
     `members` share the benchmark (e.g. SHFE aluminium and the Pink Sheet aluminium price);
     `linked` are other ids related to any member, such as producers or input commodities.
     """
-    _, names, _ = _config()
+    names = _config()[1]
     out: dict[str, dict[str, Any]] = {}
     for iid, row in registry.items():
         key = row["benchmark"]

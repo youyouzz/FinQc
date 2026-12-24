@@ -102,6 +102,8 @@ def test_shared_columns_link_official_releases_vendor_series_and_factors() -> No
                 target = cat[other]
                 if target["kind"] == "china_release":
                     assert cat[target["compare"]]["series"] in row["inputs"]
+                elif target["kind"] == "security":
+                    assert f"market/{target['market']}/{target['symbol']}" in row["inputs"]
                 else:
                     assert target["series"] in row["inputs"]
 
@@ -128,7 +130,8 @@ def test_local_registry_keeps_aliases_retired_ids_and_links_market_inputs() -> N
     assert subjects.lookup(cat, mi.WB_GOLD.key) == "wb:gold"
     assert subjects.lookup(cat, "nothing.here") is None
     # The public catalog does not quote local symbols.
-    assert "sec:SPY.US" not in subjects.catalog()
+    assert "sec:NEW.US" not in subjects.catalog()
+    assert "sec:SPY.US" in subjects.catalog()["benchmark:sp500"]["related"]
 
 
 def test_local_topics_industries_parents_and_links() -> None:
@@ -232,7 +235,7 @@ def test_id_helpers() -> None:
     assert subjects.china_id("nbs_month", "cpi_yoy") == "cn:nbs_month.cpi_yoy"
     assert subjects.factor_id("mp_pol_ff_mid") == "factor:mp_pol_ff_mid"
     assert subjects.raw_id("fred", "DGS10") == "raw:fred.DGS10.value"
-    assert subjects.VERSION == "subjects@1"
+    assert subjects.VERSION == "subjects@2"
     with pytest.raises(KeyError):
         subjects.china_id("nbs_month", "nope")
     for bad in ("mp_pol_ff_mid@1", "factor:mp_x", "Bad"):

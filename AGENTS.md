@@ -4,8 +4,10 @@ FinQc 统一负责经济与金融研究、投资决策支持和个人财务分�
 
 ## 项目分工
 
-- 中国经济公报、人口结构、财政税收、房地产、货币信用、汇率情景和点预测复盘用 [china-macro](skills/china-macro/SKILL.md)。全球市场位置和历史分位用 [macro-position](skills/macro-position/SKILL.md)。长期配置、购买力、商品与企业估值用 [long-term-investment](skills/long-term-investment/SKILL.md)。
+- 中国经济公报、人口结构、财政税收、房地产、货币信用、汇率情景和点预测复盘用 [china-macro](skills/china-macro/SKILL.md)。全球市场位置、跨市场资金和历史分位用 [macro-position](skills/macro-position/SKILL.md)。长期配置、购买力、宽基风格、商品与企业估值用 [long-term-investment](skills/long-term-investment/SKILL.md)。
 - 金融数据、分析代码、方法与验证记录统一在 FinQc 维护。PersonalAgent 负责生活服务、通用检索和个人笔记管理。FinQc 独立运行，不调用 PersonalAgent 或自动读取个人知识库。私人财务复盘仍由本机隔离程序处理。
+
+基金申赎、市场广度、跨境交易和持仓按[资金面板](docs/market-flows.md)统一计算。基准与产品在 `instruments.toml` 维护。长期研究和宏观位置共用同一份计算，价格与成交额不代表资金净流向。
 
 三个 Skill 共用[研究对象、报告引用和复核规则](docs/shared-research.md)。共用原始列在 `finqc/features/macro_inputs.py` 定义修订和公布规则，统计函数放在 `basic_stats.py`。从 `subjects.catalog` 取得稳定 id，跨报告用 `report_index` 的固定引用。公开报告只发布公开证据，跨期问题只追加到本机研究区。复核提醒不自动修改判断或触发交易。
 

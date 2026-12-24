@@ -353,10 +353,10 @@ def test_us_factor_set_is_consistent() -> None:
     for item in (*fs.checks, *fs.alerts):
         assert item.factor in ids
     # Policy and real rates: members move against each other, so a panel, not a pillar
-    # (macro_position_report@2; notebooks/macro_position_coherence.py).
+    # (macro_position_report@3; notebooks/macro_position_coherence.py).
     assert fs.pillars["pol"].kind == "checklist"
     assert [c for c, p in fs.pillars.items() if p.kind == "pillar"] == ["inf", "gro", "cred", "val"]
-    assert report.VERSION == "macro_position_report@2"
+    assert report.VERSION == "macro_position_report@3"
 
 
 # ---------------------------------------------------------------------------------------------

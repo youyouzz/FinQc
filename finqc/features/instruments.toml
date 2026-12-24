@@ -14,7 +14,7 @@
 # - Do not add equities here without an explicit decision: this file is not a stock pool.
 
 schema = 1
-version = "instruments@1"
+version = "instruments@2"
 
 [benchmarks]
 aluminum = "铝"
@@ -361,3 +361,55 @@ industry = "电解铝"
 tags = ["电解铝行业对照"]
 related = ["shfe:al", "shfe:ao", "wb:aluminum"]
 cadence = "weekly"
+
+
+[[instruments]]
+symbol = "BRK-B.US"
+name = "伯克希尔哈撒韦 B"
+industry = "保险与资本配置"
+tags = ["美股企业"]
+cadence = "quarterly"
+
+# One benchmark per row. First fund is the usual quote proxy. tr is the CSI
+# total-return index. Do not combine distinct benchmarks just because a tag matches.
+[funds]
+sp500 = {name="标普500", tag="美股宽基", symbols=["SPY.US", "VOO.US", "IVV.US", "SPYM.US"]}
+ndx = {name="纳斯达克100", tag="美股宽基", symbols=["QQQ.US", "QQQM.US"]}
+equal = {name="标普500等权", tag="市场广度", symbols=["RSP.US"]}
+russell = {name="罗素2000", tag="市场广度", symbols=["IWM.US"]}
+growth = {name="美国大盘成长", tag="美股风格", symbols=["VUG.US"]}
+value = {name="美国大盘价值", tag="美股风格", symbols=["VTV.US"]}
+dividend = {name="美国股息", tag="美股风格", symbols=["SCHD.US"]}
+lowvol = {name="标普低波", tag="美股风格", symbols=["SPLV.US"]}
+technology = {name="科技", tag="美股行业", symbols=["XLK.US"]}
+financials = {name="金融", tag="美股行业", symbols=["XLF.US"]}
+communications = {name="通信服务", tag="美股行业", symbols=["XLC.US"]}
+discretionary = {name="可选消费", tag="美股行业", symbols=["XLY.US"]}
+staples = {name="必需消费", tag="美股行业", symbols=["XLP.US"]}
+healthcare = {name="医疗保健", tag="美股行业", symbols=["XLV.US"]}
+industrials = {name="工业", tag="美股行业", symbols=["XLI.US"]}
+energy = {name="能源", tag="美股行业", symbols=["XLE.US"]}
+materials = {name="材料", tag="美股行业", symbols=["XLB.US"]}
+utilities = {name="公用事业", tag="美股行业", symbols=["XLU.US"]}
+reits = {name="房地产", tag="美股行业", symbols=["XLRE.US"]}
+cn_div_low = {name="红利低波 H30269", tag="A股风格", tr="H20269", method_change="2026-12-14", symbols=["512890.SH","563020.SH"]}
+cn_div_100 = {name="红利低波100 930955", tag="A股风格", tr="H20955", symbols=["515100.SH","159307.SZ"]}
+cn_div = {name="中证红利", tag="A股风格", tr="H00922", symbols=["515080.SH","515180.SH"]}
+csi300 = {name="沪深300", tag="A股宽基", tr="H00300", symbols=["510300.SH","510310.SH","510330.SH","159919.SZ"]}
+csi500 = {name="中证500", tag="A股宽基", tr="H00905", symbols=["510500.SH"]}
+csi1000 = {name="中证1000", tag="A股宽基", tr="H00852", symbols=["512100.SH"]}
+hsi = {name="恒生指数", tag="港股", symbols=["2800.HK"]}
+hstech = {name="恒生科技", tag="港股", symbols=["3033.HK"]}
+hk_div = {name="恒生高股息", tag="港股", symbols=["3110.HK"]}
+developed = {name="美国以外发达市场", tag="海外区域", symbols=["VEA.US"]}
+europe = {name="欧洲", tag="海外区域", symbols=["VGK.US"]}
+japan = {name="日本", tag="海外区域", symbols=["EWJ.US"]}
+emerging = {name="新兴市场", tag="海外区域", symbols=["VWO.US"]}
+bills = {name="美国国库券1至3月", tag="美元现金", symbols=["BIL.US"]}
+tbills = {name="美国国库券0至3月", tag="美元现金", symbols=["SGOV.US"]}
+ust_mid = {name="美国国债7至10年", tag="主权债", symbols=["IEF.US"]}
+ust_long = {name="美国国债20年以上", tag="主权债", symbols=["TLT.US"]}
+ig = {name="美元投资级公司债", tag="信用债", symbols=["LQD.US"]}
+hy = {name="美元高收益债 iBoxx", tag="信用债", symbols=["HYG.US"]}
+high_yield = {name="美元高收益债 Bloomberg", tag="信用债", symbols=["JNK.US"]}
+bullion = {name="黄金信托", tag="黄金", symbols=["GLD.US"]}

@@ -1,6 +1,6 @@
 ---
 name: long-term-investment
-description: 在 FinQc 中做家庭长期资产配置研究，跟踪现金购买力、债券与股票的风险补偿、大宗商品周期、行业与单个企业估值，并逐期追踪早先论点。用于定时研究、生成周报、只读预览，或研究商品供需如何影响资源股盈利。单纯的宏观位置查询使用 macro-position。
+description: 在 FinQc 中做长期资产配置研究和跨期跟踪。每期复核资金流向、汇率、货币信用、利率、财政税收与地方债，结合现金购买力、股债风险补偿、商品周期、行业及企业估值验证早先论点。用于定时研究、生成周报、只读预览和跟进红利低波、美股宽基、伯克希尔等标的。单纯的宏观位置查询使用 macro-position。
 ---
 
 # 长期理财研究
@@ -10,6 +10,8 @@ description: 在 FinQc 中做家庭长期资产配置研究，跟踪现金购买
 ## 先区分请求
 
 - **讨论或修改 Skill**。只处理指令和用户指定的代码，不启动研究或调整定时任务。
+- **单个标的、风格或行业**。只读运行 `.venv/bin/python -m finqc.research.market_flows`，再按下表选用对应方法。红利低波要区分两个基准，美股宽基区分基金与指数，BRK.B 对应 `BRK-B.US`。按截止时间核对所需公报、财报或产业数据，面板未覆盖的项目说明缺口。直接在对话中回答，不要求已有周报，不建档、不发预测、不登记。
+- **单看宏观跟踪表**。运行 `.venv/bin/python -m finqc.research.macro_watch` 只读本地公开数据。按指定时点查看时加 `--as-of` 和含时区的时间。该表不读个人记录，不能据此判断上期研究发生了哪些变化。
 - **只读预览**。用户只想看上期、试改写法，或只提到本 Skill 而没有要求更新时，执行 `jobs/long_term.sh --preview`。以第一项为本期、第二项为对照，按下文路由选清单。只用返回路径指向的研究材料和对应截止时间，在对话中试写。缺资料就说明缺口，不联网、不写报告、不发预测、不改追踪待办。无存档就停止。
 - **定时研究或明确要求生成新一期**。按下节执行。用户明确要补写已有一期时，沿用原快照和截止时间，跳过取数与预测，追踪待办只按原快照记录。
 
@@ -20,7 +22,7 @@ description: 在 FinQc 中做家庭长期资产配置研究，跟踪现金购买
 1. 先用 `jobs/long_term.sh --preview` 定位最近两期研究，读上期分析中的未决问题。首次建档可以没有上期。若恢复本次中断的任务，已有面板就直接到第 4 步补分析，已有完整分析则直接返回结果。预览检查失败时停止，不绕过权限校验。
 2. 根据当时已公布的利差和事件判断是否需要调整信用事件概率，定义见[运行手册](../../docs/long-term-research.md)。有独立依据且本周尚未发布时，才给下一步命令附加 `--probability` 和 0 到 1 的数值，并在分析中说明理由。未调整时采用程序基准。同周已有预测则沿用。仅由程序记录和结算预测。
 3. 定时运行一次 `jobs/long_term.sh --sync` 并等待完成。若有重任务，等待结束，三地行情已更新时改用 `jobs/long_term.sh --refresh`。用户要求只用本地缓存生成新一期时运行 `jobs/long_term.sh`。这些命令都会写入存档。缺少密钥或上游失败时标明数据缺口，不反复抓取。
-4. 读取本次返回的研究目录中的 `report.private.md` 和 `snapshot.private.json`。用快照的 `created_at` 作为信息截止时刻，按上海时间标注。先读快照的 `tracking` 与 `instruments`，再按下文路由选择清单。商品研究贯穿各期，和当期宏观、企业研究合并交付，避免重复。
+4. 读取本次返回的研究目录中的 `report.private.md` 和 `snapshot.private.json`。用快照的 `created_at` 作为信息截止时刻，按上海时间标注。先读 `tracking`、`macro_watch`、`market_flows` 与 `instruments`，再按下文路由选择清单。每期检查宏观跟踪表和商品，按月深入核对经济机制，按季复核企业。旧快照缺少新字段时明确标注，不用今天的数据补写。
 5. 按[周报清单](references/weekly.md)的交付要求完成分析，先交代追踪待办的进展，再写本期相对上期改变了什么、哪些证据削弱原判断。只有正式生成或补写才归档。
 
 ## 按需查阅
@@ -29,7 +31,9 @@ description: 在 FinQc 中做家庭长期资产配置研究，跟踪现金购买
 
 | 何时读取 | 研究清单 |
 |---|---|
-| 每期和预览 | [周度研究与报告写法](references/weekly.md) |
+| 每期和预览 | [周度研究与报告写法](references/weekly.md) · [资金证据与配置复核](references/allocation/flows.md) |
+| 看宽基、风格与市场广度 | [权益指数](references/indices/equity.md) · [红利低波](references/styles/dividend-low-volatility.md) |
+| 伯克希尔或资本配置案例 | [伯克希尔](references/companies/berkshire.md) |
 | `monthly` 为真或用户点名月度专题 | [月度宏观假设与反证](references/monthly.md) |
 | `quarterly` 为真或用户点名企业专题 | [季度企业与估值研究](references/quarterly.md) |
 | 按标的的实际风险来源选资产方法 | [现金](references/assets/cash.md) · [债券](references/assets/bonds.md) · [股票](references/assets/equities.md) · [大宗商品与资源股](references/assets/commodities.md) · [房地产](references/assets/real-estate.md) |
@@ -52,6 +56,7 @@ description: 在 FinQc 中做家庭长期资产配置研究，跟踪现金购买
 `tracking.routine` 列出本期例行检查的标的，`alerts` 给出触发原因，`pending` 保留未结案问题。优先复核 `due` 为真或有新证据的问题。`next_event` 要查原公告，不能把提醒当成事件已发生。维护方式和字段说明见[运行手册](../../docs/long-term-research.md)，不要自行编造命令或改写快照。
 
 - 从当期快照的 `research.reports`、`research.events` 和各问题的 `triggers` 查新证据。引用固定的 `ref` 和对象 id，说明实际公布期与修订。缺少有效报告时保留缺口，不另行刷新。补写旧期只用原快照。跨专题开题、显式关注 `watch` 和跟进引用 `references` 见[跨专题研究手册](../../docs/shared-research.md)。
+- 按 `tracking.pending[].macro_updates` 的键查 `macro_watch.rows`，引用统计期、来源和基期。即使本周没有独立专题报告，也要复核这些变化。将同一份公报的原值、派生比率和专题引用合并说明。
 - 引用论点时保留它最早出现的期次与原表述，新证据只追加在后面。判断变化时写清是结论、机制还是量级变了，不回头改写当时的判断。
 - 每期对到期或有新证据的待办给出最新事实、支持或反对原论点的依据、状态和下一个可核验的事件或日期。待验证或部分证实用 `open`，已验证用 `confirmed`，被证伪用 `refuted`，前提消失用 `closed`。证据不足时明确仍待验证，不为结案而结案。
 - 原论点被证伪或前提消失时写明原因后关闭，不删除。需要新论点时另立一项，并引用被替代的那一项。

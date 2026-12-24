@@ -93,7 +93,7 @@ def test_regular_calendar_and_new_instrument() -> None:
     assert "shfe:cu" in routine["周度"]
     assert "季度" not in routine and "月度" not in routine
     full = reviews.agenda(s, old, [], NOW, full=True)["routine"]
-    assert full["季度"] == ["sec:SAMPLE.US"] and "wb:copper" in full["月度"]
+    assert set(full["季度"]) == {"sec:SAMPLE.US", "sec:BRK-B.US"} and "wb:copper" in full["月度"]
     s.update(monthly=True, quarterly=True)
     assert reviews.agenda(s, old, [], NOW)["routine"] == full
 
