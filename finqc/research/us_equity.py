@@ -33,7 +33,7 @@ import json
 import math
 import subprocess
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from itertools import pairwise
@@ -168,7 +168,14 @@ def git_commit(path: Path) -> str:
     ).stdout.strip()
 
 
-def main() -> None:
+def composite(args: argparse.Namespace) -> Composite:
+    """The multi-factor model asked for; a weighted model starts from its base."""
+    spec = weighting.WEIGHTED_MODELS.get(args.model)
+    return spec.base if spec else parse_weights(MODELS[args.model], args.weights)
+
+
+def parse_args() -> argparse.Namespace:
+    """The checked options, with the cost `policy` and the `vintage` cutoff parsed."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("snapshot", type=Path)
     parser.add_argument(
@@ -255,154 +262,218 @@ def main() -> None:
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     args = parser.parse_args()
     try:
-        policy = cost_policy(args.slippage_bp)
+        args.policy = cost_policy(args.slippage_bp)
     except ValueError as error:
         parser.error(f"--slippage-bp: {error}")
-    vintage = None
+    args.vintage = None
     if args.fundamentals_vintage is not None:
         try:
-            vintage = parse_vintage(args.fundamentals_vintage)
+            args.vintage = parse_vintage(args.fundamentals_vintage)
         except ValueError:
             parser.error("--fundamentals-vintage must look like 20261130T144616Z")
-
-    def load_fundamentals() -> fundamental_data.FundamentalTable:
-        table = fundamental_data.FundamentalTable(
-            pit.fundamentals(
-                "us",
-                root=args.data_root,
-                availability=args.availability,
-                vintage=vintage,
-            )
-        )
-        if (
-            vintage is not None
-            and table.vintage != f"{args.fundamentals_vintage}.parquet"
-        ):
-            parser.error(
-                f"--fundamentals-vintage {args.fundamentals_vintage}: found {table.vintage}"
-            )
-        return table
-
     if args.weighting != "equal" and args.strategy == "momentum":
         parser.error("--weighting applies to the universe and multi-factor strategies")
     if args.max_weight is not None and (
         args.weighting != "cap" or not 0 < args.max_weight <= 1
     ):
         parser.error("--max-weight needs --weighting cap and must be in (0, 1]")
-
-    overlay: dict[str, Any] | None = None
-    schedule = None
-    if args.overlay:
-        exposure_params = regime.ExposureParams(
-            risk_off=args.risk_off,
-            opportunity_overrides=not args.no_opportunity_override,
-        )
-        exposure = market.us_exposure(root=args.data_root, params=exposure_params)
-        schedule = ExposureSchedule(
-            {d.date(): float(v) for d, v in zip(exposure.index, exposure, strict=True)}
-        )
-        overlay = {
-            "factor": exposure_params.version,
-            "thresholds": regime.DEFAULT_THRESHOLDS.version,
-            "params": {k: str(v) for k, v in exposure_params.__dict__.items()},
-            "invested_share": float(exposure.mean()),
-        }
-    snapshot = Snapshot.open(args.snapshot)
-    rebalance_on = frozenset(
-        monthly_rebalance_sessions(snapshot.sessions, snapshot.next_session)
-    )
-    vol_target = None if args.vol_target is None else VolTarget(target=args.vol_target)
-    risk = {
-        "vol_target": vol_target.__dict__ if vol_target else None,
-        "schedule": args.schedule,
-    }
-    strategy: MonthlySelection
-    params: dict[str, Any]
     if args.strategy == "momentum" and args.universe_skip:
         parser.error("--universe-skip applies to the multi-factor strategy only")
-    spec = weighting.WEIGHTED_MODELS.get(args.model)
     if args.strategy == "universe" and (args.weights or args.model != "price"):
         parser.error("the universe strategy takes neither --model nor --weights")
-    if spec and (args.weights or args.universe_skip or args.strategy != "multifactor"):
+    if args.model in weighting.WEIGHTED_MODELS and (
+        args.weights or args.universe_skip or args.strategy != "multifactor"
+    ):
         parser.error(
             "a weighted model takes neither --weights nor --universe-skip, "
             "and needs the multi-factor strategy"
         )
-    models = None
-    table: fundamental_data.FundamentalTable | None = None
+    if args.vintage is not None and not (
+        args.strategy == "multifactor"
+        and MultiFactorParams(model=composite(args)).fundamental_factors
+    ):
+        parser.error("--fundamentals-vintage needs a run that reads fundamentals")
+    return args
+
+
+def load_fundamentals(args: argparse.Namespace) -> fundamental_data.FundamentalTable:
+    table = fundamental_data.FundamentalTable(
+        pit.fundamentals(
+            "us",
+            root=args.data_root,
+            availability=args.availability,
+            vintage=args.vintage,
+        )
+    )
+    asked = args.fundamentals_vintage
+    if asked is not None and table.vintage != f"{asked}.parquet":
+        raise SystemExit(f"--fundamentals-vintage {asked}: found {table.vintage}")
+    return table
+
+
+def market_exposure(
+    args: argparse.Namespace,
+) -> tuple[ExposureSchedule | None, dict[str, Any] | None]:
+    """The us_exposure schedule and its `summary.json` entry (both None without --overlay)."""
+    if not args.overlay:
+        return None, None
+    params = regime.ExposureParams(
+        risk_off=args.risk_off,
+        opportunity_overrides=not args.no_opportunity_override,
+    )
+    exposure = market.us_exposure(root=args.data_root, params=params)
+    schedule = ExposureSchedule(
+        {d.date(): float(v) for d, v in zip(exposure.index, exposure, strict=True)}
+    )
+    return schedule, {
+        "factor": params.version,
+        "thresholds": regime.DEFAULT_THRESHOLDS.version,
+        "params": {k: str(v) for k, v in params.__dict__.items()},
+        "invested_share": float(exposure.mean()),
+    }
+
+
+@dataclass(frozen=True)
+class Plan:
+    """What to run, and the params its configuration hash covers."""
+
+    strategy: MonthlySelection
+    params: dict[str, Any]
+    # A weighted model's spec, models per rebalance and IC history, written next to the run.
+    weights: (
+        tuple[weighting.WeightingSpec, weighting.ModelSchedule, weighting.ICHistory]
+        | None
+    ) = None
+
+
+def multifactor_plan(
+    args: argparse.Namespace, snapshot: Snapshot, common: dict[str, Any]
+) -> Plan:
+    spec = weighting.WEIGHTED_MODELS.get(args.model)
+    multifactor = MultiFactorParams(
+        universe_size=args.universe,
+        holdings=args.holdings,
+        universe_skip=args.universe_skip,
+        model=composite(args),
+    )
+    table = load_fundamentals(args) if multifactor.fundamental_factors else None
+    models = weights = None
+    if spec:
+        # The same snapshot object as the backtest, so no row is realized after its end.
+        history = factor_ic.ic_history(snapshot, spec.base, args.universe, table)
+        models = weighting.schedule(spec, history, sorted(common["rebalance_on"]))
+        weights = (spec, models, history)
+    strategy = MultiFactor(
+        multifactor,
+        fundamentals=table,
+        models=models,
+        weighting=args.weighting,
+        max_weight=args.max_weight,
+        **common,
+    )
+    params: dict[str, Any] = {
+        k: str(v) for k, v in multifactor.__dict__.items() if k != "model"
+    }
+    params["model"] = spec.version if spec else multifactor.model.version
+    params["components"] = [c.__dict__ for c in multifactor.model.components]
+    params["min_coverage"] = multifactor.model.min_coverage
+    params["fundamentals_vintage"] = table.vintage if table else None
+    if table is not None and table.availability != pit.VENDOR:
+        params["fundamentals_availability"] = table.availability
+    if spec:
+        params["weighting"] = spec.describe()
+    params.update(weighting_params(args.weighting, args.max_weight))
+    return Plan(strategy, params, weights)
+
+
+def make_plan(
+    args: argparse.Namespace, snapshot: Snapshot, common: dict[str, Any]
+) -> Plan:
+    """The strategy for `args`; `common` holds what every strategy takes."""
+    if args.strategy == "multifactor":
+        return multifactor_plan(args, snapshot, common)
     if args.strategy == "momentum":
         momentum = MomentumParams(universe_size=args.universe, holdings=args.holdings)
-        strategy = Momentum(
-            momentum,
-            exposure=schedule,
-            vol_target=vol_target,
-            rebalance_on=rebalance_on,
+        return Plan(
+            Momentum(momentum, **common),
+            {k: str(v) for k, v in momentum.__dict__.items()},
         )
-        params = {k: str(v) for k, v in momentum.__dict__.items()}
-    elif args.strategy == "universe":
-        universe = Universe(
-            universe_size=args.universe,
-            universe_skip=args.universe_skip,
-            weighting=args.weighting,
-            max_weight=args.max_weight,
-            exposure=schedule,
-            vol_target=vol_target,
-            rebalance_on=rebalance_on,
-        )
-        strategy = universe
-        params = {
+    universe = Universe(
+        universe_size=args.universe,
+        universe_skip=args.universe_skip,
+        weighting=args.weighting,
+        max_weight=args.max_weight,
+        **common,
+    )
+    return Plan(
+        universe,
+        {
             "universe_size": str(universe.universe_size),
             "universe_skip": str(universe.universe_skip),
             "invested": str(universe.invested),
             "holding_weights": "equal",
             "max_weight": None,
             **weighting_params(args.weighting, args.max_weight),
-        }
-    else:
-        model = spec.base if spec else parse_weights(MODELS[args.model], args.weights)
-        multifactor = MultiFactorParams(
-            universe_size=args.universe,
-            holdings=args.holdings,
-            universe_skip=args.universe_skip,
-            model=model,
-        )
-        table = None
-        if multifactor.fundamental_factors:
-            table = load_fundamentals()
-        if spec:
-            # The same snapshot object as the backtest, so no row is realized after its end.
-            history = factor_ic.ic_history(snapshot, spec.base, args.universe, table)
-            models = weighting.schedule(spec, history, sorted(rebalance_on))
-        strategy = MultiFactor(
-            multifactor,
-            exposure=schedule,
-            fundamentals=table,
-            vol_target=vol_target,
-            rebalance_on=rebalance_on,
-            models=models,
-            weighting=args.weighting,
-            max_weight=args.max_weight,
-        )
-        params = {k: str(v) for k, v in multifactor.__dict__.items() if k != "model"}
-        params["model"] = spec.version if spec else multifactor.model.version
-        params["components"] = [c.__dict__ for c in multifactor.model.components]
-        params["min_coverage"] = multifactor.model.min_coverage
-        params["fundamentals_vintage"] = table.vintage if table else None
-        if table is not None and table.availability != pit.VENDOR:
-            params["fundamentals_availability"] = table.availability
-        if spec:
-            params["weighting"] = spec.describe()
-        params.update(weighting_params(args.weighting, args.max_weight))
-    if args.fundamentals_vintage is not None and table is None:
-        parser.error("--fundamentals-vintage needs a run that reads fundamentals")
-    params.update(cost_params(args.slippage_bp))
+        },
+    )
+
+
+def measure(result: Any, clean: Path, symbol: str) -> dict[str, Any]:
+    """Performance of the run and both benchmarks over the same window."""
+    equity = [
+        (date.fromisoformat(str(r["session"])), float(r["equity"]))
+        for r in result.equity
+    ]
+    first_fill = min(date.fromisoformat(str(f["session"])) for f in result.fills)
+    # Measure from the close before the first fill, when the account was still all cash.
+    invested = [row for row in equity if row[0] >= first_fill]
+    window = equity[max(0, equity.index(invested[0]) - 1) :]
+    start, end = window[0][0], window[-1][0]
+    spy = benchmark(clean, start, end)
+    other = benchmark(clean, start, end, symbol)
+    traded = sum(
+        Decimal(f["quantity"]) * Decimal(f["price"]) / 100_000_000 for f in result.fills
+    )
+    avg_equity = sum(v for _, v in window) / len(window)
+    years = (end - start).days / 365.25
+    return {
+        "measured_from": start.isoformat(),
+        "measured_to": end.isoformat(),
+        "strategy": performance([d for d, _ in window], [v for _, v in window]),
+        "spy": performance([d for d, _ in spy], [v for _, v in spy]),
+        "benchmark": {
+            "symbol": symbol,
+            **performance([d for d, _ in other], [v for _, v in other]),
+        },
+        "annual_turnover": float(traded) / 2 / avg_equity / years,
+    }
+
+
+def main() -> None:
+    args = parse_args()
+    exposure, overlay = market_exposure(args)
+    vol_target = None if args.vol_target is None else VolTarget(target=args.vol_target)
+    risk = {
+        "vol_target": vol_target.__dict__ if vol_target else None,
+        "schedule": args.schedule,
+    }
+    snapshot = Snapshot.open(args.snapshot)
+    rebalance_on = frozenset(
+        monthly_rebalance_sessions(snapshot.sessions, snapshot.next_session)
+    )
+    plan = make_plan(
+        args,
+        snapshot,
+        {"exposure": exposure, "vol_target": vol_target, "rebalance_on": rebalance_on},
+    )
+    params = plan.params | cost_params(args.slippage_bp)
     started = datetime.now(UTC)
     result = backtest(
         snapshot,
-        strategy,
+        plan.strategy,
         schedule=args.schedule,
         initial_cash=args.initial_cash,
-        policy=policy,
+        policy=args.policy,
         detail=True,
     )
     elapsed = (datetime.now(UTC) - started).total_seconds()
@@ -415,45 +486,21 @@ def main() -> None:
     )
     result.save(run_dir)
 
-    equity = [
-        (date.fromisoformat(str(r["session"])), float(r["equity"]))
-        for r in result.equity
-    ]
-    first_fill = min(date.fromisoformat(str(f["session"])) for f in result.fills)
-    # Measure from the close before the first fill, when the account was still all cash.
-    invested = [row for row in equity if row[0] >= first_fill]
-    start_index = max(0, equity.index(invested[0]) - 1)
-    window = equity[start_index:]
-    spy = benchmark(args.clean, window[0][0], window[-1][0])
-    other = benchmark(args.clean, window[0][0], window[-1][0], args.benchmark)
-
-    traded = sum(
-        Decimal(f["quantity"]) * Decimal(f["price"]) / 100_000_000 for f in result.fills
-    )
-    avg_equity = sum(v for _, v in window) / len(window)
-    years = (window[-1][0] - window[0][0]).days / 365.25
     summary: dict[str, Any] = {
         "strategy_version": STRATEGY_VERSIONS[args.strategy],
         "params": params,
         "overlay": overlay,
         "risk": risk,
-        "policy": {k: str(v) for k, v in policy.__dict__.items()},
+        "policy": {k: str(v) for k, v in args.policy.__dict__.items()},
         "snapshot_id": snapshot.snapshot_id,
         "trademaster_commit": git_commit(Path("TradeMaster")),
         "finqc_commit": git_commit(Path(".")),
         "engine": result.summary,
-        "measured_from": window[0][0].isoformat(),
-        "measured_to": window[-1][0].isoformat(),
-        "strategy": performance([d for d, _ in window], [v for _, v in window]),
-        "spy": performance([d for d, _ in spy], [v for _, v in spy]),
-        "benchmark": {
-            "symbol": args.benchmark,
-            **performance([d for d, _ in other], [v for _, v in other]),
-        },
-        "annual_turnover": float(traded) / 2 / avg_equity / years,
+        **measure(result, args.clean, args.benchmark),
         "elapsed_seconds": elapsed,
     }
-    if spec and models:
+    if plan.weights:
+        spec, models, history = plan.weights
         summary["weighting_path"] = weighting.weighting_path(spec, models.results)
         weighting.weights_frame(spec, models.results).to_csv(run_dir / "weights.csv")
         history.frame().to_csv(run_dir / "ic_history.csv")
