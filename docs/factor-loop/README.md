@@ -38,6 +38,27 @@ time_utc,family,trial_id,kind,config,snapshot,finqc_commit,run_dir,sharpe,ic_mea
 - `status`：`ok`、`failed`、`abandoned`。中途放弃的配置也要记，它们同样算试验。
 - 累计试验数 = `docs/stock-factors.md` 已有的 14 个 + 本文件里 `kind=backtest` 且 `status!=failed` 的行数。DSR 一律用累计数。
 
+### 已关闭方向的代码
+
+F1、F2、F3、F5 未通过，代码已于 2026-12-24 从主干删除，标签 `closed-research-20261224` 保留全部实现和测试。族文件里提到的 `f1_ic`、`combined_f2`、`--buffer-exit` 等只在那里有。要复算旧结果：
+
+```
+git worktree add ../finqc-closed closed-research-20261224
+```
+
+F4 的代码保留（`models/weighting.py`），因为 `combined_cluster` 还没拍板。
+
+`trials.csv` 有些行是先跑、后提交，`finqc_commit` 记的那个提交里还没有当时用的代码。复算时用下面这些首次包含代码的提交，或直接用上面的标签：
+
+| 行 | 记录的提交 | 首次包含代码的提交 |
+|---|---|---|
+| F1-I01、I02、I03 | 8c23079 | 879cbba |
+| F2-I01 至 I06 | 9558a30 | 6cb8bd6 |
+| F3-I01 至 I04 | e2f785f | 6496733 |
+| F4-I01 至 I07 | 085d200 | 069cbcd |
+| F5-R00 | be09645 | 0baa91a |
+| DF-combined、DF-combined-vt15、DF-price、DF-F4-B06 | 2720cbb + 未提交的数据修复 | a7506e9 |
+
 ## 一个族怎么走
 
 1. **调研**：出处、原始定义、在大盘股和近十年的已知衰减。TradeMaster 的 `factors`、`signals` 可以读、借鉴（注明出处），不 import。

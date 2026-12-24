@@ -124,6 +124,12 @@ time_utc,direction,trial_id,kind,config,snapshot,finqc_commit,run_dir,cagr,spy_c
 
 `kind`：`baseline`、`backtest`、`recheck`、`robustness`、`validation`、`diagnostic`；`status`：`ok`、`failed`、`abandoned`。
 
+### 已关闭方向的代码
+
+D2、D7 未通过，倾斜代码和诊断脚本已于 2026-12-24 从主干删除，标签 `closed-research-20261224` 保留全部实现和测试（`git worktree add ../finqc-closed closed-research-20261224`）。方向文件里提到的 `--tilt`、`strategies/tilt.py`、`notebooks/d2_diagnostics.py`、`notebooks/d7_diagnostics.py` 只在那里有。不选股的参照组合 R0e4 仍在主干，结果不变。
+
+`trials.csv` 里 D2-X00 记的提交 9793dda 还没有倾斜代码，首次包含它的是 4f1aae2。
+
 ## 机器限制（Mac mini M6 32GB）
 
 - 重任务（清洗、质量检查、建快照，峰值约 10GB）同一时间只跑 1 个，旁边最多再跑 1 个回测或 IC；没有重任务时，回测和 IC（峰值约 2GB、1GB，单核）最多并行 5 个。详见 `AGENTS.md`「运行环境」。DuckDB 临时目录每个进程一个；只读需要的列。
