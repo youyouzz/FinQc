@@ -141,6 +141,17 @@ def test_store_writes_vintage_only_when_content_changes(tmp_path: Path) -> None:
     assert log[0]["sha256"] == log[1]["sha256"] != log[2]["sha256"]
 
 
+def test_store_refuses_a_truncated_history(tmp_path: Path) -> None:
+    days = pd.date_range("2024-01-01", periods=100).date
+    frame = pd.DataFrame({"date": days, "value": 1.0})
+    macro.store(tmp_path, "fred", "X", "u", frame, datetime(2024, 5, 1, tzinfo=UTC))
+    moved = frame.iloc[1:]  # a rolling window drops its oldest day
+    macro.store(tmp_path, "fred", "X", "u", moved, datetime(2024, 5, 2, tzinfo=UTC))
+    with pytest.raises(macro.MacroError, match="only 50 rows where the last vintage has 99"):
+        macro.store(tmp_path, "fred", "X", "u", frame.iloc[50:], datetime(2024, 5, 3, tzinfo=UTC))
+    assert len(macro.vintages(tmp_path / "fred" / "X")) == 2
+
+
 def test_run_continues_after_a_failing_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

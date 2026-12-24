@@ -55,24 +55,35 @@ def save(root: Path, symbol: str, frame: pd.DataFrame, url: str) -> dict:
         )
 
 
-def update_cn(root: Path, symbols: set[str]) -> list[str]:
-    """Download the common exchange tables once for the entire group."""
-    failed = []
+def update_cn(root: Path, symbols: set[str]) -> dict[str, str]:
+    """Download the common exchange tables once for the entire group.
+
+    Returns why each ``etf/<symbol>`` or ``nav/<symbol>`` was not refreshed."""
+    failed = {}
     codes = sorted(s for s in symbols if s.endswith((".SH", ".SZ")))
+    errors: dict[str, str] = {}
+    client = None
     try:
-        frames = cn_etf.fetch_cn(
-            codes, datetime.now(UTC), client=cn_etf.nav_client(), partial=True
-        )
-    except SOURCE_ERRORS:
-        frames = {}
+        client = cn_etf.nav_client()
+        frames = cn_etf.fetch_cn(codes, datetime.now(UTC), client=client, errors=errors)
+    except SOURCE_ERRORS as error:
+        frames, errors = {}, dict.fromkeys(codes, str(error))
     for symbol in codes:
+        if symbol not in frames:
+            failed[f"etf/{symbol}"] = errors[symbol]
+            continue
+        frame = frames[symbol]
         try:
-            frame = frames[symbol]
             save(root, symbol, frame, frame.attrs["source"])
-            if frame.attrs.get("nav_error") or frame.nav.isna().all():
-                failed.append(f"nav/{symbol}")
-        except SOURCE_ERRORS:
-            failed.append(f"etf/{symbol}")
+        except SOURCE_ERRORS as error:
+            failed[f"etf/{symbol}"] = str(error)
+            continue
+        if reason := frame.attrs.get("nav_error"):
+            failed[f"nav/{symbol}"] = reason
+        elif frame.nav.isna().all():
+            failed[f"nav/{symbol}"] = (
+                "no disclosed NAV" if client else "TUSHARE_TOKEN is not set"
+            )
     return failed
 
 

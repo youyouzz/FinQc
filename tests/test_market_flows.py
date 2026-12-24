@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from datetime import UTC, date, datetime, timedelta
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -121,12 +122,37 @@ def test_exchange_refresh_without_client_keeps_only_identical_disclosures(
     incoming.attrs["source"] = "exchange"
     monkeypatch.setattr(cn_etf, "nav_client", lambda: None)
     monkeypatch.setattr(cn_etf, "fetch_cn", lambda *a, **kw: {"510300.SH": incoming})
-    assert etf.update_cn(tmp_path / "macro", {"510300.SH"}) == ["nav/510300.SH"]
+    assert etf.update_cn(tmp_path / "macro", {"510300.SH"}) == {
+        "nav/510300.SH": "TUSHARE_TOKEN is not set"
+    }
     versions = macro.vintages(tmp_path / "macro/etf/510300.SH")
     assert len(versions) == 2
     assert macro.read_vintage(versions[0]).nav.notna().all()
     new = macro.read_vintage(versions[1])
     assert new.nav.isna().sum() == 1 and pd.isna(new.nav.iloc[10])
+
+
+def test_exchange_refresh_reports_why_a_fund_or_the_batch_failed(tmp_path, monkeypatch):
+    frame = history().reset_index().assign(shares=-1.0)
+    frame.attrs["source"] = "exchange"
+
+    def fetch(codes, end, *, client, errors):
+        errors["159919.SZ"] = "SZSE 159919: rows for another fund or day"
+        return {"510300.SH": frame}
+
+    codes = {"510300.SH", "159919.SZ"}
+    monkeypatch.setattr(cn_etf, "nav_client", lambda: None)
+    monkeypatch.setattr(cn_etf, "fetch_cn", fetch)
+    assert etf.update_cn(tmp_path, codes) == {
+        "etf/510300.SH": "no valid ETF shares",
+        "etf/159919.SZ": "SZSE 159919: rows for another fund or day",
+    }
+    monkeypatch.setattr(
+        cn_etf, "nav_client", Mock(side_effect=RuntimeError("no calendar"))
+    )
+    assert etf.update_cn(tmp_path, codes) == dict.fromkeys(
+        ("etf/159919.SZ", "etf/510300.SH"), "no calendar"
+    )
 
 
 def test_quote_and_tic_survive_failed_fetch_without_leaking_local_labels(

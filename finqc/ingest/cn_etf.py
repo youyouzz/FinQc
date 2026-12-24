@@ -199,7 +199,8 @@ def fetch_szse(code: str, days: Sequence[date]) -> dict[date, float]:
     shares = {
         date.fromisoformat(r["size_date"]): _units(r["current_size"]) for r in rows
     }
-    if {r["fund_code"] for r in rows} - {code} or set(shares) - set(days):
+    # The newest rows can carry padded codes ("159919  ").
+    if {str(r["fund_code"]).strip() for r in rows} - {code} or set(shares) - set(days):
         raise EtfError(f"SZSE {code}: rows for another fund or day")
     if not len(shares) == len(rows) == total:
         raise EtfError(
@@ -267,13 +268,15 @@ def fetch_cn(
     *,
     sessions: int = 25,
     client: TushareClient | None = None,
-    partial: bool = False,
+    errors: dict[str, str] | None = None,
     splits: Mapping[str, Mapping[date, float]] | None = None,
 ) -> dict[str, pd.DataFrame]:
     """The last `sessions` trading days up to `end`; the newest may not be published yet.
 
     Pass ``client=nav_client()`` for NAV and AUM. A refused NAV request leaves NaN and
     ``attrs["nav_error"]`` and stops further NAV requests; it does not discard the shares.
+    Any fund without usable shares fails the call. Pass a dict as `errors` to get the other
+    funds instead, with the reason for each one left out.
     """
     if end.tzinfo is None:
         raise ValueError("end needs a timezone")
@@ -290,10 +293,11 @@ def fetch_cn(
     codes = [s[:6] for s in symbols if s.endswith(".SH")]
     try:
         sse = fetch_sse(codes, days) if codes else {}
-    except EtfError:
-        if not partial:
+    except EtfError as error:
+        if errors is None:
             raise
         sse = {}
+        errors.update({s: str(error) for s in symbols if s.endswith(".SH")})
     shares = {}
     for symbol in symbols:
         try:
@@ -302,18 +306,21 @@ def fetch_cn(
                 if symbol.endswith(".SH")
                 else fetch_szse(symbol[:6], days)
             )
-        except EtfError:
-            if not partial:
+        except EtfError as error:
+            if errors is None:
                 raise
             shares[symbol] = {}
-    holes = [f"{s}: {hole}" for s in symbols if (hole := _hole(shares[s], days))]
-    if holes and not partial:
-        raise EtfError("; ".join(holes))
+            errors[symbol] = str(error)
+    holes = {s: hole for s in symbols if (hole := _hole(shares[s], days))}
+    if errors is not None:
+        errors.update(holes | errors)  # a failed request explains the hole better
+    elif holes:
+        raise EtfError("; ".join(f"{s}: {hole}" for s, hole in holes.items()))
 
     frames: dict[str, pd.DataFrame] = {}
     nav_error = ""
     for symbol in symbols:
-        if _hole(shares[symbol], days):
+        if symbol in holes:
             continue
         found = sorted(shares[symbol].items())
         frame = pd.DataFrame(
@@ -327,10 +334,10 @@ def fetch_cn(
         if client is not None and not nav_error:
             try:
                 frame = add_nav(frame, symbol, client, local.date())
-            except (EtfError, ValueError, KeyError, TypeError):
-                frame.attrs["nav_error"] = "invalid fund_nav"
-            except RuntimeError:
-                nav_error = "fund_nav unavailable"
+            except (EtfError, ValueError, KeyError, TypeError) as error:
+                frame.attrs["nav_error"] = f"invalid fund_nav: {error}"
+            except RuntimeError as error:
+                nav_error = f"fund_nav: {error}"
         frame["split"] = split_flags(frame)
         for day, ratio in (splits or {}).get(symbol, {}).items():
             if not 0 < ratio < float("inf"):

@@ -34,7 +34,7 @@ def series(
 def test_release_exact_vintage_and_publication(tmp_path: Path) -> None:
     x = monitor.Series("x", "x", pit.Release("M", 15))
     series(tmp_path, "x", {"2025-03-01": 100, "2025-04-01": 200})
-    series(tmp_path, "x", {"2025-03-01": 999}, NOW + timedelta(seconds=1))
+    series(tmp_path, "x", {"2025-03-01": 999, "2025-04-01": 200}, NOW + timedelta(seconds=1))
     assert x.read(NOW, tmp_path).tolist() == [100]
     with pytest.raises(FileNotFoundError):
         x.read(NOW - timedelta(seconds=1), tmp_path)

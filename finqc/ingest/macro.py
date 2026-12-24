@@ -467,7 +467,11 @@ def store(
     directory.mkdir(parents=True, exist_ok=True)
     sha = content_hash(frame)
     existing = vintages(directory)
-    written = not existing or content_hash(read_vintage(existing[-1])) != sha
+    old = read_vintage(existing[-1]) if existing else frame
+    # A source that suddenly serves a short history must not become the version everything reads.
+    if len(frame) < 0.9 * len(old):
+        raise MacroError(f"only {len(frame)} rows where the last vintage has {len(old)}")
+    written = not existing or content_hash(old) != sha
     stamp = fetched_at.astimezone(UTC).strftime(STAMP)
     if written:
         path = directory / f"{stamp}.parquet"

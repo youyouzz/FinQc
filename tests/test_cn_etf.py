@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from datetime import date, datetime, timedelta
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -52,7 +53,8 @@ class Exchange:
         rows = [
             {
                 "size_date": f"{d}",
-                "fund_code": params["txtDm"],
+                # As published since 2026-12-24, on the newest row only.
+                "fund_code": params["txtDm"] + "  " * (d == window[0]),
                 "current_size": self.szse[d],
             }
             for d in page
@@ -232,9 +234,27 @@ def test_nav_requires_matching_date_and_an_available_disclosure(
 
 
 def test_partial_batch_keeps_other_funds(exchange: Exchange) -> None:
-    assert set(
-        cn_etf.fetch_cn([SH, "511880.SH", SZ], END, sessions=5, partial=True)
-    ) == {SH, SZ}
+    errors: dict[str, str] = {}
+    wanted = [SH, "511880.SH", SZ]
+    assert set(cn_etf.fetch_cn(wanted, END, sessions=5, errors=errors)) == {SH, SZ}
+    assert errors == {"511880.SH": "not in the exchange's ETF table"}
+
+
+def test_partial_batch_keeps_the_reason_an_exchange_failed(
+    exchange: Exchange, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fetch() -> tuple[set[str], dict[str, str]]:
+        errors: dict[str, str] = {}
+        return set(cn_etf.fetch_cn([SH, SZ], END, sessions=5, errors=errors)), errors
+
+    exchange.unit = "基金规模<br>(亿份)"
+    found, errors = fetch()
+    assert found == {SH} and "亿份" in errors[SZ]
+    exchange.unit = "基金规模<br>(万份)"
+    monkeypatch.setattr(
+        cn_etf, "parse_sse", Mock(side_effect=cn_etf.EtfError("SSE down"))
+    )
+    assert fetch() == ({SZ}, {SH: "SSE down"})
 
 
 def test_a_refused_nav_request_keeps_shares_and_stops_asking(
@@ -245,7 +265,7 @@ def test_a_refused_nav_request_keeps_shares_and_stops_asking(
     assert client.calls == 1
     for frame in out.values():
         assert frame["shares"].notna().all() and frame["nav"].isna().all()
-        assert frame.attrs["nav_error"] == "fund_nav unavailable"
+        assert "permission blocked" in frame.attrs["nav_error"]
 
 
 def test_nav_client_needs_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -339,8 +359,10 @@ def test_broken_sse_cell_affects_only_its_fund(exchange: Exchange) -> None:
     for table in exchange.sse.values():
         table["512890"] = "500.00"
     exchange.sse[DAYS[1]]["512890"] = "-"
-    out = cn_etf.fetch_cn([SH, "512890.SH", SZ], END, sessions=5, partial=True)
+    errors: dict[str, str] = {}
+    out = cn_etf.fetch_cn([SH, "512890.SH", SZ], END, sessions=5, errors=errors)
     assert set(out) == {SH, SZ}
+    assert errors == {"512890.SH": "no shares on 2026-12-18"}
 
 
 def test_bad_nav_dates_do_not_stop_the_next_fund(exchange: Exchange) -> None:
@@ -351,5 +373,5 @@ def test_bad_nav_dates_do_not_stop_the_next_fund(exchange: Exchange) -> None:
 
     client = DuplicateFirst([(d, f"{d:%Y%m%d}", 4.8, None) for d in DAYS])
     result = cn_etf.fetch_cn([SH, SZ], END, sessions=5, client=client)
-    assert result[SH].attrs["nav_error"] == "invalid fund_nav"
+    assert result[SH].attrs["nav_error"] == "invalid fund_nav: ambiguous NAV date"
     assert result[SZ].nav.notna().all() and client.calls == 2
