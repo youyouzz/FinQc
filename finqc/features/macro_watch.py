@@ -15,7 +15,7 @@ from finqc.features import pit
 from finqc.features.basic_stats import percent_change
 from finqc.ingest.china import FEEDS, storage
 
-VERSION = "macro-watch@1"
+VERSION = "macro-watch@2"
 FX, MONEY, RATES = "topic:cn_forex", "topic:cn_money", "topic:global_rates"
 FISCAL, TAX, DEBT = "topic:cn_fiscal", "topic:cn_tax", "topic:cn_debt"
 US_FISCAL = "topic:us_fiscal"
@@ -243,10 +243,8 @@ def _markets(when: datetime, root: Path, rows: dict) -> None:
         else:
             row["period"] = str(last.date())
             row["windows"] = _daily(series, spec.topic == FX)
-        age = {"Q": 180, "M": 75, "D": spec.first.release.lag_days + 10}[
-            spec.first.release.period
-        ]
-        stale = pit.stale_on(last.date(), when.date(), age, spec.first.release.period)
+        rule = spec.first.release
+        stale = pit.stale_on(last.date(), when.date(), mi.max_age(rule), rule.period)
         row.update(value=value, status="stale" if stale else "ok")
 
 
@@ -267,7 +265,7 @@ def _context(feed: str, records: dict, when: datetime) -> dict:
     stale = pit.stale_on(
         storage.period_start(period, freq),
         when.date(),
-        {"M": 80, "D": 10, "Q": 200}[freq],
+        mi.BULLETIN_MAX_AGE[freq],
         freq,
     )
     data = {k: rec[k] for k in ("id", "published", "seen", "url")}

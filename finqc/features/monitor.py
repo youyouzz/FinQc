@@ -145,11 +145,6 @@ def percentile(values: pd.Series, minimum: int) -> float | None:
     return midrank_percentile(history.to_numpy(), float(values.iloc[-1]))
 
 
-def max_age(rule: pit.Release) -> int:
-    """Publication lag plus the normal interval to the next observation and a buffer."""
-    return rule.lag_days + {"D": 10, "W": 14, "M": 45, "Q": 110}[rule.period]
-
-
 def macro_panel(specs: Iterable[Series], when: datetime, root: Path) -> dict[str, dict]:
     result = {}
     pink_sheet = None
@@ -176,7 +171,7 @@ def macro_panel(specs: Iterable[Series], when: datetime, root: Path) -> dict[str
             stale=pit.stale_on(
                 day.date(),
                 when.date(),
-                max_age(spec.release),
+                mi.max_age(spec.release),
                 spec.release.period,
             ),
         )

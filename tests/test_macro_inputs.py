@@ -121,3 +121,11 @@ def test_display_units_that_switch_monitor_logic_are_unchanged() -> None:
     assert {s.code for s in MONITOR if s.unit == "倍"} == {"csi300_pe_ttm", "ie_data"}
     assert {s.unit for s in monitor.MONTHLY if s.yoy} == {"%"}
     assert monitor.VERSION == "monitor@4"
+
+
+def test_a_reading_is_not_stale_before_the_next_one_is_due() -> None:
+    longest = {"D": 1, "W": 7, "M": 31, "Q": 92}
+    for raw in CATALOG.values():
+        period = raw.release.period
+        assert mi.max_age(raw.release) >= raw.release.lag_days + longest[period]
+    assert all(age > longest[period] for period, age in mi.BULLETIN_MAX_AGE.items())

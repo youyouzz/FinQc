@@ -427,7 +427,7 @@ def channels(when: datetime, root: Path, failed: set[str]) -> dict:
             continue
         day = series.index[-1].date()
         row.update(day=str(day), vintage=df.attrs["vintage"])
-        if pit.stale_on(day, when.date(), monitor.max_age(rule), rule.period):
+        if pit.stale_on(day, when.date(), mi.max_age(rule), rule.period):
             row["status"] = "stale"
             continue
         row.update(status="ok", value=float(series.iloc[-1]))

@@ -113,7 +113,7 @@ def monthly(when: datetime, root: Path) -> dict:
             "stale": pit.stale_on(
                 end,
                 when.astimezone(LOCAL).date(),
-                200 if FEEDS[feed]["freq"] == "Q" else 80,
+                mi.BULLETIN_MAX_AGE[FEEDS[feed]["freq"]],
             ),
         }
     return {"version": VERSION, "releases": latest, "checks": compare(data, when, root)}

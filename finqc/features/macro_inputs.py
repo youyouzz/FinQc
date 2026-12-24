@@ -11,10 +11,15 @@ changed once published (market fixings, policy targets). The map's look-back rea
 (`pit.macro_known`) pick the vintage from it, so every panel replays a day from the same file.
 Strict reads (`pit.released`, the China bulletins) always use the vintage fetched by then.
 
-Only the stored series lives here. How each consumer reads it (strict `pit.released` or the
-look-back `pit.macro_known`), its analysis grade, staleness cap, labels, display unit and
-transforms (y/y, monthly resampling) stay with the consumer. A series used by one consumer only stays
-there too. `tests/test_macro_inputs.py` fails when two consumers define the same column apart.
+`max_age` says when the latest reading of a series counts as stale, for every panel that shows
+current readings (`monitor`, `market_flows`, `macro_watch`). The map keeps its own caps
+(`macro_position.MAX_AGE_DAYS` and per input): they also decide which past month-ends enter its
+percentiles, so changing one rewrites history.
+
+How each consumer reads a series (strict `pit.released` or the look-back `pit.macro_known`), its
+analysis grade, labels, display unit and transforms (y/y, monthly resampling) stay with the
+consumer. A series used by one consumer only stays there too. `tests/test_macro_inputs.py` fails
+when two consumers define the same column apart.
 """
 
 from __future__ import annotations
@@ -28,6 +33,15 @@ R = pit.Release
 D0 = R("D", 0)
 D1 = R("D", 1)  # daily market series posted the next morning
 H10 = R("D", 7)  # Fed H.10 dollar rates, released weekly
+
+#: Official China bulletins: days from the end of the reported period until it is stale.
+BULLETIN_MAX_AGE = {"D": 10, "M": 80, "Q": 200}
+
+
+def max_age(release: pit.Release) -> int:
+    """Days from an observation's period end until it is stale: the publication lag plus the
+    normal interval to the next observation and a buffer."""
+    return release.lag_days + {"D": 10, "W": 14, "M": 45, "Q": 110}[release.period]
 
 
 @dataclass(frozen=True)
