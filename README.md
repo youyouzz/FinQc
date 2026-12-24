@@ -1,6 +1,6 @@
 # FinQc
 
-经济、投资与个人金融研究系统。覆盖中国经济公报、全球宏观位置、长期理财和 A 股、港股、美股量化研究。TradeMaster 负责回测执行。规则与目录说明见 [AGENTS.md](AGENTS.md)。
+经济、投资与个人金融研究系统。覆盖中国经济公报、全球宏观位置、长期理财和 A 股、港股、美股量化研究。TradeMaster 负责回测执行。QuantConnect 暂不使用，见[调研](docs/quantconnect-mcp/README.md)。规则与目录说明见 [AGENTS.md](AGENTS.md)。
 
 ## 初始化
 
