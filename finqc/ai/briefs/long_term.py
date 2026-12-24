@@ -184,15 +184,19 @@ def companies(snapshot: dict) -> list[str]:
         def growth(key: str, f: dict = f) -> str:
             return money(key) + " / " + number(f.get(key + "_growth"), "+.1%")
 
+        # Float and deposits pass through the cash flow of insurers and banks.
+        industry = snapshot.get("instruments", {}).get(f"sec:{name}", {}).get("industry") or ""
+        financial = name == flow_inputs.BRK or "保险" in industry or "银行" in industry
+        fcf_yield = "不适用" if financial else number(f.get("fcf_yield"), ".2%")
         lines.append(
             f"|{name} {f['currency']}|{f['period']} / {f['available']}|{growth('revenue')}|"
-            f"{growth('net_income')}|{growth('free_cash_flow')}|{number(f.get('fcf_yield'), '.2%')}|"
+            f"{growth('net_income')}|{growth('free_cash_flow')}|{fcf_yield}|"
             f"{number(f.get('gross_margin'), '.1%')} / {number(f.get('roe'), '.1%')}|"
             f"{money('investment_proxy')}|{money('total_debt')} / {money('cash')}|"
             f"{number(f.get('shares_growth'), '+.1%')}|"
         )
         if (
-            name == flow_inputs.BRK
+            financial
             or row["currency"] != "USD"
             or row["stale"]
             or (f.get("fcf_yield") or 0) <= 0
@@ -248,7 +252,7 @@ def commodity_tables(s: dict, old: dict) -> list[str]:
         "",
         (
             f"上期所周行情 · {source(meta)}。在随后 12 个交割月中选有成交且持仓量最大的合约。"
-            "周涨跌为交易所公布的同合约收盘价差。跨月价差为下月减下下月结算价。均按表中原单位。"
+            "周涨跌为交易所公布的同合约收盘价差。跨月价差取持仓不低于主合约一成的最近两个合约，近月减远月结算价。均按表中原单位。"
         ),
         "",
         "|品种|合约|收盘|周涨跌|结算|跨月价差|单位|",
@@ -272,10 +276,11 @@ def commodity_tables(s: dict, old: dict) -> list[str]:
         prior = previous_panel.get("quotes", {}).get(code, {}).get("contract")
         contract = row.get("contract")
         roll = f"（上期 {prior}）" if prior and contract and prior != contract else ""
+        legs = f"（{row['near']}−{row['far']}）" if "spread" in row else ""
         lines.append(
             f"|{row['name']}|{contract or '—'}{roll}|{number(row.get('close'))}|"
             f"{number(row.get('change'), '+,.2f')}|{number(row.get('settlement'))}|"
-            f"{number(row.get('spread'), '+,.2f')}|{row['unit']}|"
+            f"{number(row.get('spread'), '+,.2f')}{legs}|{row['unit']}|"
         )
     lines += [
         "",

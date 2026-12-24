@@ -28,7 +28,7 @@ UNIVERSE: dict[str, Any] = {
 def test_public_defaults_cover_existing_feeds() -> None:
     registry = instruments.resolve({})
     json.dumps(registry, allow_nan=False)
-    assert instruments.version() == "instruments@2"
+    assert instruments.version() == "instruments@3"
     futures = {k: v for k, v in registry.items() if v["kind"] == "future"}
     assert {v["series"] for v in futures.values()} == {
         f"shfe/weekly/{code}" for code in shfe.PRODUCTS
@@ -60,7 +60,8 @@ def test_benchmarks_aggregate_venues_and_links_are_symmetric() -> None:
     assert aluminum["name"] == "铝"
     assert aluminum["members"] == ["shfe:al", "wb:aluminum"]
     assert {"shfe:ao", "sec:000933.SZ"} <= set(aluminum["linked"])
-    assert groups["natural_gas"]["members"] == ["wb:gas_us", "wb:gas_eu"]
+    assert groups["natural_gas"]["members"] == ["wb:gas_us"]
+    assert groups["natural_gas_eu"]["members"] == ["wb:gas_eu"]
     for iid, row in registry.items():
         assert len(row["related"]) == len(set(row["related"]))
         for other in row["related"]:

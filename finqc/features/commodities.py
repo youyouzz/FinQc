@@ -8,7 +8,9 @@ from pathlib import Path
 from finqc.features import monitor, pit
 from finqc.ingest import shfe
 
-VERSION = "shfe_weekly@1"
+#: @2: the spread uses the two nearest contracts with real open interest (`shfe.ACTIVE_LEG`),
+#: not the next two calendar months.
+VERSION = "shfe_weekly@2"
 
 
 def _report(source: str, series: str, when: datetime, root: Path) -> tuple[dict, dict]:
@@ -34,10 +36,11 @@ def weekly(when: datetime, root: Path) -> dict:
     quotes = {}
     for code, (name, unit) in shfe.PRODUCTS.items():
         row = {k: raw[f"{code}_{k}"] for k in shfe.FIELDS if f"{code}_{k}" in raw}
-        if "contract" in row:
-            row["contract"] = f"{code}{int(row['contract']):04d}"
-        if "m1" in row and "m2" in row:
-            row["spread"] = row["m1"] - row["m2"]
+        for key in ("contract", "near", "far"):
+            if key in row:
+                row[key] = f"{code}{int(row[key]):04d}"
+        if "near" in row and "far" in row:
+            row["spread"] = row["near_settlement"] - row["far_settlement"]
         quotes[code] = {"name": name, "unit": unit, **row}
     stocks = {}
     for code in shfe.STOCKS:
@@ -77,20 +80,64 @@ def coverage(panel: dict, macro_rows: dict) -> dict:
     return {"counts": counts, "gaps": gaps}
 
 
+def _show(value: float | None, fmt: str = ",.2f") -> str:
+    return "—" if value is None else format(value, fmt)
+
+
+def readings(panel: dict, macro_rows: dict) -> list[str]:
+    """Current prices, changes, inventories and dates, one line per series."""
+    meta = panel["report"]
+    late = "，过期" if meta.get("stale") else ""
+    lines = [f"上期所周行情（{meta.get('day', '缺失')}{late}），涨跌为同合约一周"]
+    for row in panel["quotes"].values():
+        if "close" not in row:
+            continue
+        week = row["change"] / (row["close"] - row["change"]) if "change" in row else None
+        spread = (
+            f"，{row['near']} 减 {row['far']} 结算价 {row['spread']:+,.2f}"
+            if "spread" in row else ""
+        )
+        lines.append(
+            f"- {row['name']} {row['contract']} 收盘 {_show(row['close'])} {row['unit']}，"
+            f"{_show(week, '+.1%')}{spread}"
+        )
+    lines.append("上期所交割仓库（吨），不含厂库和社会库存")
+    for row in panel["stocks"].values():
+        if "stock" not in row:
+            continue
+        late = "，过期" if row["stale"] else ""
+        lines.append(
+            f"- {row['name']}（{row['day']}{late}）库存 {_show(row['stock'], ',.0f')}，"
+            f"周 {_show(row.get('stock_change'), '+,.0f')}；其中仓单 "
+            f"{_show(row.get('warrants'), ',.0f')}，周 {_show(row.get('warrants_change'), '+,.0f')}"
+        )
+    lines.append("世界银行月均价")
+    for spec in monitor.PINK_SHEET:
+        row = macro_rows.get(spec.key, {})
+        if "value" not in row:
+            continue
+        late = "，过期" if row["stale"] else ""
+        lines.append(
+            f"- {spec.label}（{row['day'][:7]}{late}）{_show(row['value'])} {spec.unit}，"
+            f"环比 {_show(row.get('mom'), '+.1%')}，同比 {_show(row.get('yoy'), '+.1%')}"
+        )
+    return lines
+
+
 if __name__ == "__main__":
     import argparse
-    import json
     from zoneinfo import ZoneInfo
 
     parser = argparse.ArgumentParser(
-        description="Check available public commodity data offline."
+        description="Print the stored public commodity readings and their gaps, offline."
     )
     parser.add_argument("--root", type=Path, default=pit.DATA)
     args = parser.parse_args()
 
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
-    result = coverage(
-        weekly(now, args.root), monitor.macro_panel(monitor.PINK_SHEET, now, args.root)
-    )
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-    raise SystemExit(int(bool(result["gaps"])))
+    panel = weekly(now, args.root)
+    macro_rows = monitor.macro_panel(monitor.PINK_SHEET, now, args.root)
+    gaps = coverage(panel, macro_rows)["gaps"]
+    print("\n".join(readings(panel, macro_rows)))
+    print("缺口：" + ("；".join(f"{k} {v}" for k, v in gaps.items()) or "无"))
+    raise SystemExit(int(bool(gaps)))

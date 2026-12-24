@@ -78,6 +78,7 @@ def test_shfe_asof_contract_and_separate_inventory(tmp_path: Path) -> None:
     al = data["quotes"]["al"]
     assert al["contract"] == "al2602" and al["close"] == 1015
     assert al["spread"] == 30 and al["change"] == -7
+    assert (al["near"], al["far"]) == ("al2601", "al2602")
     assert "close" not in data["quotes"]["cu"]
     assert data["stocks"]["al"]["stock"] == 95
     assert data["stocks"]["al"]["warrants"] == 44
@@ -94,6 +95,12 @@ def test_shfe_asof_contract_and_separate_inventory(tmp_path: Path) -> None:
     table = "\n".join(long_term.commodity_tables(public, old))
     assert "al2601" in table and "al2602" in table and "-7.00" in table
     assert "+415.00" not in table
+    lines = "\n".join(commodities.readings(public["commodities"], public["macro"]))
+    assert "沪铝 al2602 收盘 1,015.00 元/吨，-0.7%，al2601 减 al2602 结算价 +30.00" in lines
+    assert "沪铝（2025-12-19）库存 95，周 -5；其中仓单 44，周 +4" in lines
+    assert "沪铜" not in lines and "过期" not in lines
+    stale = commodities.readings(later, public["macro"])
+    assert sum("过期" in line for line in stale) == 2
 
 
 def test_bad_dates_stock_totals_and_missing_legs() -> None:
@@ -105,10 +112,23 @@ def test_bad_dates_stock_totals_and_missing_legs() -> None:
         shfe.parse_quotes(quotes(), DAY - timedelta(days=1))
     data = quotes()
     data["o_cursor"].pop(1)
-    assert pd.isna(shfe.parse_quotes(data, DAY).iloc[0]["al_m1"])
+    row = shfe.parse_quotes(data, DAY).iloc[0]
+    assert row["al_near"] == 2602 and pd.isna(row["al_far_settlement"])
     data["o_cursor"].append(data["o_cursor"][1])
     with pytest.raises(ValueError):
         shfe.parse_quotes(data, DAY)
+
+
+def test_spread_skips_months_that_hardly_trade() -> None:
+    data = quotes()
+    main = data["o_cursor"][2]
+    main["OPENINTEREST"] = 200  # al2601 holds 15, below a tenth of it
+    data["o_cursor"].append(
+        main | {"INSTRUMENTID": "al2604", "OPENINTEREST": 20, "SETTLEMENTPRICE": 1000}
+    )
+    row = shfe.parse_quotes(data, DAY).iloc[0]
+    assert (row["al_near"], row["al_far"]) == (2602, 2604)
+    assert row["al_near_settlement"] - row["al_far_settlement"] == 20
 
 
 def test_short_week_and_no_daily_job_change(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -8,7 +8,8 @@ from datetime import date, datetime
 from finqc.research import macro_watch
 from finqc.research.archive import LOCAL
 
-VERSION = "instrument-reviews@4"
+#: @5: a company reminder quotes the commodity move, one line per benchmark.
+VERSION = "instrument-reviews@5"
 CADENCES = {"weekly": "周度", "monthly": "月度", "quarterly": "季度"}
 
 
@@ -116,6 +117,8 @@ def agenda(
             alerts[bid].append(
                 f"基准近五日 {quote['week']:+.1%}，核对成分、跟踪偏差与申赎"
             )
+    # company -> benchmark -> moves. SHFE and World Bank aluminium are one piece of news.
+    moves: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     for iid, item in active.items():
         if item.get("benchmark") in groups:
             continue
@@ -131,9 +134,13 @@ def agenda(
             if not item.get("symbol"):
                 for peer in item["related"]:
                     if peer in active and active[peer].get("symbol"):
-                        alerts[peer].append(
-                            f"{item['name']}发生变化，核对成本与售价敞口"
+                        moves[peer][item.get("benchmark") or iid].append(
+                            item["name"] + "、".join(changes)
                         )
+    for peer, by_benchmark in moves.items():
+        alerts[peer].extend(
+            "；".join(texts) + "，核对成本与售价敞口" for texts in by_benchmark.values()
+        )
 
     watch = s.get("macro_watch", {})
     if watch and (full or run["weekly"] or not old.get("macro_watch")):

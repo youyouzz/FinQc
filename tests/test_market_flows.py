@@ -294,6 +294,11 @@ def test_benchmark_review_replaces_duplicate_product_alerts_and_generic_brk_dcf(
     }
     text = "\n".join(long_term.companies(s))
     assert "分部" in text and "|BRK-B.US|5|" not in text
+    assert "不适用" in text and "3.00%" not in text
+    s["prices"]["BANK.US"] = dict(s["prices"][flows.BRK])
+    assert "|BANK.US|5|" in "\n".join(long_term.companies(s))
+    s["instruments"]["sec:BANK.US"] = {"industry": "银行"}
+    assert "|BANK.US|5|" not in "\n".join(long_term.companies(s))
 
 
 def test_weekly_fetch_shares_one_plan_and_checks_official_once(tmp_path, monkeypatch):

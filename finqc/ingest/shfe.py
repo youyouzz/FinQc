@@ -26,7 +26,13 @@ PRODUCTS = {
     "ag": ("沪银", "元/千克"),
 }
 STOCKS = ("al", "ao", "cu")
-FIELDS = ("contract", "close", "change", "settlement", "m1", "m2")
+FIELDS = (
+    "contract", "close", "change", "settlement",
+    "near", "near_settlement", "far", "far_settlement",
+)
+#: A spread leg holds at least this share of the main contract's open interest. Gold, silver
+#: and rebar list months that hardly trade, so the next two calendar months are not a spread.
+ACTIVE_LEG = 0.10
 QUOTE_COLUMNS = tuple(f"{code}_{key}" for code in PRODUCTS for key in FIELDS)
 STOCK_COLUMNS = ("stock", "warrants", "stock_change", "warrants_change")
 
@@ -99,10 +105,11 @@ def parse_quotes(data: dict[str, Any], day: date) -> pd.DataFrame:
         result[f"{code}_close"] = main["CLOSEPRICE"]
         result[f"{code}_change"] = main["PRICECHG"]
         result[f"{code}_settlement"] = main["SETTLEMENTPRICE"]
-        for n in (1, 2):
-            result[f"{code}_m{n}"] = contracts.get(codes[n - 1], {}).get(
-                "SETTLEMENTPRICE", math.nan
-            )
+        floor = ACTIVE_LEG * main["OPENINTEREST"]
+        active = [m for m in codes if m in contracts and contracts[m]["OPENINTEREST"] >= floor]
+        for leg, m in zip(("near", "far"), active, strict=False):
+            result[f"{code}_{leg}"] = int(m)
+            result[f"{code}_{leg}_settlement"] = contracts[m]["SETTLEMENTPRICE"]
     if not result:
         raise ValueError("no valid contracts in SHFE bulletin")
     return pd.DataFrame([{"date": day, **result}], columns=["date", *QUOTE_COLUMNS])

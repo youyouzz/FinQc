@@ -70,7 +70,9 @@ def test_independent_dates_roll_linked_producers_and_rerun() -> None:
     assert len(alerts["shfe:al"]) == 3
     assert "+5.0%" in alerts["shfe:al"][0]
     assert "-5.0%" in alerts["wb:aluminum"][0]
-    assert len(alerts["sec:000933.SZ"]) == 2
+    # Both venues of one benchmark reach the company as one line that quotes the moves.
+    (reminder,) = alerts["sec:000933.SZ"]
+    assert "沪铝同合约收盘价周变化 +5.0%" in reminder and "铝月均价环比 -5.0%" in reminder
     assert "shfe:ao" not in alerts and "shfe:cu" not in alerts
     assert not agenda["routine"]
     assert not reviews.agenda(s, s, [], NOW)["alerts"]

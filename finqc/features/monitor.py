@@ -69,7 +69,7 @@ PINK_SHEET = tuple(
         ("nickel", "镍", "吨"),
         ("zinc", "锌", "吨"),
         ("tin", "锡", "吨"),
-        ("iron_ore", "铁矿石 CFR", "dmtu"),
+        ("iron_ore", "铁矿石 CFR", "干吨"),
         ("brent", "布伦特", "桶"),
         ("coal_au", "澳大利亚煤", "吨"),
         ("gas_us", "美国天然气", "MMBtu"),

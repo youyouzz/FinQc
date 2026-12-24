@@ -14,7 +14,7 @@
 # - Do not add equities here without an explicit decision: this file is not a stock pool.
 
 schema = 1
-version = "instruments@2"
+version = "instruments@3"
 
 [benchmarks]
 aluminum = "铝"
@@ -28,13 +28,14 @@ iron_ore = "铁矿石"
 gold = "黄金"
 silver = "白银"
 crude_oil = "原油"
-coal = "动力煤"
-natural_gas = "天然气"
+coal = "海外动力煤（纽卡斯尔）"
+natural_gas = "美国天然气"
+natural_gas_eu = "欧洲天然气"
 maize = "玉米"
 wheat = "小麦"
 soybeans = "大豆"
 
-# SHFE weekly bulletin (shfe_weekly@1): nine products, contract chosen by the ingest rule.
+# SHFE weekly bulletin (shfe_weekly@2): nine products, contract chosen by the ingest rule.
 
 [[instruments]]
 id = "shfe:al"
@@ -215,7 +216,7 @@ name = "铁矿石 CFR"
 kind = "commodity"
 market = "global"
 series = "worldbank/cmo/iron_ore"
-unit = "美元/dmtu"
+unit = "美元/干吨"
 benchmark = "iron_ore"
 industry = "黑色金属"
 tags = ["黑色金属"]
@@ -264,7 +265,7 @@ kind = "commodity"
 market = "global"
 series = "worldbank/cmo/gas_eu"
 unit = "美元/MMBtu"
-benchmark = "natural_gas"
+benchmark = "natural_gas_eu"
 industry = "能源"
 tags = ["能源"]
 cadence = "monthly"
