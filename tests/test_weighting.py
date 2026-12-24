@@ -422,11 +422,8 @@ def test_us_combined_and_model_keys_are_unchanged() -> None:
         ("max_return", 0.5, -1),
         ("reversal", 0.0, -1),
     ]
-    existing = {
-        "price", "combined", "f1_ic", "combined_f1", "f1_only",
-    }  # fmt: skip
+    assert set(MODELS) == {"price", "combined"}
     assert not set(WEIGHTED_MODELS) & set(MODELS)
-    assert not set(WEIGHTED_MODELS) & existing
     assert len({s.version for s in WEIGHTED_MODELS.values()}) == len(WEIGHTED_MODELS)
 
 

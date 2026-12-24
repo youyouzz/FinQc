@@ -17,7 +17,11 @@ from finqc.features import pit
 from finqc.features.fundamentals import FundamentalTable, factors, with_growth
 from finqc.ingest import fundamentals as ingest
 from finqc.models.combine import Component, Composite, rank_scores
-from finqc.strategies.multifactor import MultiFactorParams, multifactor_weights
+from finqc.strategies.multifactor import (
+    MultiFactorParams,
+    factor_values,
+    multifactor_weights,
+)
 
 ITEM_DEFAULTS = {
     "book_equity": 100.0,
@@ -101,6 +105,27 @@ def test_table_is_causal_under_truncated_statements() -> None:
         pd.testing.assert_frame_equal(full.at(when, ["A"]), part.at(when, ["A"]))
 
 
+def test_a_late_old_statement_does_not_change_earlier_values() -> None:
+    late = statements(
+        [{"instrument_id": "A", "period_end": "2023-04-15", "available_date": "2024-06-03",
+          "total_assets": 1.0, "shares": 1.0}]
+    )  # fmt: skip
+    plain = FundamentalTable(QUARTERS)
+    extra = FundamentalTable(pd.concat([QUARTERS, late], ignore_index=True))
+    for when in (date(2023, 5, 2), date(2024, 5, 2), date(2024, 6, 2)):
+        pd.testing.assert_frame_equal(plain.at(when, ["A"]), extra.at(when, ["A"]))
+    assert extra.at(date(2024, 6, 3), ["A"]).loc["A", "total_assets"] == 1.0
+
+
+def test_foreign_currency_statements_are_never_priors() -> None:
+    known = FundamentalTable(QUARTERS).at(date(2024, 5, 2), ["A"]).loc["A"]
+    assert known["asset_growth"] == pytest.approx(360 / 300 - 1)
+    foreign = QUARTERS.copy()
+    foreign.loc[0, "currency"] = "EUR"  # The statement a year before 2024 Q1.
+    row = FundamentalTable(foreign).at(date(2024, 5, 2), ["A"]).loc["A"]
+    assert row["total_assets"] == 360.0 and np.isnan(row["asset_growth"])
+
+
 # --- factors -----------------------------------------------------------------------------------
 
 
@@ -171,6 +196,19 @@ def test_fundamental_scores_need_a_close_today() -> None:
     assert set(multifactor_weights(closes, params, fundamental)) == {"A", "C"}
     with pytest.raises(ValueError):
         multifactor_weights(closes, params)
+
+
+def test_a_model_without_price_factors_gets_values() -> None:
+    window: list[float | None] = [100.0] * 253
+    closes = {"A": window, "B": window, "C": [*window[:-1], None]}
+    fundamental = pd.DataFrame(
+        {"roe": [0.1, 0.2, 0.3], "accruals": [1.0, 2.0, 3.0]}, index=list("ABC")
+    )
+    values = factor_values(closes, ("roe", "accruals"), fundamental)
+    # C has no close today.
+    pd.testing.assert_frame_equal(values, fundamental.loc[["A", "B"]])
+    mixed = factor_values(closes, ("momentum", "accruals"), fundamental)
+    assert list(mixed.index) == ["A", "B"] and mixed["accruals"].tolist() == [1.0, 2.0]
 
 
 # --- download and reader -----------------------------------------------------------------------

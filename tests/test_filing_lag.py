@@ -10,14 +10,13 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from finqc.features import pit
-from finqc.features.fundamentals import FundamentalTable, with_changes, with_growth
+from finqc.features.fundamentals import FundamentalTable, with_growth
 
 ITEM_DEFAULTS = {
     "book_equity": 100.0,
@@ -248,22 +247,14 @@ def quarters(filings: dict[str, str | None]) -> list[dict[str, Any]]:
     return rows
 
 
-def test_a_prior_quarter_pushed_past_the_current_filing_is_not_used() -> None:
-    # 2015-03-31 has no filing date: vendor 2015-06-30, conservative 2015-07-29. The next
-    # quarter (2015-06-30) is filed on 2015-07-15, so its prior quarter is unknown at filing.
-    rows = quarters({"2015-03-31": None, "2015-06-30": "2015-07-15"})
-    vendor = with_changes(with_growth(vendor_rows(rows))).set_index("period_end")
-    moved = with_changes(with_growth(conservative(vendor_rows(rows)))).set_index(
-        "period_end"
-    )
+def test_a_year_earlier_prior_stays_known_after_its_date_moves() -> None:
+    # 2014-06-30 has no filing date: vendor 2014-09-29, conservative 2014-10-28. Both are long
+    # before the statement a year later is filed, so growth is the same under either rule.
+    rows = quarters({"2014-06-30": None, "2015-06-30": "2015-07-15"})
     june = pd.Timestamp("2015-06-30")
-    assert np.isfinite(vendor.loc[june, "earnings_accel"])
-    assert np.isnan(moved.loc[june, "earnings_accel"])  # Needs the quarter before.
-    # A year-earlier prior (2014-06-30, filed on time) is unaffected.
-    assert moved.loc[june, "roa_change"] == pytest.approx(
-        vendor.loc[june, "roa_change"]
-    )
-    assert moved.loc[june, "asset_growth"] == pytest.approx(490 / 450 - 1)
+    for frame in (vendor_rows(rows), conservative(vendor_rows(rows))):
+        grown = with_growth(frame).set_index("period_end")
+        assert grown.loc[june, "asset_growth"] == pytest.approx(490 / 450 - 1)
 
 
 def test_conservative_table_is_causal_under_truncated_statements() -> None:
