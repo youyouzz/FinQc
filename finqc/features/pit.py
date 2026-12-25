@@ -44,6 +44,7 @@ from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 Market = Literal["us", "cn"]
@@ -75,8 +76,35 @@ def _duckdb() -> Iterator[duckdb.DuckDBPyConnection]:
         con.execute(f"SET memory_limit='{MEMORY_LIMIT}'")
         con.execute("SET threads=2")
         yield con
+    except duckdb.InvalidInputException as error:  # a damaged file, see `_readable`
+        raise FileNotFoundError(str(error)) from error
     finally:
         con.close()
+
+
+@contextmanager
+def _readable(path: Path) -> Iterator[None]:
+    """A damaged file counts as a missing one, so it costs its own readings and not the report."""
+    try:
+        yield
+    except (OSError, ValueError, KeyError, pa.ArrowException) as error:
+        raise FileNotFoundError(f"unreadable {'/'.join(path.parts[-3:])}") from error
+
+
+def _dated(path: Path) -> pd.DataFrame:
+    """One macro vintage, indexed by observation date (stored vintages never repeat one)."""
+    with _readable(path):
+        frame = pq.read_table(path).to_pandas()
+        frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("date")), name="date")
+        if frame.index.has_duplicates:
+            raise ValueError("repeats an observation date")
+    return frame
+
+
+def _column(frame: pd.DataFrame, source: str, series: str, column: str) -> pd.Series:
+    if column not in frame:
+        raise KeyError(f"{source}/{series} has no column {column!r}: {list(frame)}")
+    return frame[column].astype(float).rename(f"{series}.{column}").sort_index().dropna()
 
 
 def _parquet_glob(folder: Path) -> str:
@@ -199,19 +227,7 @@ def macro(
             raise FileNotFoundError(
                 f"no vintage of {source}/{series} fetched by {cutoff}"
             )
-    table = pq.read_table(vintages[-1][1])
-    if column not in table.column_names:
-        raise KeyError(
-            f"{source}/{series} has no column {column!r}: {table.column_names}"
-        )
-    frame = table.select(["date", column]).to_pandas()
-    index = pd.DatetimeIndex(pd.to_datetime(frame["date"]), name="date")
-    values = pd.Series(
-        frame[column].to_numpy(dtype=float), index=index, name=f"{series}.{column}"
-    )
-    if values.index.duplicated().any():
-        raise ValueError(f"{source}/{series} repeats an observation date")
-    return values.sort_index().dropna()
+    return _column(_dated(vintages[-1][1]), source, series, column)
 
 
 def align(
@@ -339,19 +355,7 @@ def macro_known(
             vintages = eligible
         else:
             vintages, hindsight = vintages[:1], True
-    table = pq.read_table(vintages[-1][1])
-    if column not in table.column_names:
-        raise KeyError(
-            f"{source}/{series} has no column {column!r}: {table.column_names}"
-        )
-    frame = table.select(["date", column]).to_pandas()
-    index = pd.DatetimeIndex(pd.to_datetime(frame["date"]), name="date")
-    values = pd.Series(
-        frame[column].to_numpy(dtype=float), index=index, name=f"{series}.{column}"
-    )
-    values = values.sort_index().dropna()
-    if values.index.duplicated().any():
-        raise ValueError(f"{source}/{series} repeats an observation date")
+    values = _column(_dated(vintages[-1][1]), source, series, column)
     days = published(pd.DatetimeIndex(values.index), release)
     if asof is not None:
         keep = days <= pd.Timestamp(asof)  # type: ignore[arg-type]
@@ -483,9 +487,11 @@ def fundamentals(
     if not vintages:
         raise FileNotFoundError(f"no fundamentals vintage under {folder}")
     filters = None if source_ids is None else [("source_id", "in", source_ids)]
-    statements = pd.read_parquet(vintages[-1][1], filters=filters)
+    with _readable(vintages[-1][1]):
+        statements = pd.read_parquet(vintages[-1][1], filters=filters)
     instruments = root / "market" / market / "clean" / "instruments.parquet"
-    ids = pd.read_parquet(instruments, columns=["instrument_id", "source_id"])
+    with _readable(instruments):
+        ids = pd.read_parquet(instruments, columns=["instrument_id", "source_id"])
     out = statements.merge(ids.dropna().drop_duplicates("source_id"), on="source_id")
     for column in ("period_end", "available_date"):
         out[column] = pd.to_datetime(out[column])
@@ -535,6 +541,8 @@ def _duckdb_spill(root: Path) -> Iterator[duckdb.DuckDBPyConnection]:
         con.execute("SET preserve_insertion_order=false")
         con.execute(f"SET temp_directory='{spill}'")
         yield con
+    except duckdb.InvalidInputException as error:  # a damaged file, see `_readable`
+        raise FileNotFoundError(str(error)) from error
     finally:
         con.close()
         shutil.rmtree(spill, ignore_errors=True)
@@ -683,12 +691,8 @@ def released_frame(
     versions = [v for v in _vintages(folder) if v[0] <= cutoff]
     if not versions:
         raise FileNotFoundError(folder)
-    frame = pq.read_table(versions[-1][1]).to_pandas()
-    index = pd.DatetimeIndex(pd.to_datetime(frame.pop("date")), name="date")
-    if index.has_duplicates:
-        raise ValueError(f"{source}/{series} repeats an observation date")
-    frame.index = index
-    days = published(index, release)
+    frame = _dated(versions[-1][1])
+    days = published(pd.DatetimeIndex(frame.index), release)
     today = pd.Timestamp(cutoff.astimezone(SHANGHAI).date())
     result = frame[days <= today].sort_index()
     result.attrs["vintage"] = versions[-1][1].name
@@ -729,7 +733,9 @@ def china_versions(
     ]
     previous: dict[str, int] = {}
     for path in paths[-1:] if latest_only else paths:
-        for record in pq.read_table(path).to_pylist():
+        with _readable(path):
+            records = pq.read_table(path).to_pylist()
+        for record in records:
             label = record["period"]
             if previous.get(label) == record["id"]:
                 continue

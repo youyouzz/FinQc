@@ -10,7 +10,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from finqc.features import fundamentals, macro, pit, price, regime, stock
+from finqc.features import fundamentals, macro, monitor, pit, price, regime, stock
+from finqc.features import macro_inputs as mi
 from finqc.features.registry import FEATURES
 
 
@@ -197,6 +198,28 @@ def test_macro_reads_latest_or_requested_vintage(tmp_path: Path) -> None:
         pit.macro("fred", "VIXCLS", "pe", root=tmp_path)
 
 
+def test_a_damaged_file_costs_only_its_own_reading(tmp_path: Path) -> None:
+    days = [d.date() for d in pd.bdate_range("2022-01-03", periods=500)]
+    walk = np.random.default_rng(3).normal(4, 1, 500).tolist()
+    for series in ("DGS10", "DGS2"):
+        _write_macro(tmp_path, "fred", series, "20240104T120000Z", {"date": days, "value": walk})
+    now, rule = datetime(2024, 1, 5, tzinfo=UTC), pit.Release("D", 1)
+    path = next((tmp_path / "macro/fred/DGS10").glob("*.parquet"))
+    good, half = path.read_bytes(), path.stat().st_size // 2
+    repeated = pa.table({"date": pa.array([days[0]] * 2, pa.date32()), "value": [1.0, 2.0]})
+    pq.write_table(repeated, path)
+    for damaged in (path.read_bytes(), b"", good[:half], good[:9] + b"\xff" * half + good[9 + half :]):
+        path.write_bytes(damaged)
+        with pytest.raises(FileNotFoundError, match="unreadable"):
+            pit.macro("fred", "DGS10", root=tmp_path)
+        with pytest.raises(FileNotFoundError, match="unreadable"):
+            pit.macro_known("fred", "DGS10", release=rule, root=tmp_path)
+        panel = monitor.macro_panel(
+            [monitor.Series.of(mi.UST10, "10Y"), monitor.Series.of(mi.UST2, "2Y")], now, tmp_path
+        )
+        assert [row.get("value") for row in panel.values()] == [None, walk[-1]]
+
+
 def test_align_applies_the_publication_lag(tmp_path: Path) -> None:
     # Sessions skip Monday 2024-01-15 (holiday); FRED has an observation on it anyway.
     days = ["20240111", "20240112", "20240116", "20240117"]
@@ -263,6 +286,9 @@ def test_us_close_skips_imprecise_rows_and_asof_truncates(tmp_path: Path) -> Non
     assert pit.asof(adjusted, "2024-01-02").tolist() == [460.0]
     with pytest.raises(KeyError):
         pit.close("us", "RSP.US", root=tmp_path)
+    (folder / "daily.parquet").write_bytes(b"PAR1 cut short")
+    with pytest.raises(FileNotFoundError):
+        pit.close("us", "SPY.US", root=tmp_path)
 
 
 def test_cn_index_close_and_sessions(tmp_path: Path) -> None:
