@@ -18,7 +18,7 @@ description: 宏观位置、跨市场资金流向、ETF 净申赎和行业轮动
 | 过去某一天的位置 | `.venv/bin/python -m finqc.research.macro_position --asof YYYY-MM-DD` |
 | 只问资金流、ETF 申赎、行业轮动 | `.venv/bin/python -m finqc.research.market_flows`，按[资金口径](../../docs/market-flows.md)回答 |
 | 美国财政付息、欧元英镑日元兑人民币、近 7/30/90 日利率变化 | `.venv/bin/python -m finqc.research.macro_watch` |
-| 换成美元或港元，折成人民币赚不赚 | 用 china-macro 的 `fx` 命令 |
+| 换成美元或港元，折成人民币赚不赚 | 上一行的命令或 `--flows` 报告里的“美元、港元现金折成人民币”表。自定买入价、期末汇率或成本时用 china-macro 的 `fx` |
 
 - `--fetch` 联网要几分钟，把命令超时设到 10 分钟，或放到后台等它结束。用户只看已有数据，或者别人正在更新数据时，不加。
 - 抓取失败时沿用旧值，首行和"数据"小节会列出，写进数据说明。不要因此中止，也不要去找密钥。

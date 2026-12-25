@@ -56,6 +56,8 @@ description: 在 FinQc 更新、分析和离线复盘中国宏观公报，覆盖
 
 ## 换汇情景
 
+过去一年持有美元或港元现金折成人民币的结果、当前短端利差和一年盈亏平衡汇率，直接看[宏观跟踪表](../../docs/long-term-research.md#每期宏观跟踪)里的“美元、港元现金折成人民币”。`fx` 只算自定情景：
+
 ```bash
 .venv/bin/python -m finqc.research.china_macro fx --currency USD --entry 6.80 --exit 6.55 --foreign-return 3 --cny-return 1.5 --cost 0.4
 .venv/bin/python -m finqc.research.china_macro fx --currency HKD --entry 0.87 --entry 0.85 --foreign-return 4

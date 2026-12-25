@@ -5,16 +5,25 @@ from __future__ import annotations
 import argparse
 import json
 from collections import defaultdict
-from collections.abc import Collection
-from datetime import datetime
+from collections.abc import Callable, Collection
+from datetime import date, datetime
+from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
+import pandas as pd
+
+from finqc.features import macro_inputs as mi
 from finqc.features import macro_watch as indicators
 from finqc.features import pit
 from finqc.features.basic_stats import percent_change
+from finqc.models.china_macro import fx_return, fx_stats, year_ago
 from finqc.research.archive import LOCAL
 
-VERSION = "macro-review@2"
+#: @3: what a year in dollar or Hong Kong dollar cash came to in yuan.
+VERSION = "macro-review@3"
+#: Cash in the yuan account: quote field, name, short rate and months per deposit.
+CASH = (("usd_cny", "美元", mi.UST3M, 3), ("hkd_cny", "港元", mi.HIBOR_1M, 1))
 FX_MOVE = 1.0
 RATE_MOVE = 25.0
 STATE = {
@@ -136,8 +145,127 @@ def build(
             row["prior_value"] = prior["value"]
         if _qualifies(key, row, prior):
             alerts.append(key)
-    result.update(review_version=VERSION, alerts=alerts)
+    result.update(review_version=VERSION, alerts=alerts, yuan=yuan_account(when, root))
     return result
+
+
+def _rate(
+    values: pd.Series, published: pd.DatetimeIndex, limit: int, period: str
+) -> Callable[[date], float | None]:
+    """The last rate published by a day, or None when that one is stale."""
+
+    def on(day: date) -> float | None:
+        known = values[published <= pd.Timestamp(day)]
+        if known.empty or pit.stale_on(known.index[-1].date(), day, limit, period):
+            return None
+        return float(known.iloc[-1])
+
+    return on
+
+
+def _interest(
+    rate: Callable[[date], float | None], start: date, end: date, months: int
+) -> float | None:
+    """Percent earned by deposits of `months`, each at the rate published by its first day."""
+    days = [d.date() for d in pd.date_range(start, end, freq=pd.DateOffset(months=months))]
+    total = 1.0
+    for first, last in pairwise(dict.fromkeys([*days, end])):
+        quote = rate(first)
+        if quote is None:
+            return None
+        total *= 1 + quote / 100 * (last - first).days / 365
+    return 100 * (total - 1)
+
+
+def yuan_account(when: datetime, root: Path = pit.DATA) -> dict[str, Any]:
+    """A year of dollar and Hong Kong dollar cash in yuan, against yuan cash, and the rate at which
+    the next year breaks even. Both ends are central parities of the same calendar day."""
+    data = pit.china_releases(["safe_fx", "pbc_money"], when, root=root)
+    quotes = {
+        day: r["values"]
+        for day, r in data.get("safe_fx", {}).items()
+        if all(key in r["values"] for key, *_ in CASH)
+    }
+    today = when.astimezone(LOCAL).date()
+    if not quotes or pit.stale_on(
+        date.fromisoformat(max(quotes)), today, mi.BULLETIN_MAX_AGE["D"]
+    ):
+        return {}
+    end = date.fromisoformat(max(quotes))
+    start = year_ago(end)
+    money = {
+        p: r for p, r in sorted(data.get("pbc_money", {}).items()) if "interbank_rate" in r["values"]
+    }
+    yuan = _rate(
+        pd.Series(
+            [r["values"]["interbank_rate"] for r in money.values()],
+            index=pd.PeriodIndex(list(money), freq="M").to_timestamp(),
+            dtype=float,
+        ),
+        pd.DatetimeIndex([r["published"] for r in money.values()]),
+        mi.BULLETIN_MAX_AGE["M"],
+        "M",
+    )
+    home, home_now = _interest(yuan, start, end, 1), yuan(today)
+    rows = []
+    for key, name, raw, months in CASH:
+        stats = fx_stats({day: values[key] for day, values in quotes.items()})
+        spot, change = stats["rate"], stats["changes"].get("1年")
+        row: dict[str, Any] = {"name": name, "rate": spot}
+        if change is not None:
+            row.update(change=change, start_rate=spot / (1 + change / 100))
+        rows.append(row)
+        try:
+            series = pit.released(
+                raw.source, raw.series, raw.release, when, raw.column, root=root
+            )
+        except (FileNotFoundError, KeyError):
+            continue
+        out = pit.published(pd.DatetimeIndex(series.index), raw.release)
+        rate = _rate(series, out, mi.max_age(raw.release), raw.release.period)
+        row["interest"], row["now"] = _interest(rate, start, end, months), rate(today)
+        if None not in (change, row["interest"], home):
+            past = fx_return([row["start_rate"]], spot, row["interest"], home, 0, 100)
+            row.update(total=past["cny_return"], excess=past["vs_domestic_cny"])
+        if None not in (row["now"], home_now):
+            ahead = fx_return([spot], spot, row["now"], home_now, 0, 100)
+            row.update(gap=row["now"] - home_now, break_even=ahead["break_even"])
+    return {
+        "start": start.isoformat(), "end": end.isoformat(),
+        "home": home, "home_now": home_now, "rows": rows,
+    }
+
+
+def _yuan_table(account: dict[str, Any]) -> list[str]:
+    title = ["### 美元、港元现金折成人民币", ""]
+    if not account:
+        return [*title, "缺近期中间价，本期不算。", ""]
+    rows, home, now = account["rows"], account["home"], account["home_now"]
+
+    def line(label: str, key: str, text: Callable[[dict], str]) -> str:
+        cells = (text(r) if r.get(key) is not None else "—" for r in rows)
+        return f"|{label}|" + "|".join(cells) + "|"
+
+    return [
+        *title,
+        f"|{account['start']} → {account['end']}|" + "|".join(r["name"] for r in rows) + "|",
+        "|---|" + "---:|" * len(rows),
+        line("中间价", "change", lambda r: (
+            f"{r['start_rate']:.4f} → {r['rate']:.4f}，{r['change']:+.2f}%")),
+        line("外币利息", "interest", lambda r: f"{r['interest']:+.2f}%"),
+        line("折成人民币", "total", lambda r: f"**{r['total']:+.1f}%**"),
+        line("比人民币现金" + (f"（{home:+.2f}%）" if home is not None else ""), "excess",
+             lambda r: f"{r['excess']:+.1f} 个百分点"),
+        line("现在的短端利差（年化）", "gap",
+             lambda r: f"{r['gap']:+.1f} 个百分点（{r['now']:.2f} − {now:.2f}）"),
+        line("一年盈亏平衡汇率", "break_even", lambda r: (
+            f"{r['break_even']:.4f}（较现价 {100 * (r['break_even'] / r['rate'] - 1):+.1f}%）")),
+        "",
+        "美元按 3 个月美债、港元按 1 个月 HIBOR、人民币按银行间同业拆借月均利率滚动，"
+        + "各取滚动日已公布的值。盈亏平衡假设三个利率一年不变：一年后外币低于这个汇率，"
+        + "就不如持有人民币现金。未计换汇成本，往返每 0.4% 把它抬高约 0.4%。只描述，不预测汇率。",
+        "",
+    ]
 
 
 def matching(
@@ -303,7 +431,7 @@ def render(panel: dict, *, compact: bool = False, preview: bool = False) -> str:
         if preview:
             status = f"{sum('value' in rows[k] for k in grouped[topic])}/{len(grouped[topic])}"
         lines.append(f"|{title}|{'<br>'.join(summary) or '缺数据'}|{status}|")
-    lines.append("")
+    lines.extend(["", *_yuan_table(panel["yuan"])])
     if compact:
         lines.extend(
             ["", "<details><summary>查看完整指标、各期变化与来源</summary>", ""]

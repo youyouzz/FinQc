@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -346,3 +346,60 @@ def test_fixing_compares_quote_values_not_vintage_names(tmp_path):
     row = second["rows"]["cn:safe_fx.usd_cny"]
     assert row["state"] == "same" and row["windows"]["7"]["change"] == pytest.approx(1)
     assert not second["alerts"]
+
+
+def yuan_inputs(root):
+    """The dollar goes from 7.2 to 6.8 between the two anniversaries. The other quotes and rates
+    are decoys that a month-end grid or a look ahead would pick up."""
+    quotes = {"2025-12-23": 7.2, "2025-12-31": 9.0, "2026-11-30": 9.0, "2026-12-24": 6.8}
+    bulletin(
+        root, "safe_fx", {d: {"usd_cny": v, "hkd_cny": v / 8} for d, v in quotes.items()}
+    )
+    days = pd.date_range("2025-12-01", "2026-12-23")
+    bills = [4.0 if d < pd.Timestamp("2026-06-24") else 8.0 for d in days]
+    market(root, mi.UST3M, days, bills)
+    market(root, mi.HIBOR_1M, days, [2.0] * len(days))
+    file = root / "macro" / "cn_official" / "pbc_money"
+    months = pd.period_range("2025-10", "2026-11", freq="M")
+    bulletin(root, "pbc_money", {str(m): {"interbank_rate": 1.5} for m in months})
+    for path in file.glob("*.parquet"):  # each month is out on the 14th of the next one
+        frame = pd.read_parquet(path)
+        frame["published"] = [f"{pd.Period(p, 'M') + 1}-14" for p in frame["period"]]
+        frame.to_parquet(path, index=False)
+
+
+def test_yuan_account_runs_between_anniversaries_on_rates_already_out(tmp_path):
+    yuan_inputs(tmp_path)
+    account = review.build(NOW, tmp_path)["yuan"]
+    dollar, hong_kong = account["rows"]
+    assert (account["start"], account["end"]) == ("2025-12-24", "2026-12-24")
+    assert dollar["start_rate"] == pytest.approx(7.2)
+    # Four deposits. The one of 24 June still gets the bill rate of the 23rd.
+    grown = 1.0
+    ends = [date(2025, 12, 24), *(date(2026, m, 24) for m in (3, 6, 9, 12))]
+    for rate, first, last in zip((4, 4, 4, 8), ends, ends[1:], strict=False):
+        grown *= 1 + rate / 100 * (last - first).days / 365
+    assert dollar["interest"] == pytest.approx(100 * (grown - 1))
+    assert dollar["total"] == pytest.approx(100 * (grown * 6.8 / 7.2 - 1))
+    assert dollar["excess"] == pytest.approx(dollar["total"] - account["home"])
+    assert dollar["break_even"] == pytest.approx(6.8 * 1.015 / 1.08)
+    assert hong_kong["interest"] == pytest.approx(2.02, abs=0.01)
+    text = review.render(review.build(NOW, tmp_path), compact=True)
+    assert "|2025-12-24 → 2026-12-24|美元|港元|" in text.split("<details>")[0]
+    assert "|7.2000 → 6.8000，-5.56%|" in text
+
+
+def test_yuan_account_leaves_gaps_instead_of_guessing(tmp_path):
+    assert "缺近期中间价" in review.render(review.build(NOW, tmp_path))
+    yuan_inputs(tmp_path)
+    for path in (tmp_path / "macro" / mi.HIBOR_1M.source / mi.HIBOR_1M.series).iterdir():
+        path.unlink()
+    market(tmp_path, mi.HIBOR_1M, ["2025-12-24", "2026-12-23"], [2, 3])
+    dollar, hong_kong = (panel := review.build(NOW, tmp_path))["yuan"]["rows"]
+    assert hong_kong["interest"] is None and "total" not in hong_kong
+    assert hong_kong["now"] == 3 and hong_kong["break_even"] < hong_kong["rate"]
+    assert dollar["total"] is not None
+    line = next(x for x in review.render(panel).splitlines() if x.startswith("|外币利息|"))
+    assert line.endswith("%|—|")
+    later = review.build(NOW + timedelta(days=30), tmp_path)
+    assert later["yuan"] == {}

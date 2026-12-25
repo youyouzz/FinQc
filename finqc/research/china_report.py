@@ -24,9 +24,9 @@ import re
 from datetime import date
 
 from finqc.models import china_macro, cohort_factors, demography
-from finqc.models.china_macro import baselines, forward, fx_return, fx_stats, growth
+from finqc.models.china_macro import baselines, forward, fx_stats, growth
 
-VERSION = "china_macro_report@1"
+VERSION = "china_macro_report@2"
 
 TITLES = {
     "safe_fx": "美元与港元",
@@ -106,26 +106,9 @@ def rate_table(rows: dict):
         f"\n两项中间价折算约 **{cross:.4f} 港元/美元**。两种资产都承受人民币升值风险。"
         "分位为历史报价不高于当前价的比例。"
     )
-    yield "\n#### 同一持有期的换汇压力测试\n"
     yield (
-        "示例假设外币资产收益 3%，人民币收益 1.5%，往返综合成本 0.4%。"
-        "两种外币分别测算，不代表可成交利率。"
-    )
-    yield "\n|币种|外币跌 5%|汇率不变|外币涨 5%|追平人民币收益的期末汇率|"
-    yield "|---|---:|---:|---:|---:|"
-    for key, name in (("usd_cny", "美元"), ("hkd_cny", "港元")):
-        q = v[key]
-        sims = [fx_return([q], q * ratio, 3, 1.5, 0.4, 1) for ratio in (0.95, 1, 1.05)]
-        yield (
-            f"|{name}|"
-            + "|".join(f"{s['cny_return']:+.2f}%" for s in sims)
-            + f"|{sims[1]['break_even']:.5f}|"
-        )
-    yield "\n表内为人民币计价的名义总回报。汇率下跌时，外币收益可能不足以抵消汇兑损失。"
-    threshold = (1.015 / 1.03 - 1) * 100
-    yield (
-        "\n若比较立即换汇与先持有人民币一个周期，假设两方案换汇成本相同，此后外币收益也相同，"
-        f"等待结束时的购汇价格需比今天低约 {abs(threshold):.2f}%，才能弥补示例中的利差。"
+        "\n过去一年折成人民币的回报和盈亏平衡汇率见宏观跟踪（`finqc.research.macro_watch`），"
+        "自定情景用 `finqc.research.china_macro fx`。"
     )
 
 

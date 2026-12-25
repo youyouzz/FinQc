@@ -144,7 +144,7 @@ def _coverage(data):
 
 
 def test_version_and_titles() -> None:
-    assert cr.VERSION == "china_macro_report@1"
+    assert cr.VERSION == "china_macro_report@2"
     assert next(iter(cr.TITLES)) == "safe_fx" and cr.TITLES["nbs_year"] == "人口"
 
 
@@ -306,13 +306,13 @@ def test_population_section_delegates_to_demography(monkeypatch) -> None:
     assert body.endswith("\n\n分龄") and seen == [(rows, "2026-12-24")]
 
 
-def test_fx_section_rates_and_stress_test() -> None:
+def test_fx_section_rates() -> None:
     rows = _fx()
     body = cr.section("safe_fx", FEEDS["safe_fx"], rows, "2026-12-24")
     assert body.startswith("观察期 **2026-12-23**")
     assert "|美元|7|" in body and "|港元|0.9|" in body
     assert "**7.7778 港元/美元**" in body
-    assert "#### 同一持有期的换汇压力测试" in body
+    assert "macro_watch" in body  # the year's actual return is computed once, over there
     assert "|指标|本期|" not in body  # FX section has no generic table
     # Under three years of history: no percentile is shown.
     assert body.count("|—|—|—|") == 2
