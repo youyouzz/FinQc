@@ -194,6 +194,7 @@ def _synthetic(root: Path, cut: pd.Timestamp | None = None) -> None:
             "y10": walk(days[days >= "1997-08-07"], 4.5, 0.02)}
     _store(root, "bundesbank", "bund", {k: keep(s) for k, s in bund.items()})
     _store(root, "fred", "IRLTLT01DEM156N", v(walk(months, 6.0, 0.1)))
+    _store(root, "fred", "IRLTLT01FRM156N", v(walk(months, 8.0, 0.1)))
     _store(root, "fred", "IRLTLT01ITM156N", v(walk(months[months >= "1991-03-01"], 9.0, 0.1)))
     _store(root, "eurostat", "hicp_core_ea", v(walk(months[months >= "2000-12-01"], 1.5, 0.1)))
 
@@ -222,6 +223,7 @@ PIT_FACTORS = (
     "mp_ea_pol_real",
     "mp_ea_pol_bund10",
     "mp_ea_mkt_btp_bund",
+    "mp_ea_mkt_oat_bund",
     "mp_jp_pol_chg6m",
     "mp_jp_pol_curve",
     "mp_uk_pol_chg6m",

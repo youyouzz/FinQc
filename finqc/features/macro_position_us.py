@@ -17,8 +17,9 @@ Publication rules (calendar days after the period ends; conservative where the s
 daily FRED market series next day; weekly claims Thursday after the week (5 days); H.4.1
 balance sheet the next day; CPI ~15 days; PCE from 22 days; payrolls / unemployment / Sahm the
 first Friday (7 days); Michigan final at month end; Cleveland Fed model series at month end;
-World Bank Pink Sheet ~5 days; HLW ~150 days after the quarter (2026Q2 came out 11-27); DKW
-updated monthly about 24 days late; Kim–Wright ~1 week late.
+BIS effective exchange rates from mid-month (22); World Bank Pink Sheet ~5 days; HLW ~150 days after
+the quarter (2026Q2 came out 11-27); DKW updated monthly about 24 days late; Kim–Wright ~1 week
+late.
 """
 
 from __future__ import annotations
@@ -112,6 +113,7 @@ INPUTS: tuple[Input, ...] = (
     # dollar, liquidity, funding
     Input.of("usd", mi.USD_BROAD, "B", "H.10 broad dollar, weekly; revised with trade weights",
              max_age=17),
+    _fred("usd_reer", "RBUSBIS", R("M", 22), "B", "BIS real broad index, revised slightly"),
     Input.of("usdjpy", mi.USDJPY, "A", "H.10 noon rate, released weekly", max_age=17),
     Input.of("usdcny", mi.CNY_FIXING, "A", "central parity, beside the dollar alert only"),
     Input.of("sofr", mi.SOFR, "A"),
@@ -301,6 +303,9 @@ FACTORS: tuple[Factor, ...] = (
       lambda c: c.known(c.obs("usd").pct(6)), note="dollar_state@1"),
     F("mp_liq_usd_3m", "liq", "广义美元 3 个月变化", "%", ("usd",),
       lambda c: c.known(c.obs("usd").pct(3)), note="fx_pressure：>+4% 报警"),
+    F("mp_liq_usd_reer", "liq", "美元实际有效汇率（BIS，2020 = 100）", "", ("usd_reer",),
+      lambda c: c.known("usd_reer"), decimals=1,
+      note="1994 年起，对一篮子货币并扣除物价差。看的是贵贱，不是涨跌；贵不等于会跌"),
     F("mp_liq_usdjpy_3m", "liq", "USD/JPY 3 个月变化", "%", ("usdjpy",),
       lambda c: c.known(c.obs("usdjpy").pct(3)), direction=-1, note="日元急升 = 去杠杆压力"),
     F("mp_liq_sofr_iorb", "liq", "SOFR − IORB", "pp", ("sofr", "iorb"),

@@ -376,7 +376,7 @@ POSITION_FRED = (
     # credit, stress, volatility
     "DBAA", "BAA", "VXVCLS", "GVZCLS", "NFCI",
     # dollar, liquidity, funding
-    "DTWEXBGS", "DEXJPUS", "SOFR", "IORB", "WALCL", "WDTGAL", "RRPONTSYD",
+    "DTWEXBGS", "RBUSBIS", "DEXJPUS", "SOFR", "IORB", "WALCL", "WDTGAL", "RRPONTSYD",
     # commodities
     "DCOILBRENTEU",
     # Long-horizon research (opt-in, not part of DAILY).

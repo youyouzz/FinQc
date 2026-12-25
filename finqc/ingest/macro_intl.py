@@ -365,7 +365,8 @@ SOURCES = {
 
 #: FRED series the international factors read (fetched by `macro.py`'s FRED source).
 FRED_SERIES = (
-    "ECBDFR", "ECBASSETSW", "IRLTLT01DEM156N", "IRLTLT01ITM156N", "DEXUSEU",  # euro area
+    "ECBDFR", "ECBASSETSW", "IRLTLT01DEM156N", "IRLTLT01FRM156N", "IRLTLT01ITM156N",  # euro area
+    "DEXUSEU",
     "JPNASSETS", "IRSTCI01JPM156N", "CPALTT01JPM659N", "JPNCPICORMINMEI",  # Japan
     "LRHUTTTTJPM156S",
     "DEXUSUK",  # UK

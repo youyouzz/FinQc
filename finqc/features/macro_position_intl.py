@@ -22,8 +22,8 @@ Each economy gets the same three blocks, with the same definitions where the dat
   report sets it against the 2% target beside the US reading. Headline is shown.
 - ``{ea,jp,uk}_mkt`` jobs, funding and markets (checklist): unemployment and its 12-month
   change, the central bank's balance sheet and the local equity market seen through its US-listed
-  ETF (euro area, Japan), and for the euro area the BTP–Bund spread. The currencies are in the
-  US block (broad dollar, yen).
+  ETF (euro area, Japan), and for the euro area the Italian and French spreads over Bunds. The
+  currencies are in the US block (broad dollar, yen).
 
 A cross-country checklist (``xc``) holds Treasury spreads over the 10-year JGB and the 2-year
 Bund, the UK–US real-yield gap and the breadth of policy moves across the Fed, ECB, BoJ and BoE; a table
@@ -82,6 +82,8 @@ INPUTS: tuple[Input, ...] = (
         column="y10"),
     _in("ea_de10_m", "fred", "IRLTLT01DEM156N", R("M", 40), "A",
         "OECD German long-term rate, monthly average (1956+)"),
+    _in("ea_fr10_m", "fred", "IRLTLT01FRM156N", R("M", 40), "A",
+        "OECD French long-term rate, monthly average (1960+)"),
     _in("ea_it10_m", "fred", "IRLTLT01ITM156N", R("M", 40), "A",
         "OECD Italian long-term rate, monthly average (1991+)"),
     Input.of("ea_hicp", mi.EA_HICP, "B", "HICP y/y, flash for the latest month"),
@@ -217,10 +219,12 @@ def _level(key: str) -> Callable[[Context], Known]:
     return lambda ctx: ctx.known(key)
 
 
-def _btp_bund(ctx: Context) -> Known:
-    """From 1999: before the euro the spread was mostly lira risk."""
-    known = ctx.known("ea_it10_m") - ctx.known("ea_de10_m")
-    return Known(known.v.where(known.d >= pd.Timestamp("1999-01-01")), known.d)
+def _over_bund(key: str) -> Callable[[Context], Known]:
+    """10-year spread over Germany, from 1999: before the euro it was mostly currency risk."""
+    def run(ctx: Context) -> Known:
+        known = ctx.known(key) - ctx.known("ea_de10_m")
+        return Known(known.v.where(known.d >= pd.Timestamp("1999-01-01")), known.d)
+    return run
 
 
 #: Policy moves of at least this size over six months count as hiking / cutting. Bank Rate, the
@@ -294,7 +298,10 @@ FACTORS: tuple[Factor, ...] = (
       _pct_change12("ea_assets"), direction=-1, decimals=1,
       note="ECB 周报（FRED ECBASSETSW）；收缩 = 偏紧"),
     F("mp_ea_mkt_btp_bund", "2", "ea_mkt", "意大利 − 德国 10Y 利差", "pp",
-      ("ea_it10_m", "ea_de10_m"), _btp_bund, note="OECD 月均，取 1999 年起（此前含里拉汇率风险），比日度晚约 6 周"),
+      ("ea_it10_m", "ea_de10_m"), _over_bund("ea_it10_m"), note="OECD 月均，取 1999 年起（此前含里拉汇率风险），比日度晚约 6 周"),
+    F("mp_ea_mkt_oat_bund", "1", "ea_mkt", "法国 − 德国 10Y 利差", "pp",
+      ("ea_fr10_m", "ea_de10_m"), _over_bund("ea_fr10_m"),
+      note="OECD 月均，取 1999 年起，比日度晚约 6 周"),
     F("mp_ea_mkt_fez_dd", "1", "ea_mkt", "FEZ（欧洲斯托克 50，美元计）距 252 日高点", "%",
       ("ea_fez",), _drawdown("ea_fez"), decimals=1, note="本地 IndexOne，2010 年起；含汇率"),
     # --- Japan: policy and rates

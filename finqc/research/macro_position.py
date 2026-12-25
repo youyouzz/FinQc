@@ -87,7 +87,8 @@ from finqc.research.archive import LOCAL
 #: @5: alerts follow the days, not the month ends; stale and unrefreshed data show on the first
 #: screen, with the credit spreads (no longer voting), core inflation and the last 30 days' changes.
 #: @6: 13 factors that no label, check or alert used are gone; a label names its lost votes.
-VERSION = "macro_position_report@6"
+#: @7: the dollar's real effective rate and the French spread over Bunds.
+VERSION = "macro_position_report@7"
 REGIONS: dict[str, FactorSet] = {name: module.FACTOR_SET for name, module in subjects.FACTOR_SETS}
 DEFAULT_REGIONS = tuple(REGIONS)
 
