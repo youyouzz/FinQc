@@ -286,13 +286,6 @@ def kcoalesce(*items: Known) -> Known:
     return Known(v, d)
 
 
-def kmean(*items: Known) -> Known:
-    """Mean of known series where all are present."""
-    v = pd.concat([k.v for k in items], axis=1).mean(axis=1, skipna=False)
-    d = pd.concat([k.d for k in items], axis=1).min(axis=1, skipna=False)
-    return Known(v, d)
-
-
 # ---------------------------------------------------------------------------------------------
 # Observation series: transforms by observation date, before placing on the grid
 

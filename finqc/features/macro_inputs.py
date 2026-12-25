@@ -18,8 +18,9 @@ percentiles, so changing one rewrites history.
 
 How each consumer reads a series (strict `pit.released` or the look-back `pit.macro_known`), its
 analysis grade, labels, display unit and transforms (y/y, monthly resampling) stay with the
-consumer. A series used by one consumer only stays there too. `tests/test_macro_inputs.py` fails
-when two consumers define the same column apart.
+consumer. A series used by one consumer only stays there too, unless a weekly row or an
+official-vs-vendor check links to it: their `raw:` subject ids are made from this list.
+`tests/test_macro_inputs.py` fails when two consumers define the same column apart.
 """
 
 from __future__ import annotations

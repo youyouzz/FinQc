@@ -431,6 +431,8 @@ def test_weekly_fetch_shares_one_plan_and_checks_official_once(tmp_path, monkeyp
     assert plan["etf"].count("SPY.US") == 1
     assert frozenset(plan["etf"]) == report.ISSUER_FUNDS
     assert plan["fred"].count("DGS10") == 1
+    # The vendor copies the bulletins are checked against have no other download.
+    assert all(r.series in plan[r.source] for _, _, r, _ in macro_position.china_macro.official.PAIRS)
     assert [r["source"] for r in result if not r["ok"]] == ["cn_official"]
 
 

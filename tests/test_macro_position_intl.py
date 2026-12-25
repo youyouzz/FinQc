@@ -222,10 +222,10 @@ PIT_FACTORS = (
     "mp_ea_pol_real",
     "mp_ea_pol_bund10",
     "mp_ea_mkt_btp_bund",
-    "mp_jp_pol_call",
+    "mp_jp_pol_chg6m",
     "mp_jp_pol_curve",
     "mp_uk_pol_chg6m",
-    "mp_xc_us_de10",
+    "mp_xc_us_jp10",
     "mp_xc_policy_breadth",
 )
 
@@ -263,13 +263,12 @@ def test_factor_history_does_not_change_when_later_data_arrives(
 def test_monthly_call_rate_stands_in_before_the_daily_one(tmp_path: Path) -> None:
     _synthetic(tmp_path)
     ctx = Context(intl.FACTOR_SET.inputs, "2020-12-31", root=tmp_path, loaders={})
-    reading = read_factor(FACTORS["mp_jp_pol_call"], ctx)
+    rate = intl.jp_policy(ctx).v
     # The history keeps the OECD months before 1998 (not blanked by the daily series' cap).
-    assert reading.windows[0].start == "1985-09-30"
-    assert reading.history["1990-01-31":"1997-12-31"].notna().all()
-    daily = ctx.obs("jp_call").values
-    assert reading.value == pytest.approx(daily.iloc[-1])
-    assert not reading.stale
+    assert rate.first_valid_index() == pd.Timestamp("1985-09-30")
+    assert rate["1990-01-31":"1997-12-31"].notna().all()
+    assert rate.iloc[-1] == pytest.approx(ctx.obs("jp_call").values.iloc[-1])
+    assert not read_factor(FACTORS["mp_jp_pol_chg6m"], ctx).stale
 
 
 def test_policy_breadth_counts_hikers_minus_cutters(tmp_path: Path) -> None:

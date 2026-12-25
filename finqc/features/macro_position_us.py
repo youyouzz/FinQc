@@ -45,7 +45,6 @@ from finqc.features.macro_position import (
     combine,
     kchange,
     kcoalesce,
-    kmean,
     midrank_percentile,
 )
 
@@ -76,7 +75,6 @@ INPUTS: tuple[Input, ...] = (
     _fred("sep_lr", "FEDTARMDLR", D1, "B", "SEP longer-run median (quarterly meetings)",
           max_age=100),
     _fred("exp10", "EXPINF10YR", R("M", 0), "B", "Cleveland Fed model; ALFRED shows few revisions"),
-    _fred("exp1", "EXPINF1YR", R("M", 0), "B"),
     _fred("clev_real10", "REAINTRATREARAT10Y", R("M", 0), "B"),
     Input("hlw", "hlw", "estimates", R("Q", 150), "C", column="rstar", max_age_days=330,
           note="NY Fed HLW r*, one-sided but re-estimated each release"),
@@ -146,16 +144,6 @@ def ff_mid(ctx: Context, months_back: int = 0) -> Known:
 def real10_proxy(ctx: Context) -> Known:
     """10Y nominal minus Cleveland Fed 10Y expected inflation (one definition since 1982)."""
     return ctx.known("dgs10") - ctx.known("exp10")
-
-
-def real10(ctx: Context) -> Known:
-    """10Y real yield: TIPS from 2003, nominal minus Cleveland 10Y expected inflation before."""
-    proxy = ctx.known("dgs10") - ctx.known("exp10")
-    return kcoalesce(ctx.known("tips10"), proxy)
-
-
-def rstar(ctx: Context) -> Known:
-    return kmean(ctx.known("hlw"), ctx.known("lm"))
 
 
 def baa_spread(ctx: Context) -> Known:
@@ -251,9 +239,6 @@ FACTORS: tuple[Factor, ...] = (
       note="长样本的实际利率口径；比 TIPS 低一个流动性溢价（见 mp_pol_tips_liq_gap）"),
     F("mp_pol_curve", "pol", "10Y − 3M 曲线", "pp", ("curve",), lambda c: c.known("curve"),
       direction=-1, anchor=Anchor(0.0, "0 = 倒挂线")),
-    F("mp_pol_real10_rstar", "pol", "10Y 实际利率 − r*（HLW/LM 均值）", "pp",
-      ("tips10", "dgs10", "exp10", "hlw", "lm"), lambda c: real10(c) - rstar(c),
-      note="C 级：r* 是事后重估值；跨模型区间见分解表"),
     F("mp_pol_tp_kw", "pol", "10Y 期限溢价（Kim–Wright）", "pp", ("kw_tp",),
       lambda c: c.known("kw_tp")),
     F("mp_pol_tips_liq_gap", "pol", "TIPS − 克利夫兰实际利率（流动性异常）", "pp",

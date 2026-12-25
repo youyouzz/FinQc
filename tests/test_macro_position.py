@@ -346,6 +346,7 @@ def test_grade_c_and_stale_members_do_not_vote() -> None:
     ]
     state = report.pillar_state(PILLAR, members)
     assert state.members == ["live"] and state.label == "偏松"
+    assert state.note == "缺 1 票"  # the stale one; a grade-C reading never had a vote
 
 
 # ---------------------------------------------------------------------------------------------
@@ -476,7 +477,7 @@ def test_us_factor_set_is_consistent() -> None:
     # (since macro_position_report@2; notebooks/macro_position_coherence.py).
     assert fs.pillars["pol"].kind == "checklist"
     assert [c for c, p in fs.pillars.items() if p.kind == "pillar"] == ["inf", "gro", "cred", "val"]
-    assert report.VERSION == "macro_position_report@5"
+    assert report.VERSION == "macro_position_report@6"
 
 
 # ---------------------------------------------------------------------------------------------

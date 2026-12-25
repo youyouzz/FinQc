@@ -48,7 +48,10 @@ def test_columns_defined_twice_come_from_the_catalog_with_one_release() -> None:
 def test_every_catalog_entry_is_shared() -> None:
     uses = _uses()
     for name, raw in CATALOG.items():
-        assert len(uses[raw.key]) >= 2, f"{name} has one user; keep it with that user"
+        users = [who for who, _ in uses[raw.key]]
+        # Weekly rows and China checks carry the entry's `raw:` subject id.
+        linked = any(who.startswith(("weekly:", "china:")) for who in users)
+        assert linked or len(users) >= 2, f"{name} has one user; keep it with that user"
 
 
 def test_monitor_and_map_share_the_expected_columns() -> None:
@@ -86,13 +89,6 @@ def test_pink_sheet_columns_share_one_release() -> None:
         i.release for i in INPUTS if (i.source, i.series) == ("worldbank", "cmo")
     }
     assert releases == {mi.pink_sheet("x", "").release}
-
-
-def test_vendor_checks_read_the_map_definitions() -> None:
-    by_column = {(i.source, i.series, i.column): i for i in cnhk.INPUTS}
-    for _, _, raw, _ in china_macro.PAIRS:
-        spec = by_column[(raw.source, raw.series, raw.column)]
-        assert spec.release == raw.release
 
 
 def test_constructors_copy_the_raw_fields_and_keep_consumer_choices() -> None:

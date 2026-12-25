@@ -22,7 +22,8 @@ Rules (docs/macro-position/audit_design.md §A.2):
 
 - pillar label: per window, the median of members' signed scores (percentile − 50) × direction;
   all windows ≥ +20 → high word, all ≤ −20 → low word; extreme members (E ≥ 40) on both sides →
-  "分歧"; otherwise "中性". Grade-C (model, no vintages) and stale members never vote.
+  "分歧"; otherwise "中性". Grade-C (model, no vintages) and stale members never vote; the label
+  names the votes it lost to stale or missing data.
 - checklist panels only count extreme members (headline factors, as in the extremes list);
   nothing is summed across them.
 - the credit spreads do not vote; the first screen shows them, and core inflation against 2%, in
@@ -85,7 +86,8 @@ from finqc.research.archive import LOCAL
 #: @4 (2026-12-24): a stale reading gives no verdict in the checks and alerts.
 #: @5: alerts follow the days, not the month ends; stale and unrefreshed data show on the first
 #: screen, with the credit spreads (no longer voting), core inflation and the last 30 days' changes.
-VERSION = "macro_position_report@5"
+#: @6: 13 factors that no label, check or alert used are gone; a label names its lost votes.
+VERSION = "macro_position_report@6"
 REGIONS: dict[str, FactorSet] = {name: module.FACTOR_SET for name, module in subjects.FACTOR_SETS}
 DEFAULT_REGIONS = tuple(REGIONS)
 
@@ -248,6 +250,11 @@ def pillar_state(
         note = "、".join(
             f"{WINDOW_NAMES[name]}{p.high if m > 0 else p.low}"
             for (name, *_), m in zip(WINDOWS, medians) if abs(m) >= LABEL_THRESHOLD)
+    # A lost vote can turn the label, so the label says so.
+    lost = sum(unusable(r) not in ("", NOT_YET) for r in members
+               if r.factor.direction and (r.missing or r.grade != "C"))
+    if voting and lost:
+        note = "、".join(x for x in (note, f"缺 {lost} 票") if x)
     return PillarState(p.code, p.name, p.region, label, medians, [r.factor.id for r in voting],
                        hi, lo, note)
 
@@ -845,6 +852,8 @@ def fetch(regions: Sequence[str], root: Path = pit.DATA, *, flows: bool = False)
     if flows:
         pairs.extend(market_flows.inputs())
         pairs.extend((r.source, r.series) for r in watch_inputs.INPUTS)
+        # `refresh_due` below fetches the bulletins; these are what they are checked against.
+        pairs.extend((r.source, r.series) for _, _, r, _ in china_macro.official.PAIRS)
     planned, unknown = macro.plan(pairs)
     results = macro.run_plan(root / "macro", planned)
     errors = dict.fromkeys(unknown, "input unavailable")

@@ -11,11 +11,10 @@ FR007 real rates, the CSI 300 valuation over its 200-day deviation, HK breadth o
 Publication rules (calendar days after the period ends; conservative where the schedule
 varies): official PMI on the month's last day (1); CPI / PPI around the 9th–10th, later around
 the Spring Festival (15); M1 / M2 / TSF between the 10th and 15th, not on a fixed day (20);
-quarterly GDP within three weeks (25); Tushare index valuation, margin balances and Eastmoney
-yields the next day (1); HKMA HIBOR fixings, aggregate balance and closing rates, SAFE's central
-parity the same day and southbound flows that evening, after the close (0); H.10 dollar rates
-weekly (7); SOFR and bills next day (1). Local A-share and HK aggregates are known at each
-session's close.
+Tushare index valuation, margin balances and Eastmoney yields the next day (1); HKMA HIBOR
+fixings, aggregate balance and closing rates, SAFE's central parity the same day and southbound
+flows that evening, after the close (0); H.10 dollar rates weekly (7); SOFR and bills next day
+(1). Local A-share and HK aggregates are known at each session's close.
 
 Not built because the only source is AKShare (not a FinQc dependency): HSI dividend yield
 (legulegu), Caixin PMI (Jin10), AH premium (Sina, history from 2026-07 only), LPR / benchmark
@@ -69,8 +68,6 @@ INPUTS: tuple[Input, ...] = (
     Input.of("cn_tsf_stock", mi.CN_TSF_STOCK, "B",
              "TSF stock, CNY trn; December-only before 2015, definition jump in 2017-01"),
     _in("cn_tsf_flow", "tushare", "tsf_flow", R("M", 20), "B", "TSF monthly flow, CNY 100m"),
-    Input.of("cn_gdp_cum", mi.CN_GDP_YTD, "C",
-             "nominal GDP year to date; benchmark revisions without vintages"),
     # China markets
     Input.of("cn_csi300_pe", mi.CSI300_PE, "B",
              "CSI 300 PE TTM (Tushare index_dailybasic, 2005-04+)"),
@@ -178,19 +175,6 @@ def tsf_growth(stock: Obs, flow: Obs) -> Obs:
     return Obs(growth, later, "M")
 
 
-def gdp_growth(cumulative: Obs) -> Obs:
-    """Nominal GDP growth (%), single quarter over the same quarter a year earlier, from
-    year-to-date totals."""
-    cum = cumulative.values
-    quarters = pd.DatetimeIndex(cum.index)
-    previous = cum.groupby(quarters.year).shift(1)
-    quarter = cum - previous
-    first = quarters.quarter == 1
-    quarter[first] = cum[first]
-    values = quarter.dropna()
-    return Obs(values, cumulative.pub.reindex(values.index), "Q").pct(12)
-
-
 def usd_short_rate(ctx: Context) -> Obs:
     """SOFR from its start, the 1-month bill before (3-month bill if DGS1MO is not stored)."""
     try:
@@ -247,10 +231,6 @@ def _hibor_usd(ctx: Context) -> Known:
 
 def _usdhkd(ctx: Context) -> Known:
     return ctx.known(ctx.obs("hk_usdhkd").map(lambda s: s[s.index >= PEG_BAND_START]))
-
-
-def _r_minus_g(ctx: Context) -> Known:
-    return ctx.known("cn_cgb10") - ctx.known(gdp_growth(ctx.obs("cn_gdp_cum")))
 
 
 def _cn_us10(ctx: Context) -> Known:
@@ -344,10 +324,7 @@ FACTORS: tuple[Factor, ...] = (
            "2018、2019 年的扩口径已回溯到 2017-01"),
     F("mp_cn_macro_cgb10", "1", "cn_macro", "中债 10Y", "%",
       ("cn_cgb10",), _level("cn_cgb10"), decimals=2,
-      note="2002 年起；股权溢价、r − g、中美利差都含它，同一件事会在几行里出现"),
-    F("mp_cn_macro_r_g", "1", "cn_macro", "r − g（中债 10Y − 名义 GDP 同比）", "pp",
-      ("cn_cgb10", "cn_gdp_cum"), _r_minus_g, anchor=Anchor(0.0, "r = g"),
-      note="名义 GDP 由累计值换算单季同比；GDP 会修订且没有历史版本，所以是 C 级"),
+      note="2002 年起；股权溢价、中美利差都含它，同一件事会在几行里出现"),
     F("mp_cn_macro_cn_us10", "1", "cn_macro", "中美 10Y 利差（中债 − 美债）", "pp",
       ("cn_cgb10", "cn_ust10"), _cn_us10,
       note="正值 = 中国利率高于美国"),
