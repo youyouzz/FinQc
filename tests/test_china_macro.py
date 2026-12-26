@@ -418,6 +418,35 @@ def test_monthly_panel_and_vendor_comparison(tmp_path):
     assert not panel.monthly(NOW - timedelta(seconds=1), tmp_path)["releases"]
 
 
+def test_panel_stored_before_a_field_was_added_still_renders():
+    added = {
+        "new_starts_yoy",
+        "construction_area_yoy",
+        "completions_yoy",
+        "unsold_area_yoy",
+        "income_yoy",
+        "consumption_yoy",
+    }
+    releases = {
+        feed: {
+            "period": "2026-11",
+            "published": "2026-12-15",
+            "url": URL,
+            "stale": False,
+            "values": {
+                k: None if k == "gdp_yoy" else 7 for k in fields if k not in added
+            },
+        }
+        for feed, fields in panel.MONTHLY.items()
+    }
+    assert sum(len(r["values"]) for r in releases.values()) == 27
+    old = {"version": "china_official_panel@1", "releases": releases, "checks": {}}
+    rows = [line for line in china_tables(old) if URL in line]
+    # One row per stored figure, empty or not. A field unknown at the time gets no row.
+    assert len(rows) == 27
+    assert not any(FEEDS["nbs_month"]["fields"]["new_starts_yoy"][0] in r for r in rows)
+
+
 def test_long_term_refresh_fills_all_china_feeds_but_shows_monthly_panel(
     tmp_path, monkeypatch
 ):

@@ -335,6 +335,8 @@ def china_tables(panel: dict, *, checks_only: bool = False) -> list[str]:
         if checks_only:
             continue
         for field in fields:
+            if field not in row["values"]:  # a panel stored before the field was added
+                continue
             label, unit, _ = FEEDS[feed]["fields"][field]
             lines.append(
                 f"|{row['period']}{' 过期' if row['stale'] else ''}|[{row['published']}]({row['url']})|{label}|{number(row['values'][field])}|{unit}|"
