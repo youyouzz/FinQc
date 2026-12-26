@@ -193,7 +193,7 @@ def test_store_refuses_a_lost_required_column(tmp_path: Path) -> None:
     for rows, reason in (
         (slice(None), "no values in y2"),
         (slice(99, None), "y2 ends 2024-04-08 where the last vintage ends 2024-04-09"),
-        (slice(10, 20), "y2 has 89 values where the last vintage has 100"),
+        (slice(10, 20), "y2 has 89 of the 100 values"),
     ):
         with pytest.raises(macro.MacroError, match=reason):
             _keep(tmp_path, "mof", without(rows), 3, *keep)
@@ -220,6 +220,28 @@ def test_store_records_a_lost_optional_column(tmp_path: Path) -> None:
     assert json.loads(log[-1])["lost"] == ["nav"]
     with pytest.raises(macro.MacroError, match="shares"):
         _keep(tmp_path, "etf", empty.assign(shares=[6.0] * 24 + [None]), 4, *columns)
+
+
+def test_new_days_do_not_make_up_for_lost_ones(tmp_path: Path) -> None:
+    def window(first: int, lost: int, **columns: float) -> pd.DataFrame:
+        """25 of 30 days, the readings of `lost` days inside the shared 20 gone."""
+        frame = _days(f"2024-01-0{first}", 25, **{"shares": 5.0, "nav": 1.0} | columns)
+        frame.loc[5 : 4 + lost, "shares"] = float("nan")
+        return frame
+
+    keep = ("shares", "nav")
+    _keep(tmp_path, "etf", window(1, 0), 1, *keep)
+    with pytest.raises(macro.MacroError, match="shares has 15 of the 20 values"):
+        _keep(tmp_path, "etf", window(6, 5), 2, *keep)
+    with pytest.raises(macro.MacroError, match="shares has 17 of the 20 values"):
+        _keep(tmp_path, "etf", window(6, 3), 2, *keep)
+    # Nine tenths is the limit, here as for whole rows.
+    assert _keep(tmp_path, "etf", window(6, 2), 3, *keep)["written"]
+    # Gaps the source fills late do not make up for them either.
+    filled = window(6, 0)
+    filled.loc[10:13, "shares"] = float("nan")
+    with pytest.raises(macro.MacroError, match="shares has 19 of the 23 values"):
+        _keep(tmp_path, "etf", filled, 4, *keep)
 
 
 def test_required_columns_belong_to_registered_sources() -> None:

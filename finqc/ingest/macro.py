@@ -463,7 +463,8 @@ REQUIRED: dict[str, tuple[str, ...]] = {
 def _loss(old: pd.DataFrame, frame: pd.DataFrame, column: str) -> str | None:
     """How `column` got worse since the last vintage.
 
-    Counts compare the dates both vintages cover, so a rolling window may drop its oldest days."""
+    Only days the last vintage had a value for count, from the first day of both on. A rolling
+    window may drop its oldest days, and its new days do not make up for lost ones."""
     if column not in old:
         return None
     before, now = (f.loc[f[column].notna(), "date"] for f in (old, frame))
@@ -474,9 +475,10 @@ def _loss(old: pd.DataFrame, frame: pd.DataFrame, column: str) -> str | None:
     if now.iloc[-1] < before.iloc[-1]:
         return f"{column} ends {now.iloc[-1]} where the last vintage ends {before.iloc[-1]}"
     start = max(old["date"].iloc[0], frame["date"].iloc[0])
-    had, kept = (sum(d >= start for d in dates) for dates in (before, now))
-    if kept < 0.9 * had:
-        return f"{column} has {kept} values where the last vintage has {had}"
+    had = {d for d in before if d >= start}
+    kept = len(had.intersection(now))
+    if kept < 0.9 * len(had):
+        return f"{column} has {kept} of the {len(had)} values the last vintage has since {start}"
     return None
 
 
