@@ -20,7 +20,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from finqc.ingest.china import comparison
-from finqc.ingest.china.web import official
+from finqc.ingest.china.web import Stopped, official
 
 LOCAL = ZoneInfo("Asia/Shanghai")
 DEFAULT_ROOT = Path(__file__).resolve().parents[3] / "data"
@@ -445,7 +445,10 @@ def update(
         zlib.error,
     )
     failures = state.setdefault("failures", {})
-    for feed, spec in feeds.items():
+    # A group whose own request failed is asked last. If its page has changed for good, it ends
+    # the requests to the site every time, and the others would never get theirs.
+    for feed in sorted(feeds, key=lambda feed: failures.get(feed, {}).get("own", False)):
+        spec = feeds[feed]
         failure = failures.get(feed)
         if (
             failure
@@ -505,7 +508,8 @@ def update(
         if error is not None:
             detail = f"{type(error).__name__} {str(error)[:180]}"
             result["errors"][feed] = detail
-            failures[feed] = {"checked": now.isoformat(), "detail": detail}
+            own = not isinstance(error, Stopped) or bool(failure and failure.get("own"))
+            failures[feed] = {"checked": now.isoformat(), "detail": detail, "own": own}
         else:
             failures.pop(feed, None)
         _refuse_mismatches(spec, existing, updates)

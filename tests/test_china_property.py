@@ -689,6 +689,30 @@ def test_the_first_refusal_ends_every_request_to_the_site(
         nbs_tenday.fetch("prices")
 
 
+def test_a_release_in_a_new_layout_does_not_hold_up_the_others_for_good(site, tmp_path) -> None:
+    feeds = {k: FEEDS[k] | {"history": 1} for k in prop.FEEDS}
+    site[prop.URL + NOV] = "<title>改版</title><p>新的版面</p>"
+    now = datetime(2026, 12, 26, 12, tzinfo=storage.LOCAL)
+
+    def run(hours: float) -> tuple[set[str], list[str], list[str]]:
+        """What failed, what is stored and what was asked, some time after the first run."""
+        prop._refused.clear()  # each run is a process of its own
+        get, when = Site(site.__getitem__), now + timedelta(hours=hours)
+        known = pit.china_releases(feeds, when, root=tmp_path)
+        state = storage.check_state(tmp_path)
+        result = storage.update(tmp_path, feeds, known, state, when, get)
+        return set(result["errors"]), list(pit.china_releases(feeds, when, root=tmp_path)), get.asked
+
+    # The changed release comes first and ends the requests to the site for this run.
+    assert run(0) == ({*prop.FEEDS}, [], [prop.URL, prop.URL + NOV])
+    # Within the hour nothing is asked, for no group.
+    assert run(0.5) == ({*prop.FEEDS}, [], [])
+    # After it the others go first and get theirs.
+    failed, stored, asked = run(24)
+    assert (failed, stored) == ({"nbs_property"}, ["nbs_home_prices"])
+    assert asked[:2] == [prop.URL, prop.URL + HOMES] and asked[-1] == prop.URL + NOV
+
+
 @pytest.mark.parametrize("error", [web.OffSite("x"), UnicodeDecodeError("gb18030", b"", 0, 1, "")])
 def test_an_answer_that_is_no_page_of_the_site_is_a_refusal(error, site) -> None:
     def answer(url: str) -> str:
