@@ -992,9 +992,9 @@ def release_summary(
         fresh = [f"{len(fresh)} 组公报有新一期，期次见各节"]
     news = ["；".join(fresh)] if fresh else []
     if revised:
-        news.append("历史补录或修订：" + "、".join(revised))
+        news.append("历史补录或修订：" + "，".join(revised))
     if read:
-        news.append("旧期补读新字段，旧值未变：" + "、".join(read))
+        news.append("旧期补读新字段，旧值未变：" + "，".join(read))
     return "。".join(news) + "。" if news else NO_NEWS
 
 

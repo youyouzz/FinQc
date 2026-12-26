@@ -599,6 +599,9 @@ def test_release_summary_counts_many_groups_and_names_only_changed_ones() -> Non
     assert text == "4 组公报有新一期，期次见各节。"
     text = cr.release_summary(data, keys, before | {"mof_debt": 9}, prior)
     assert text == "4 组公报有新一期，期次见各节。历史补录或修订：地方政府债务 1 期。"
+    # Some titles hold a "、" of their own.
+    text = cr.release_summary(data, keys, before | {"mof_debt": 9, "mof_fiscal": 9}, prior)
+    assert text.endswith("历史补录或修订：地方政府债务 1 期，财政与税收 1 期。")
     text = cr.release_summary(data, keys, before | {"mof_debt": 11}, prior)
     assert text.count("新增 1 期，最新到 2026-11") == 3
 
