@@ -106,6 +106,23 @@ def test_nav_lag_failure_and_mixed_coverage_preserve_the_visible_sample(
     assert not packet["changes"]
 
 
+def test_mainland_bonds_and_gold_have_separate_flows_and_tip_is_quote_only(
+    tmp_path, calendar
+):
+    gold = ["518880.SH", "518800.SH", "159934.SZ", "159937.SZ"]
+    for symbol in [*gold, "511260.SH", "GLD.US"]:
+        store(tmp_path, "etf", symbol, history())
+    rows = report.build(NOW, tmp_path, prices={})["groups"]
+    assert rows["cn_gold"]["20"]["members"] == gold
+    assert rows["cn_gold"]["currency"] == "CNY"
+    assert rows["bullion"]["20"]["members"] == ["GLD.US"]
+    assert rows["bullion"]["currency"] == "USD"
+    assert rows["cgb10"]["20"]["members"] == ["511260.SH"]
+    assert rows["cgb10"]["quote"] == {"source": "511260.SH", "status": "missing"}
+    assert rows["tips"]["sources"]["TIP.US"]["status"] == "quote_only"
+    assert ("etf", "TIP.US") not in report.inputs("us")
+
+
 def test_failures_say_where_nav_stopped_and_why(tmp_path, calendar):
     frame = history()
     frame.loc[DAYS[-1], "nav"] = float("nan")
