@@ -79,6 +79,7 @@ def test_map_inputs_take_the_revision_rule_from_the_catalog() -> None:
         "UST3M", "UST2", "UST10", "TIPS10", "USDJPY", "BRENT", "WB_GOLD", "CNY_FIXING",
         "USDCNY", "EURUSD", "GBPUSD", "CGB2", "CGB10", "UST10_MATCHED",
         "SOUTHBOUND", "CN_MARGIN", "HIBOR_1M", "ECB_DFR", "JP_CALL", "UK_BANK_RATE",
+        "HK_COMPOSITE", "DE_BUND10", "JP_JGB10", "UK_GILT10",
     }
     assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@7"
 

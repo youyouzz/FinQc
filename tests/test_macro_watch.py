@@ -290,6 +290,15 @@ def test_sources_in_refresh_and_catalog(tmp_path, monkeypatch):
     (plan,) = plans
     for raw in watch.INPUTS:
         assert plan[raw.source].count(raw.series) == 1
+    # Adding local observations to the report must not turn monthly reads into weekly fetches.
+    for raw in (
+        mi.US_CPI, mi.US_CORE_CPI, mi.US_PAYROLLS, mi.US_UNEMP, mi.EA_HICP, mi.EA_UNEMP,
+        mi.JP_CPI, mi.JP_UNEMP, mi.UK_CPI, mi.UK_UNEMP, mi.DE_BUND10, mi.JP_JGB10,
+    ):
+        assert raw.series not in plan.get(raw.source, ())
+    assert mi.UK_GILT10 not in watch.INPUTS  # Bank Rate already uses this file
+    assert {mi.HK_CPI, mi.HK_COMPOSITE, mi.HK_DEPOSIT_1M, mi.HK_DEPOSIT_3M,
+            mi.HK_BILL_364D, mi.US_BILL_52W} <= set(watch.INPUTS)
     cat = subjects.catalog()
     rows = watch.panel(NOW, tmp_path)["rows"]
     assert (
@@ -370,6 +379,8 @@ def yuan_inputs(root):
 
 def test_yuan_account_runs_between_anniversaries_on_rates_already_out(tmp_path):
     yuan_inputs(tmp_path)
+    market(tmp_path, mi.US_BILL_52W, ["2026-12-22", "2026-12-24"], [4.741, 99])
+    market(tmp_path, mi.HK_BILL_364D, ["2026-11-30", "2026-12-22"], [3.36, 99])
     account = review.build(NOW, tmp_path)["yuan"]
     dollar, hong_kong = account["rows"]
     assert (account["start"], account["end"]) == ("2025-12-24", "2026-12-24")
@@ -382,11 +393,15 @@ def test_yuan_account_runs_between_anniversaries_on_rates_already_out(tmp_path):
     assert dollar["interest"] == pytest.approx(100 * (grown - 1))
     assert dollar["total"] == pytest.approx(100 * (grown * 6.8 / 7.2 - 1))
     assert dollar["excess"] == pytest.approx(dollar["total"] - account["home"])
-    assert dollar["break_even"] == pytest.approx(6.8 * 1.015 / 1.08)
+    assert dollar["gap"] == 6.5
+    assert dollar["break_even"] == pytest.approx(6.8 * 1.015 / 1.04741)
+    assert hong_kong["break_even"] == pytest.approx(6.8 / 8 * 1.015 / 1.0336)
     assert hong_kong["interest"] == pytest.approx(2.02, abs=0.01)
     text = review.render(review.build(NOW, tmp_path), compact=True)
     assert "|2025-12-24 → 2026-12-24|美元|港元|" in text.split("<details>")[0]
     assert "|7.2000 → 6.8000，-5.56%|" in text
+    assert "4.741%（2026-12-22）|3.360%（2026-11-30）" in text
+    assert "银行间利率不是个人能拿到的利率" in text
 
 
 def test_yuan_account_leaves_gaps_instead_of_guessing(tmp_path):
@@ -397,9 +412,124 @@ def test_yuan_account_leaves_gaps_instead_of_guessing(tmp_path):
     market(tmp_path, mi.HIBOR_1M, ["2025-12-24", "2026-12-23"], [2, 3])
     dollar, hong_kong = (panel := review.build(NOW, tmp_path))["yuan"]["rows"]
     assert hong_kong["interest"] is None and "total" not in hong_kong
-    assert hong_kong["now"] == 3 and hong_kong["break_even"] < hong_kong["rate"]
+    assert hong_kong["now"] == 3 and "break_even" not in hong_kong
+    assert "break_even" not in dollar
+    assert "|一年盈亏平衡汇率|—|—|" in review.render(panel)
     assert dollar["total"] is not None
     line = next(x for x in review.render(panel).splitlines() if x.startswith("|外币利息|"))
     assert line.endswith("%|—|")
     later = review.build(NOW + timedelta(days=30), tmp_path)
     assert later["yuan"] == {}
+
+
+def test_cash_failures_name_the_affected_cached_rates_and_fixings(tmp_path):
+    yuan_inputs(tmp_path)
+    market(tmp_path, mi.HIBOR_1M, ["2026-12-17"], [3.7], NOW)
+    market(tmp_path, mi.HK_BILL_364D, ["2026-11-30"], [3.36])
+    failed = ("cn_official", "hkma/hibor_1m", "hkma/efb_364d", "fred/DGS3MO")
+    result = review.build(NOW, tmp_path, failed=failed)
+    assert result["rows"]["hk_hibor"]["state"] == "failed"
+    assert result["yuan"]["rows"][1]["gap"] == pytest.approx(2.2)
+    assert result["yuan"]["kept"] == {
+        "人民币中间价": "2026-12-24", "人民币拆借": "2026-11",
+        "美元短端利率": "2026-12-23", "港元短端利率": "2026-12-17",
+        "港元一年期利率": "2026-11-30",
+    }
+    table = review.render(result).split("### 美元、港元现金折成人民币")[1].split("###")[0]
+    assert "本次刷新失败" in table and "港元短端利率（截至 2026-12-17）" in table
+    assert review.yuan_account(NOW, tmp_path, ["cn_official/safe_fx"])["kept"] == {
+        "人民币中间价": "2026-12-24"
+    }
+    assert review.yuan_account(NOW, tmp_path, ["cn_official/pbc_money"])["kept"] == {
+        "人民币拆借": "2026-11"
+    }
+
+
+def test_bill_availability_is_independent_of_short_rates(tmp_path):
+    yuan_inputs(tmp_path)
+    market(tmp_path, mi.HIBOR_1M, ["2026-12-13"], [3.7], NOW)
+    market(tmp_path, mi.HK_BILL_364D, ["2026-11-27"], [3.4])
+    market(tmp_path, mi.US_BILL_52W, ["2026-10-31"], [4.6])
+    result = review.build(NOW, tmp_path, failed=("hkma/hibor_1m",))
+    usd, hkd = result["yuan"]["rows"]
+    assert hkd["now"] is None and "gap" not in hkd
+    assert hkd["annual_period"] == "2026-11-27" and "break_even" in hkd
+    assert result["rows"]["us_bill_52w"]["state"] == "stale"
+    assert "break_even" not in usd and not result["yuan"]["kept"]
+    market(tmp_path, mi.US_BILL_52W, ["2026-11-24"], [4.6], NOW)
+    assert review.build(EARLIER, tmp_path)["rows"]["us_bill_52w"]["status"] == "stale"
+    assert review.build(NOW, tmp_path)["rows"]["us_bill_52w"]["status"] == "ok"
+
+
+def test_hk_context_requires_the_release_and_vintage_and_never_alerts(tmp_path):
+    for raw, value in (
+        (mi.HK_CPI, 2.2), (mi.HK_COMPOSITE, 1.65),
+        (mi.HK_DEPOSIT_1M, 0.07), (mi.HK_DEPOSIT_3M, 0.08),
+    ):
+        market(tmp_path, raw, ["2026-10-01"], [1.5])
+        market(tmp_path, raw, ["2026-10-01", "2026-11-01"], [1.5, value], NOW)
+    first = review.build(EARLIER, tmp_path)
+    second = review.build(NOW, tmp_path, first)
+    assert second["rows"]["hk_composite"]["period"] == "2026-10"
+    assert second["rows"]["hk_cpi"]["state"] == "new" and not second["alerts"]
+    cutoff = datetime.fromisoformat("2026-12-25T00:01:00+08:00")
+    third = review.build(cutoff, tmp_path, second)
+    row = third["rows"]["hk_composite"]
+    assert row["available_at"].startswith("2026-12-25") and row["state"] == "new"
+    assert datetime.fromisoformat(row["available_at"]) <= cutoff
+    assert row["change"] == pytest.approx(0.15) and not third["alerts"]
+    text = review.render(third, compact=True).split("<details>")[0]
+    for value in ("1.65%", "0.07%", "0.08%", "2.2%"):
+        assert value + "（2026-11）" in text
+    assert "同业资金" in text and "不足 10 万港元" in text
+
+
+def test_monthly_overseas_readings_keep_exact_bases_units_and_release_dates(tmp_path):
+    market(tmp_path, mi.US_CPI, ["2025-11-01", "2026-10-01", "2026-11-01"], [100, 103, 104])
+    market(tmp_path, mi.US_CORE_CPI, ["2025-10-01", "2026-11-01"], [100, 103])
+    market(tmp_path, mi.US_PAYROLLS, ["2026-10-01", "2026-11-01"], [150000, 149994])
+    market(tmp_path, mi.US_UNEMP, ["2026-10-01", "2026-11-01"], [4.1, 4])
+    for raw in (mi.EA_HICP, mi.EA_UNEMP, mi.JP_CPI, mi.JP_UNEMP, mi.UK_CPI, mi.UK_UNEMP):
+        market(tmp_path, raw, ["2026-09-01", "2026-10-01", "2026-11-01"], [2.5, 2.6, 2.7])
+    result = review.build(NOW, tmp_path)
+    rows = result["rows"]
+    assert rows["us_cpi"]["value"] == pytest.approx(4) and "change" not in rows["us_cpi"]
+    assert rows["us_core_cpi"]["status"] == "missing"
+    assert rows["us_payrolls"]["unit"] == "千人" and rows["us_payrolls"]["value"] == 149994
+    assert review.comparison(rows["us_payrolls"]) == "较上月 -6.00 千人"
+    assert review.comparison(rows["us_unemp"]) == "较上月 -0.10 百分点"
+    for key, month in (("ea_hicp", "11"), ("jp_cpi", "10"), ("uk_cpi", "11"),
+                       ("ea_unemp", "10"), ("jp_unemp", "09"), ("uk_unemp", "09")):
+        assert rows[key]["period"] == "2026-" + month and "windows" not in rows[key]
+    market(tmp_path, mi.US_PAYROLLS, ["2026-11-01"], [150010], NOW)
+    changed = review.build(NOW, tmp_path, result)
+    assert changed["rows"]["us_payrolls"]["state"] == "revision"
+    assert not changed["alerts"]
+    failed = review.build(NOW, tmp_path, result, ["fred/PAYEMS"])
+    assert failed["rows"]["us_payrolls"]["state"] == "failed"
+    restored = review.build(NOW, tmp_path, failed)
+    assert restored["rows"]["us_payrolls"]["state"] == "restored" and not restored["alerts"]
+    assert "2026-11-02" in review.render(result) and "不能连线" in review.render(result)
+    assert "2026-11-02" not in review.render(review.build(NOW.replace(month=9), tmp_path))
+
+
+def test_current_spreads_separate_missing_inverted_and_failed_quotes(tmp_path):
+    market(tmp_path, mi.UST10, ["2026-12-21"], [5.02])
+    market(tmp_path, mi.UST3M, ["2026-12-22"], [4.45])
+    market(tmp_path, mi.DE_BUND10, ["2026-12-21"], [2.0])
+    market(tmp_path, mi.ECB_DFR, ["2026-12-22"], [2.5])
+    market(tmp_path, mi.JP_JGB10, ["2026-11-01"], [2.7])
+    market(tmp_path, mi.JP_CALL, ["2026-12-21"], [1.5])
+    result = review.build(NOW, tmp_path)
+    spreads = {s["currency"]: s for s in result["spreads"]}
+    assert spreads["美元"]["spread_bp"] == pytest.approx(57)
+    assert spreads["美元"]["duration"] == pytest.approx(7.17, abs=0.01)
+    assert spreads["美元"]["rise_bp"] == pytest.approx(7.95, abs=0.01)
+    assert spreads["欧元"]["spread_bp"] == -50 and "rise_bp" not in spreads["欧元"]
+    for currency in ("人民币", "港元", "日元", "英镑"):
+        assert "spread_bp" not in spreads[currency]
+    table = review.render(result, compact=True).split("### 同币种现时利差")[1].split("<details>")[0]
+    assert "无本地港元长债" in table and "无正利差" in table and "半年付息" in table
+    assert "2026-12-21" in table and "2026-12-22" in table
+    failed = review.build(NOW, tmp_path, failed=["fred/DGS10"])
+    assert "spread_bp" not in next(s for s in failed["spreads"] if s["currency"] == "美元")
