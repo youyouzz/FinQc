@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from pathlib import Path
+
+import pandas as pd
 
 from finqc.features import monitor, pit
 from finqc.ingest import shfe
 
 #: @2: the spread uses the two nearest contracts with real open interest (`shfe.ACTIVE_LEG`),
 #: not the next two calendar months.
-VERSION = "shfe_weekly@2"
+#: @3: hot-rolled coil; zinc, nickel, tin and bonded copper stocks; stock changes over `SPANS`.
+VERSION = "shfe_weekly@3"
+#: Quotes are shown in this order. Stored columns keep the order of `shfe.PRODUCTS`.
+ORDER = ("al", "ao", "cu", "zn", "ni", "sn", "rb", "hc", "au", "ag")
+SPANS = (4, 13)  # weeks
 
 
 def _report(source: str, series: str, when: datetime, root: Path) -> tuple[dict, dict]:
@@ -27,25 +34,79 @@ def _report(source: str, series: str, when: datetime, root: Path) -> tuple[dict,
         "url": shfe.url(series, day),
         "stale": pit.stale_on(day, when.date(), 7),
     }
-    return meta, frame.iloc[-1].dropna().to_dict()
+    return meta, _finite(frame.iloc[-1]).to_dict()
+
+
+def _finite(values: pd.Series) -> pd.Series:
+    return values.astype(float).replace([math.inf, -math.inf], math.nan).dropna()
+
+
+def _stored(source: str, series: str, meta: dict, when: datetime, root: Path) -> pd.DataFrame:
+    """The stored weeks up to the current report, which alone decides what is current."""
+    try:
+        frame = pit.released_history(source, series, pit.Release("W", 0), when, root=root)
+    except FileNotFoundError:
+        return pd.DataFrame(index=pd.DatetimeIndex([]))
+    return frame[frame.index <= pd.Timestamp(meta["day"])]
+
+
+def _by_week(values: pd.Series) -> dict[pd.Period, float]:
+    """The valid values by calendar week."""
+    valid = _finite(values)
+    return dict(zip(pd.PeriodIndex(valid.index, freq="W"), valid))
+
+
+def _history(weekly: pd.DataFrame, backfill: pd.DataFrame) -> dict[str, float]:
+    """How long a warehouse series is, and what its total changed over `SPANS` weeks, in tonnes.
+
+    `weeks_stored` counts the weeks the weekly job itself has stored. One means the product is
+    new here, however many past weeks were backfilled. `history_weeks` is how far back the levels
+    of either go. A report also prints the total of the report before it: that is the level of a
+    week without a stored one, whether the exchange was closed or the page was not fetched.
+    Nothing else is bridged, and a span without a valid level at its start is left out. The
+    job's own weeks win over backfilled ones."""
+    level: dict[pd.Period, float] = {}
+    printed: dict[pd.Period, float] = {}
+    for frame in (backfill, weekly):
+        rows = frame.reindex(columns=["stock", "stock_change"])  # an old file may lack one
+        level |= _by_week(rows["stock"])
+        before = _by_week(rows["stock"] - rows["stock_change"])
+        printed |= {week - 1: x for week, x in before.items()}
+    level = printed | level
+    last = pd.Period(weekly.index[-1], freq="W")
+    out: dict[str, float] = {
+        "weeks_stored": len(_by_week(weekly["stock"])),
+        "history_weeks": (last - min(level)).n,
+    }
+    for n in SPANS:
+        if last - n in level:
+            out[f"stock_{n}w"] = level[last] - level[last - n]
+    return out
 
 
 def weekly(when: datetime, root: Path) -> dict:
     """A weekly report and its inventory tables may be published on different dates."""
     meta, raw = _report("shfe", "weekly", when, root)
+    weeks = _stored("shfe", "weekly", meta, when, root) if meta else pd.DataFrame()
     quotes = {}
-    for code, (name, unit) in shfe.PRODUCTS.items():
+    for code in ORDER:
+        name, unit = shfe.PRODUCTS[code]
         row = {k: raw[f"{code}_{k}"] for k in shfe.FIELDS if f"{code}_{k}" in raw}
         for key in ("contract", "near", "far"):
             if key in row:
                 row[key] = f"{code}{int(row[key]):04d}"
         if "near" in row and "far" in row:
             row["spread"] = row["near_settlement"] - row["far_settlement"]
+        if "close" in row:
+            row["weeks_stored"] = len(_by_week(weeks[f"{code}_close"]))
         quotes[code] = {"name": name, "unit": unit, **row}
     stocks = {}
-    for code in shfe.STOCKS:
+    for code, (name, *_) in shfe.STOCKS.items():
         stamp, values = _report("shfe_stock", code, when, root)
-        stocks[code] = {"name": shfe.PRODUCTS[code][0], **stamp, **values}
+        if "stock" in values:
+            past = (_stored(s, code, stamp, when, root) for s in ("shfe_stock", shfe.STOCK_HISTORY))
+            values |= _history(*past)
+        stocks[code] = {"name": name, **stamp, **values}
     return {"report": meta, "quotes": quotes, "stocks": stocks}
 
 
@@ -84,6 +145,25 @@ def _show(value: float | None, fmt: str = ",.2f") -> str:
     return "—" if value is None else format(value, fmt)
 
 
+def spans(row: dict) -> str:
+    """The stock change over each span, or why there is none. Older packets recorded neither."""
+    if "history_weeks" not in row:
+        return "—"
+    parts = []
+    for weeks in SPANS:
+        change = row.get(f"stock_{weeks}w")
+        if change is not None:
+            base = row["stock"] - change
+            share = f"（{change / base:+.1%}）" if base > 0 else ""
+            parts.append(f"近 {weeks} 周 {change:+,.0f}{share}")
+        elif row["history_weeks"] < weeks:
+            parts.append(f"历史不足 {weeks} 周")
+            break
+        else:
+            parts.append(f"缺 {weeks} 周前的周报")
+    return "，".join(parts)
+
+
 def readings(panel: dict, macro_rows: dict) -> list[str]:
     """Current prices, changes, inventories and dates, one line per series."""
     meta = panel["report"]
@@ -101,7 +181,10 @@ def readings(panel: dict, macro_rows: dict) -> list[str]:
             f"- {row['name']} {row['contract']} 收盘 {_show(row['close'])} {row['unit']}，"
             f"{_show(week, '+.1%')}{spread}"
         )
-    lines.append("上期所交割仓库（吨），不含厂库和社会库存")
+    lines.append(
+        "上期所交割仓库（吨），不含厂库和社会库存。库存下降也可能是出口或转到库外，不等于短缺。"
+        "国际铜只是上期能源指定的保税仓库，不等于全国保税库存"
+    )
     for row in panel["stocks"].values():
         if "stock" not in row:
             continue
@@ -109,7 +192,8 @@ def readings(panel: dict, macro_rows: dict) -> list[str]:
         lines.append(
             f"- {row['name']}（{row['day']}{late}）库存 {_show(row['stock'], ',.0f')}，"
             f"周 {_show(row.get('stock_change'), '+,.0f')}；其中仓单 "
-            f"{_show(row.get('warrants'), ',.0f')}，周 {_show(row.get('warrants_change'), '+,.0f')}"
+            f"{_show(row.get('warrants'), ',.0f')}，周 {_show(row.get('warrants_change'), '+,.0f')}；"
+            f"库存{spans(row)}"
         )
     lines.append("世界银行月均价")
     for spec in monitor.PINK_SHEET:

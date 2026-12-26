@@ -35,7 +35,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -698,6 +698,33 @@ def released_frame(
     result.attrs["vintage"] = versions[-1][1].name
     result.attrs["fetched_at"] = versions[-1][0].isoformat()
     return result
+
+
+def released_history(
+    source: str,
+    series: str,
+    release: Release,
+    when: datetime,
+    *,
+    root: Path = DATA,
+) -> pd.DataFrame:
+    """All stored observations of a bulletin whose vintages may hold one report each.
+
+    `released_frame` reads one vintage, which for such a source is a single week. Here each date
+    takes its row from the last vintage fetched by `when` that has it. An unreadable vintage
+    costs only its own dates."""
+    cutoff = _utc(when)
+    frames = []
+    for fetched, path in _vintages(root / "macro" / source / series):
+        if fetched <= cutoff:
+            with suppress(FileNotFoundError):
+                frames.append(_dated(path))
+    if not frames:
+        raise FileNotFoundError(f"no readable vintage of {source}/{series}")
+    frame = pd.concat(frames)
+    frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+    today = pd.Timestamp(cutoff.astimezone(SHANGHAI).date())
+    return frame[published(pd.DatetimeIndex(frame.index), release) <= today]
 
 
 def released(
