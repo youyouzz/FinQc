@@ -153,6 +153,7 @@ class Factor:
     period: str | None = None  # observation period if the factor resamples (e.g. daily → "M")
     headline: bool = True  # False: shown in the table only, never in the extremes list
     relative: bool = False  # size a one-month change in logs: a level that has grown many times over
+    flag: Callable[[Context], str] | None = None  # a gap in the inputs the reader must see, or ""
 
     @property
     def key(self) -> str:
@@ -710,7 +711,7 @@ def daily_path(factor: Factor, ctx: Context) -> pd.Series:
 
 def _notes(factor: Factor, ctx: Context, data_date: str | None, dates: pd.Series) -> list[str]:
     """Flags for the reader, e.g. a newer observation whose transform cannot be computed."""
-    notes = []
+    notes = [text] if factor.flag and (text := factor.flag(ctx)) else []
     if len(factor.inputs) == 1 and data_date:
         key = factor.inputs[0]
         spec = ctx.inputs.get(key)

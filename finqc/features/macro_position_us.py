@@ -15,7 +15,8 @@ is a checklist. Members, directions and versions are unchanged.
 
 Publication rules (calendar days after the period ends; conservative where the schedule varies):
 daily FRED market series next day; weekly claims Thursday after the week (5 days); H.4.1
-balance sheet the next day; CPI ~15 days; PCE from 22 days; payrolls / unemployment / Sahm the
+balance sheet two days after its Wednesday in Shanghai, later around US holidays (`_h41`);
+overnight reverse repos the next day; CPI ~15 days; PCE from 22 days; payrolls / unemployment / Sahm the
 first Friday (7 days); Michigan final at month end; Cleveland Fed model series at month end;
 BIS effective exchange rates from mid-month (22); World Bank Pink Sheet ~5 days; HLW ~150 days after
 the quarter (2026Q2 came out 11-27); DKW updated monthly about 24 days late; Kim–Wright ~1 week
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from pandas.tseries.holiday import USFederalHolidayCalendar
 
 from finqc.features import macro_inputs as mi
 from finqc.features import pit
@@ -121,9 +123,9 @@ INPUTS: tuple[Input, ...] = (
     Input.of("usdcny", mi.CNY_FIXING, "A", "central parity, beside the dollar alert only"),
     Input.of("sofr", mi.SOFR, "A"),
     _fred("iorb", "IORB", D1, "A"),
-    _fred("walcl", "WALCL", D1, "A"),
-    _fred("tga", "WDTGAL", D1, "A", "Wednesday level, as WALCL; WTREGEN is a weekly average"),
-    _fred("rrp", "RRPONTSYD", R("D", 0), "A"),
+    _fred("walcl", "WALCL", R("D", 2), "A", "holiday weeks come later: read through `_h41`"),
+    _fred("tga", "WDTGAL", R("D", 2), "A", "Wednesday level, as WALCL; WTREGEN is a weekly average"),
+    _fred("rrp", "RRPONTSYD", D1, "A"),  # early afternoon in New York
     # commodities and gold
     Input.of("brent", mi.BRENT, "A", "EIA spot, released weekly"),
     _fred("gvz", "GVZCLS", D1, "A"),
@@ -162,36 +164,73 @@ def baa_spread(ctx: Context) -> Known:
     return kcoalesce(ctx.known("dbaa") - ctx.known("dgs30"), ctx.known(monthly))
 
 
-def _rrp_daily(ctx: Context) -> Obs:
-    """Overnight reverse repos. Before the daily facility (2013-09-23) an empty business day had
-    no operation: zero. After it, an empty day is a holiday, when the last balance is still out."""
+FEDERAL_HOLIDAYS = USFederalHolidayCalendar().holidays("2002-01-01", "2040-12-31")
+#: Days without an H.4.1. The Board also skipped the working days beside Christmas in 2020, 2025
+#: and 2026, so they never count; its calendar lists no release for the week of 2025-01-08, whose
+#: figures therefore wait for the next one, on 01-16.
+NO_H41 = FEDERAL_HOLIDAYS.union(pd.DatetimeIndex(
+    [f"{year}-12-{day}" for year in range(2002, 2041) for day in (24, 26)])
+).union(pd.bdate_range("2025-01-09", "2025-01-15"))
+
+
+def _business_day(days: pd.DatetimeIndex, roll: str, closed: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """Each day itself, or the nearest open day in the `roll` direction ("forward", "backward")."""
+    held = np.busday_offset(days.to_numpy().astype("datetime64[D]"), 0, roll=roll,  # type: ignore[call-overload]
+                            holidays=closed.to_numpy().astype("datetime64[D]"))
+    return pd.DatetimeIndex(held).as_unit(days.unit)
+
+
+def _h41(ctx: Context, key: str) -> Obs:
+    """A Wednesday figure of the H.4.1 with the Shanghai day it could first be read.
+
+    The release is on Thursday at 16:30 in New York, or on the next business day after a holiday,
+    which is the following morning in Shanghai. Checked against the 469 release days the Board's
+    calendar lists for 2017–2022 and 2025–2027: never early, and a day late once (2019-12-26).
+    Other years rest on the rule alone; an unscheduled closure there would go unnoticed."""
+    obs = ctx.obs(key)
+    out = _business_day(obs.values.index + pd.Timedelta(days=1), "forward", NO_H41)
+    return Obs(obs.values, pd.Series(out + pd.Timedelta(days=1), index=obs.values.index), "W")
+
+
+def _repos_on(ctx: Context, weeks: pd.DatetimeIndex) -> Obs:
+    """Overnight reverse repos outstanding on each Wednesday, $bn.
+
+    On a federal holiday there is no operation and the balance of the business day before is still
+    out. Any other Wednesday without a figure is a gap in the data and stays empty. Before the
+    daily facility (2013-09-23) an empty business day had no operation: zero."""
     obs = ctx.obs("rrp")
-    early = pd.bdate_range(obs.values.index[0], "2013-09-20")
-    values = obs.values.reindex(obs.values.index.union(early)).fillna(0.0)
-    return Obs(values, pd.Series(values.index, index=values.index), "D")  # release lag is 0 days
+    idle = pd.bdate_range(obs.values.index[0], "2013-09-20").difference(obs.values.index)
+    values = pd.concat([obs.values, pd.Series(0.0, index=idle)])
+    pub = pd.concat([obs.pub, pd.Series(idle + pd.Timedelta(days=1), index=idle)])
+    day = _business_day(weeks, "backward", FEDERAL_HOLIDAYS)
+    balance = pd.Series(values.reindex(day).to_numpy(), index=weeks).dropna()
+    return Obs(balance, pd.Series(pub.reindex(day).to_numpy(), index=weeks)[balance.index], "W")
 
 
 def net_liquidity(ctx: Context) -> Obs:
     """Fed balance sheet minus Treasury General Account minus reverse repos on each Wednesday, $bn.
 
-    Dated by the Wednesday, so a change always compares two Wednesdays. Reading each leg as of a
-    calendar day a year apart pairs the wrong weeks whenever the newest H.4.1 is not in yet, and
-    on every Thursday."""
-    walcl, tga, rrp = ctx.obs("walcl"), ctx.obs("tga"), _rrp_daily(ctx)
-    weeks = walcl.values.index.intersection(tga.values.index)
-    # A Wednesday without an operation is a holiday: the last balance is still out, which is only
-    # known once a later day has been published.
-    balance = rrp.values.reindex(weeks, method="ffill")
-    values = (walcl.values[weeks] - tga.values[weeks]) / 1000.0 - balance
-    pub = pd.concat([walcl.pub[weeks], tga.pub[weeks], rrp.pub.reindex(weeks, method="bfill")],
-                    axis=1).max(axis=1, skipna=False)
-    known = values.notna() & pub.notna()
-    return Obs(values[known], pub[known], "W")
+    Dated by the Wednesday and known once all three legs are, so a change always compares two
+    Wednesdays and history read later equals what could be read at the time."""
+    assets = combine(_h41(ctx, "walcl"), _h41(ctx, "tga"), lambda a, b: (a - b) / 1000.0)
+    return combine(assets, _repos_on(ctx, assets.values.index), lambda a, b: a - b)
 
 
-def _over_52_weeks(v: pd.Series) -> pd.Series:
-    """Percent change on the same weekday 52 weeks earlier."""
-    return (v / v.reindex(v.index - pd.Timedelta(weeks=52)).to_numpy() - 1.0) * 100.0
+def net_liquidity_yoy(ctx: Context) -> Obs:
+    """Percent change on the Wednesday 52 weeks earlier, known once both ends are."""
+    net = net_liquidity(ctx)
+    weeks = net.values.index
+    base = weeks - pd.Timedelta(weeks=52)
+    past = Obs(pd.Series(net.values.reindex(base).to_numpy(), index=weeks),
+               pd.Series(net.pub.reindex(base).to_numpy(), index=weeks), "W")
+    return combine(net, past, lambda a, b: (a / b - 1.0) * 100.0)
+
+
+def _unused_balance_sheet(ctx: Context) -> str:
+    """Says so when the newest H.4.1 cannot be used because a figure beside it is missing."""
+    newest, used = (ctx.known(x).d.iloc[-1] for x in (_h41(ctx, "walcl"), net_liquidity_yoy(ctx)))
+    return (f"{newest:%Y-%m-%d} 的资产负债表已公布，但当周或 52 周前缺 TGA 或逆回购的周三余额，"
+            f"沿用 {used:%Y-%m-%d}") if newest > used else ""
 
 
 def _log_returns(obs: Obs) -> pd.Series:
@@ -342,8 +381,8 @@ FACTORS: tuple[Factor, ...] = (
       decimals=3, anchor=Anchor(0.10, ">10bp = 资金紧"), note="2021-07 起"),
     F("mp_liq_netliq_yoy", "liq", "净流动性同比（资产负债表−TGA−RRP）", "%",
       ("walcl", "tga", "rrp"),
-      lambda c: c.known(net_liquidity(c).map(_over_52_weeks)),
-      version="4", direction=-1, note="资产负债表、TGA、逆回购同取周三值，和 52 周前的周三比"),
+      lambda c: c.known(net_liquidity_yoy(c)), flag=_unused_balance_sheet,
+      version="5", direction=-1, note="资产负债表、TGA、逆回购同取周三值，和 52 周前的周三比"),
     # -- commodities and gold (checklist; high = hotter / dearer)
     F("mp_cmd_real_gold", "cmd", "实际金价（金价 ÷ CPI）", "$/指数", ("wb_gold", "cpi"),
       lambda c: c.known(_ratio(c.obs("wb_gold"), c.obs("cpi"))), version="2", decimals=2, relative=True),

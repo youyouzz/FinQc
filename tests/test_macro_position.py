@@ -477,69 +477,119 @@ def test_credit_spread_is_monthly_until_the_daily_series_starts() -> None:
     assert then.iloc[-1] == pytest.approx(2.0)  # same answer before the daily series existed
 
 
-def test_reverse_repos_keep_their_balance_over_a_holiday() -> None:
-    days = pd.DatetimeIndex(["2013-09-18", "2013-09-20", "2024-03-28", "2024-04-01"])
-    rrp = pd.Series([1.0, 2.0, 594.0, 442.0], index=days)
-    ctx = mp.Context((), "2024-04-02", loaders={"rrp": _loader(rrp)})
-    known = ctx.known(us._rrp_daily(ctx)).v
-    assert known["2024-03-31"] == 594.0  # Good Friday
-    assert us._rrp_daily(ctx).values["2013-09-19"] == 0.0  # no operation in the early years
-
-
-def _fed(cut: str | None = None) -> dict[str, object]:
-    """Wednesday balances rising by 1 a week since 2015, and repos that differ by weekday."""
-    weeks = pd.date_range("2015-01-07", "2026-12-23", freq="W-WED")
-    days = pd.bdate_range("2015-01-01", "2026-12-28").difference([pd.Timestamp("2024-12-25")])
-    assets = pd.Series(np.arange(len(weeks)) * 1000.0 + 1_000_000.0, index=weeks)
-    repos = pd.Series(np.where(days.day_of_week == 2, 0.0, 500.0), index=days)
-    repos["2024-12-24"] = 7.0
-
-    def lagged(series: pd.Series, lag: int):
-        def load(asof: pd.Timestamp) -> mp.Obs:
-            pub = pd.Series(series.index + pd.Timedelta(days=lag), index=series.index)
-            known = (pub <= asof) & (series.index <= pd.Timestamp(cut or "2100-01-01"))
-            return mp.Obs(series[known], pub[known], "D")
-        return load
-
-    return {"walcl": lagged(assets, 1), "tga": lagged(assets * 0.0, 1), "rrp": lagged(repos, 0)}
-
-
 NETLIQ = next(f for f in us.FACTORS if f.id == "mp_liq_netliq_yoy")
+#: H.4.1 releases that did not come on the Thursday after their Wednesday (the Board's calendar).
+LATE_H41 = {"2025-11-26": "2025-11-28", "2025-12-24": "2025-12-29", "2025-12-31": "2026-01-02",
+            "2026-11-25": "2026-11-27", "2026-12-23": "2026-12-28"}
 
 
-def test_net_liquidity_compares_the_same_wednesday() -> None:
-    def reading(asof: str, cut: str | None = None) -> mp.Reading:
-        return mp.read_factor(NETLIQ, mp.Context((), asof, loaders=_fed(cut)))
-
-    level = {d: 1000.0 + i for i, d in enumerate(pd.date_range("2015-01-07", "2026-12-23", freq="W-WED"))}
-    expected = (level[pd.Timestamp("2026-12-16")] / level[pd.Timestamp("2025-12-17")] - 1) * 100
-    # Friday the 25th: the balance sheet of the 23rd was due but is not stored yet, while a year
-    # earlier the one of the 24th was known. The base stays 52 weeks before the newest Wednesday.
-    late = reading("2026-12-25", cut="2026-12-22")
-    assert late.data_date == "2026-12-16" and late.value == pytest.approx(expected)
-    # On a Thursday the calendar day a year earlier knew one Wednesday less.
-    assert reading("2026-12-17").value == pytest.approx(expected)
-    assert NETLIQ.key == "mp_liq_netliq_yoy@4"
-
-
-def test_net_liquidity_on_a_holiday_waits_for_the_next_operation() -> None:
-    ctx = mp.Context((), "2026-12-28", loaders=_fed())
-    net = us.net_liquidity(ctx)
-    day = pd.Timestamp("2024-12-25")  # no operation: the balance of the 24th is still out
-    assert net.values[day] == pytest.approx(1000.0 + 520 - 7.0)
-    assert net.pub[day] == pd.Timestamp("2024-12-26")
-    # History read later equals what a run on that day said.
-    later = NETLIQ.compute(ctx).v
-    for asof in ("2020-04-30", "2024-12-31", "2025-07-31"):
-        then = NETLIQ.compute(mp.Context((), asof, loaders=_fed())).v.iloc[-1]
-        assert later[pd.Timestamp(asof)] == pytest.approx(then)
-
-
-def _store_columns(root: Path, source: str, series: str, columns: dict[str, pd.Series]) -> None:
+def _store_columns(
+    root: Path, source: str, series: str, columns: dict[str, pd.Series], stamp: str = "20261226T000000Z"
+) -> None:
     folder = root / "macro" / source / series
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=True)
     frame = pd.DataFrame(columns).rename_axis("date").reset_index()
-    frame.to_parquet(folder / "20261226T000000Z.parquet", index=False)
+    frame.to_parquet(folder / f"{stamp}.parquet", index=False)
+
+
+def _in_shanghai(day: object, clock: str) -> pd.Timestamp:
+    """The Shanghai day of a New York time."""
+    local = pd.Timestamp(f"{pd.Timestamp(day).date()} {clock}", tz="America/New_York")  # type: ignore[arg-type]
+    return local.tz_convert("Asia/Shanghai").tz_localize(None).normalize()
+
+
+def _fed() -> dict[str, pd.Series]:
+    """Stored balance sheet, Treasury account and reverse repos: every week and day differs."""
+    weeks = pd.date_range("2014-01-01", "2026-12-30", freq="W-WED")
+    days = pd.bdate_range("2014-01-01", "2026-12-30").difference(us.FEDERAL_HOLIDAYS)
+    noise = np.random.default_rng(7)
+    return {"WALCL": pd.Series(6e6 + noise.normal(0, 2e5, len(weeks)), index=weeks),
+            "WDTGAL": pd.Series(8e5 + noise.normal(0, 5e4, len(weeks)), index=weeks),
+            "RRPONTSYD": pd.Series(noise.uniform(1, 400, len(days)), index=days)}
+
+
+def _netliq(root: Path, fed: dict[str, pd.Series], asof: object) -> mp.Context:
+    for name, series in fed.items():
+        _store_columns(root, "fred", name, {"value": series})
+    return mp.Context(us.INPUTS, asof, root=root)
+
+
+def _expected(fed: dict[str, pd.Series], week: str) -> float:
+    def net(day: pd.Timestamp) -> float:
+        return (fed["WALCL"][day] - fed["WDTGAL"][day]) / 1000 - fed["RRPONTSYD"][day]
+    return (net(pd.Timestamp(week)) / net(pd.Timestamp(week) - pd.Timedelta(weeks=52)) - 1) * 100
+
+
+def test_net_liquidity_history_is_what_the_releases_allowed(tmp_path: Path) -> None:
+    """Data cut to what was out on a day give the reading that later history shows for that day."""
+    fed = _fed()
+    out = {day: _in_shanghai(LATE_H41.get(f"{day.date()}", day + pd.Timedelta(days=1)), "16:30")
+           for day in fed["WALCL"].index}
+    repos = {day: _in_shanghai(day, "13:15") for day in fed["RRPONTSYD"].index}
+    full = _netliq(tmp_path / "full", fed, "2026-12-31")
+    later = mp.daily_path(NETLIQ, full)
+    days = [*pd.date_range("2025-11-24", "2026-01-05"), *pd.date_range("2026-11-24", "2026-11-29"),
+            *pd.date_range("2026-12-23", "2026-12-31"), pd.Timestamp("2016-03-31"), pd.Timestamp("2019-08-31")]
+    for day in days:
+        cut = {name: series[[(repos if name == "RRPONTSYD" else out)[d] <= day for d in series.index]]
+               for name, series in fed.items()}
+        then = mp.read_factor(NETLIQ, _netliq(tmp_path / "cut", cut, day))
+        assert then.value == pytest.approx(later[day]), day
+    # Thanksgiving: out on Friday in Washington, Saturday in Shanghai. Christmas: on the Monday.
+    seen = NETLIQ.compute(full.at(pd.Timestamp("2026-12-29"))).d
+    assert seen.iloc[-1] == pd.Timestamp("2026-12-23")
+    for day, week in (("2026-11-27", "2026-11-18"), ("2026-11-28", "2026-11-25"), ("2026-12-28", "2026-12-16"),
+                      ("2026-12-10", "2026-12-02"), ("2026-12-11", "2026-12-09")):
+        reading = mp.read_factor(NETLIQ, full.at(pd.Timestamp(day)))
+        assert (reading.data_date, reading.value) == (week, pytest.approx(_expected(fed, week)))
+    assert NETLIQ.key == "mp_liq_netliq_yoy@5"
+
+
+def test_net_liquidity_rule_is_never_ahead_of_an_unlisted_week() -> None:
+    week = pd.DatetimeIndex(["2025-01-08", "2019-12-25", "2020-12-23"])
+    ctx = mp.Context((), "2026-12-31", loaders={"walcl": _loader(pd.Series(1.0, index=week))})
+    assert [f"{day.date()}" for day in us._h41(ctx, "walcl").pub] == ["2025-01-17", "2019-12-28", "2020-12-29"]
+
+
+def test_reverse_repos_only_carry_over_a_federal_holiday(tmp_path: Path) -> None:
+    fed = _fed()
+    holiday, gap = pd.Timestamp("2024-12-25"), pd.Timestamp("2026-12-16")
+    fed["RRPONTSYD"] = fed["RRPONTSYD"].drop(gap)
+    ctx = _netliq(tmp_path, fed, "2026-12-21")
+    net = us.net_liquidity(ctx)
+    before = fed["RRPONTSYD"][pd.Timestamp("2024-12-24")]
+    assert net.values[holiday] == pytest.approx((fed["WALCL"][holiday] - fed["WDTGAL"][holiday]) / 1000 - before)
+    # An ordinary Wednesday without a figure is a gap: not filled, although later days are there.
+    assert gap not in net.values.index and fed["RRPONTSYD"].index[-1] > gap
+    reading = mp.read_factor(NETLIQ, ctx)
+    assert (reading.data_date, reading.value) == ("2026-12-09", pytest.approx(_expected(fed, "2026-12-09")))
+    assert "2026-12-16 的资产负债表已公布" in reading.notes[0] and "沿用 2026-12-09" in reading.notes[0]
+    assert mp.read_factor(NETLIQ, ctx.at(pd.Timestamp("2026-12-12"))).notes == []
+    # A holiday behind a missing day is not known either; before the daily facility a gap is zero.
+    early = pd.Series([1.0, 2.0], index=pd.DatetimeIndex(["2013-09-17", "2024-12-23"]))
+    weeks = pd.DatetimeIndex(["2013-09-18", "2024-12-25"])
+    assert us._repos_on(mp.Context((), "2026-12-31", loaders={"rrp": _loader(early)}), weeks).values.to_dict() == {
+        weeks[0]: 0.0}
+
+
+def test_net_liquidity_waits_for_the_last_leg_and_its_base() -> None:
+    fed = _fed()
+    late = {pd.Timestamp("2026-12-16"): pd.Timestamp("2026-12-21"),  # this week's repos
+            pd.Timestamp("2025-12-10"): pd.Timestamp("2026-12-14")}  # and the base of the week before
+
+    def loader(series: pd.Series, delayed: bool = False):
+        pub = pd.Series([late.get(d, d + pd.Timedelta(days=1)) if delayed else d + pd.Timedelta(days=2)
+                         for d in series.index], index=series.index)
+        return lambda asof: mp.Obs(series[pub <= asof], pub[pub <= asof], "D")
+
+    loaders = {"walcl": loader(fed["WALCL"]), "tga": loader(fed["WDTGAL"]), "rrp": loader(fed["RRPONTSYD"], True)}
+    later = mp.daily_path(NETLIQ, mp.Context((), "2026-12-26", loaders=loaders))
+    for day in pd.date_range("2026-12-08", "2026-12-26"):
+        then = mp.read_factor(NETLIQ, mp.Context((), day, loaders=loaders))
+        assert then.value == pytest.approx(later[day]), day
+    assert later[pd.Timestamp("2026-12-13")] == pytest.approx(_expected(fed, "2026-12-02"))
+    assert later[pd.Timestamp("2026-12-20")] == pytest.approx(_expected(fed, "2026-12-09"))
+    assert later[pd.Timestamp("2026-12-21")] == pytest.approx(_expected(fed, "2026-12-16"))
 
 
 def test_bank_credit_table_pairs_standards_with_demand(tmp_path: Path) -> None:
