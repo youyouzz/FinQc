@@ -20,8 +20,9 @@ overnight reverse repos the next day; CPI ~15 days; PCE from 22 days; payrolls /
 first Friday (7 days); Michigan final at month end; Cleveland Fed model series at month end;
 BIS effective exchange rates from mid-month (22); World Bank Pink Sheet ~5 days; HLW ~150 days after
 the quarter (2026Q2 came out 11-27); DKW updated monthly about 24 days late; Kim–Wright ~1 week
-late; the loan officer survey from 2 days after its month (October 2026 came out 11-02); national
-accounts from 28 days after the quarter, then two revisions a month apart.
+late; the loan officer survey from 3 days after its month (October 2026 came out on 11-02 in
+Washington, 11-03 in Shanghai); national accounts from 28 days after the quarter (2026Q3 on 10-29),
+then two revisions a month apart. The tables on these two only use versions fetched by the as-of day.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ from finqc.features.macro_position import (
     Obs,
     Pillar,
     combine,
+    dash_note,
     kchange,
     kcoalesce,
     midrank_percentile,
@@ -132,7 +134,7 @@ INPUTS: tuple[Input, ...] = (
     Input.of("wb_gold", mi.WB_GOLD, "A", "World Bank Pink Sheet monthly average (LBMA)"),
     Input.of("cape", mi.US_CAPE, "B", "Shiller CAPE; last rows revise (earnings lag, CPI estimate)"),
     # bank lending and investment: read by two decomposition tables, not by any factor
-    *(Input(f"sloos_{c}", "sloos", "ci_loans", R("M", 2), "B", column=c, max_age_days=110)
+    *(Input(f"sloos_{c}", "sloos", "ci_loans", R("M", 3), "B", column=c, max_age_days=110)
       for c in ("tighter_large", "tighter_small", "demand_large", "demand_small")),
     *(Input(f"bea_{c}", "bea", "fixed_investment", R("Q", 28), "B", column=c, max_age_days=140)
       for c in ("nonres", "info_equip", "software", "info", "gdp")),
@@ -601,43 +603,49 @@ def gold_attribution(ctx: Context) -> Decomposition:
 def bank_credit(ctx: Context) -> Decomposition:
     """What banks say about lending to firms: a low credit spread is the bond market's price, not
     easy bank credit. Standards and demand stay together, since either can hold lending back."""
-    rows: list[list[object]] = []
-    for key, label in (("sloos_tighter_large", "标准净收紧：大中型企业"),
-                       ("sloos_tighter_small", "标准净收紧：小企业"),
-                       ("sloos_demand_large", "需求净增强：大中型企业"),
-                       ("sloos_demand_small", "需求净增强：小企业")):
-        obs = ctx.obs(key)
-        rows.append([label, *(one_decimal(x.iloc[-1]) for x in (obs.values, obs.lagged(3), obs.lagged(12))),
-                     *three_year_range(obs)])
-    survey = f"{obs.values.index[-1]:%Y-%m}"
+    legs = [(label, ctx.own_vintage(key)) for key, label in (
+        ("sloos_tighter_large", "标准净收紧：大中型企业"), ("sloos_tighter_small", "标准净收紧：小企业"),
+        ("sloos_demand_large", "需求净增强：大中型企业"), ("sloos_demand_small", "需求净增强：小企业"))]
+    survey = max(obs.values.index[-1] for _, obs in legs)  # one survey for all rows
+    before = [survey - pd.DateOffset(months=m) for m in (0, 3, 12)]
+    rows: list[list[object]] = [
+        [label, *(one_decimal(obs.values.get(day)) for day in before),
+         *three_year_range(obs, survey, step=3)] for label, obs in legs]
+    asked = [survey - pd.DateOffset(months=m) for m in (3, 1)]
     return Decomposition(
         "us_bank_credit", "美国银行的工商贷款：信贷标准和贷款需求（联储高级信贷员调查）",
-        ["净百分比（国内银行）", f"{survey} 调查", "上一次", "一年前", "近三年最高", "近三年最低"], rows,
+        ["净百分比（国内银行）", f"{survey:%Y-%m} 调查", "上一次", "一年前", "近三年最高", "近三年最低"], rows,
         note="净百分比 = 答收紧（或需求增强）的银行占比 − 答放松（或减弱）的占比。0 表示两边一样多，不表示宽松；"
-             f"联储把 0 到 5 称为基本不变。{survey} 调查问的是此前三个月。大中型企业指年销售额 5,000 万美元以上。"
-             "信用利差是债券市场的价格，利差低不等于银行放贷宽松。只列读数，不投票。",
+             f"联储把 0 到 5 称为基本不变。{survey:%Y-%m} 调查问的是此前三个月"
+             f"（{asked[0]:%Y-%m} 至 {asked[1]:%Y-%m}）；{ctx.source_dates('sloos_tighter_large', survey)}"
+             "大中型企业指年销售额 5,000 万美元以上。信用利差是债券市场的价格，利差低不等于银行放贷宽松。"
+             f"只列读数，不投票。{dash_note(rows)}",
     )
 
 
 def investment_split(ctx: Context) -> Decomposition:
     """Whether investment is broad or sits in information equipment and software."""
-    total, info, gdp = ctx.obs("bea_nonres"), ctx.obs("bea_info"), ctx.obs("bea_gdp")
-    grown = (total.values - total.lagged(12)).iloc[-1]
+    total, equipment, software, info, gdp = (ctx.own_vintage(f"bea_{c}") for c in (
+        "nonres", "info_equip", "software", "info", "gdp"))
+    last = max(obs.values.index[-1] for obs in (total, equipment, software, info, gdp))
+    year, quarter = (last - pd.DateOffset(months=m) for m in (12, 3))
+    grown = total.diff(12).values.get(last)  # None or zero: no share of it can be given
     rows: list[list[object]] = []
-    for label, part in (("非住宅投资合计", total), ("信息处理设备", ctx.obs("bea_info_equip")),
-                        ("软件", ctx.obs("bea_software")),
+    for label, part in (("非住宅投资合计", total), ("信息处理设备", equipment), ("软件", software),
                         ("其余", combine(total, info, lambda a, b: a - b))):
-        share, yoy = _ratio(part, gdp, 100.0), part.pct(12)
-        rows.append([label, *(one_decimal(x.iloc[-1]) for x in (
-            share.values, share.lagged(12), yoy.values, yoy.lagged(3),
-            (part.values - part.lagged(12)) / grown * 100.0)), *three_year_range(yoy)])
-    last = total.values.index[-1]
+        share, yoy, more = _ratio(part, gdp, 100.0), part.pct(12), part.diff(12).values.get(last)
+        rows.append([label, *map(one_decimal, (
+            share.values.get(last), share.values.get(year), yoy.values.get(last), yoy.values.get(quarter),
+            more / grown * 100.0 if grown and more is not None else None)), *three_year_range(yoy, last)])
+    shrunk = "合计比一年前减少，“占一年增量”为正表示这一项也在减少。" if grown and grown < 0 else ""
     return Decomposition(
         "us_investment_split", f"美国非住宅投资的构成（BEA，{last.year} 年{'一二三四'[last.quarter - 1]}季度）",
         ["名义投资", "占 GDP %", "一年前占比 %", "同比 %", "上季同比 %", "占一年增量 %",
          "同比近三年最高", "同比近三年最低"], rows,
-        note="季调年率，每季发布三次，会修订。“其余”用合计减 BEA 自己合并的“信息处理设备和软件”一项，软件已在里面，没有再减一次。"
-             "数据中心的厂房算在“其余”里，设备和软件也有普通用途，所以这张表量不出人工智能投资的总额。只列读数，不投票。",
+        note=f"季调年率，每季发布三次，会修订；{ctx.source_dates('bea_nonres', last)}"
+             "“其余”用合计减 BEA 自己合并的“信息处理设备和软件”一项，软件已在里面，没有再减一次。"
+             "数据中心的厂房算在“其余”里，设备和软件也有普通用途，所以这张表量不出人工智能投资的总额。"
+             f"{shrunk}只列读数，不投票。{dash_note(rows)}",
     )
 
 

@@ -64,6 +64,7 @@ from finqc.features.macro_position import (
     MarketColumn,
     MissingInput,
     Pillar,
+    dash_note,
     kchange,
     kcoalesce,
     one_decimal,
@@ -460,20 +461,26 @@ def policy_table(ctx: Context) -> Decomposition:
 def world_trade(ctx: Context) -> Decomposition:
     """World goods trade and industrial output in volume: whether weak orders or strong export
     receipts in one country are the world's story, and how much of the receipts is price."""
+    legs = [(label, ctx.own_vintage(key)) for key, label in (
+        ("xc_trade", "世界商品贸易量"), ("xc_production", "世界工业产量"),
+        ("xc_trade_price", "世界贸易单价（美元）"))]
+    last = max(obs.values.index[-1] for _, obs in legs)  # one month for all rows
     rows: list[list[object]] = []
-    for key, label in (("xc_trade", "世界商品贸易量"), ("xc_production", "世界工业产量"),
-                       ("xc_trade_price", "世界贸易单价（美元）")):
-        obs = ctx.obs(key)
+    for label, obs in legs:
         yoy = obs.pct(12)
-        rows.append([label, *(one_decimal(x.values.iloc[-1]) for x in (
-            obs, obs.pct(1), obs.rolling(3).pct(3), yoy)), *three_year_range(yoy)])
-    month = f"{obs.values.index[-1]:%Y-%m}"
+        # On a full calendar, so that a missing month empties the average over it.
+        quarter = obs.map(lambda v: v.asfreq("MS").rolling(3).mean())
+        rows.append([label, *(one_decimal(x.values.get(last)) for x in (
+            obs, obs.pct(1), quarter.pct(3), yoy)), *three_year_range(yoy, last)])
+    month = f"{last:%Y-%m}"
     return Decomposition(
         "xc_world_trade", f"全球商品贸易和工业产量（荷兰经济政策分析局 CPB，{month}）",
         ["季调指数", "2021 = 100", "环比 %", "近三个月比前三个月 %", "同比 %", "同比近三年最高", "同比近三年最低"],
         rows,
-        note=f"约晚两个月公布，每期都会回修前几个月。这里是 {month} 的数，PMI 通常已经到下一个月，并排写时注明月份，不能写成同期背离。"
-             "只含货物，不含服务；工业产量按各国工业产出加权，不含建筑。出口金额 = 货量 × 单价，金额高不等于货量多。只列读数，不投票。",
+        note=f"约晚两个月公布，每期都会回修前几个月；{ctx.source_dates('xc_trade', last)}"
+             f"这里是 {month} 的数，PMI 通常已经到下一个月，并排写时注明月份，不能写成同期背离。"
+             "只含货物，不含服务；工业产量按各国工业产出加权，不含建筑。出口金额 = 货量 × 单价，金额高不等于货量多。"
+             f"只列读数，不投票。{dash_note(rows)}",
     )
 
 

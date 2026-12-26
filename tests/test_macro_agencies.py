@@ -120,6 +120,12 @@ def test_national_accounts_file() -> None:
         agencies.parse_bea(NIPA.replace("1,779,695", "940,401").encode())
     with pytest.raises(MacroError, match="B985RC"):
         agencies.parse_bea(NIPA.replace("B985RC", "B986RC").encode())
+    # One line missing for a quarter must not pass as a difference that cannot be checked.
+    for lost in ('A679RC,2026Q3,"1,779,695"', 'Y034RC,2026Q3,"940,401"', 'A191RC,2026Q3,"33,067,806"',
+                 'B985RC,2026Q3,"839,294"'):
+        text = NIPA.replace(lost + "\n", 'B985RC,2026Q2,"1"\n' if lost.startswith("B985") else "")
+        with pytest.raises(MacroError, match="missing for quarters"):
+            agencies.parse_bea(text.encode())
 
 
 def test_links_lead_to_the_newest_edition(monkeypatch: pytest.MonkeyPatch) -> None:

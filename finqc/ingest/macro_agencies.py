@@ -59,6 +59,7 @@ BEA_SERIES = {
     "nonres": "A008RC", "info_equip": "Y034RC", "software": "B985RC", "info": "A679RC",
     "gdp": "A191RC",
 }
+SOFTWARE_START = date(1959, 1, 1)  # not measured before; every other line starts in 1947
 
 
 def parse_cpb(content: bytes) -> pd.DataFrame:
@@ -115,6 +116,10 @@ def parse_bea(content: bytes) -> pd.DataFrame:
     if missing := [BEA_SERIES[name] for name, values in out.items() if not values]:
         raise MacroError(f"no rows for NIPA series {missing}")
     frame = pd.DataFrame(out).sort_index()
+    # A quarter without one of the lines would show the quarter before under its own name.
+    since = frame["software"].where(frame.index >= SOFTWARE_START, 0.0)
+    if (empty := frame.assign(software=since).isna().any(axis=1)).any():
+        raise MacroError(f"NIPA lines missing for quarters from {empty.idxmax()}")
     # The combined series already holds the software; a redefinition would double count it.
     gap = (frame["info_equip"] + frame["software"].fillna(0.0) - frame["info"]).abs()
     if gap.max() > 5:  # $ million: each figure is rounded on its own

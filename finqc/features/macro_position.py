@@ -448,6 +448,20 @@ class Context:
         self._obs[key] = obs
         return obs
 
+    def own_vintage(self, key: str) -> Obs:
+        """`obs`, only from a version fetched by the as-of day. A table carries no "hindsight" mark
+        on its figures, so it must not show a later version as what was known then."""
+        obs = self.obs(key)
+        if self.meta[key]["hindsight"]:
+            raise MissingInput("截止日当天还没有取得过这个来源，不用后来的版本补")
+        return obs
+
+    def source_dates(self, key: str, period: pd.Timestamp) -> str:
+        """The publication day by rule and the day the version in use was fetched, in words."""
+        out = pit.published(pd.DatetimeIndex([period]), self.inputs[key].release)[0]
+        stamp = pd.Timestamp(str(self.meta[key]["vintage"])[:15], tz="UTC").tz_convert(pit.SHANGHAI)
+        return f"首次发布按规则最早在 {out:%Y-%m-%d}，本地版本取得于 {stamp:%Y-%m-%d}（上海时间）。"
+
     def input_stale(self, key: str) -> bool:
         """Whether a loaded input's newest observation is older than its cap at the as-of day."""
         last = self.meta.get(key, {}).get("last")
@@ -537,15 +551,38 @@ class Context:
         return Known(values, d)
 
 
-def one_decimal(x: float) -> float:
-    return round(float(x), 1) + 0.0  # no "-0.0"
+def one_decimal(x: float | None) -> float | None:
+    """A table cell: one decimal, no "-0.0", and None (shown as a dash) where there is no figure."""
+    return None if x is None or not math.isfinite(x) else round(float(x), 1) + 0.0
 
 
-def three_year_range(obs: Obs) -> list[str]:
-    """Highest and lowest value of the last three years, each with the latest period it was seen."""
-    part = obs.values[obs.values.index > obs.values.index[-1] - pd.DateOffset(years=3)][::-1]
-    return [f"{one_decimal(part[day])}（{day.to_period('Q') if obs.period == 'Q' else f'{day:%Y-%m}'}）"
-            for day in (part.idxmax(), part.idxmin())]
+def three_year_range(obs: Obs, last: pd.Timestamp | None = None, step: int = 1) -> list[str]:
+    """Highest and lowest value of the three years to `last` (default: the newest observation),
+    each with the latest period it was seen, and with the periods missing from the window.
+
+    `step` is the number of months between observations (quarterly data: always 3). The window
+    never reaches further back to make up for a gap."""
+    last = obs.values.index[-1] if last is None else last
+    step = 3 if obs.period == "Q" else step
+    part = obs.values[(obs.values.index > last - pd.DateOffset(years=3)) & (obs.values.index <= last)]
+    if part.empty:
+        return ["—", "—"]
+
+    def name(day: pd.Timestamp | pd.Period) -> str:
+        return f"{day.year}Q{day.quarter}" if obs.period == "Q" else f"{day.year}-{day.month:02d}"
+
+    due = [last.to_period("M") - months for months in range(36 - step, -1, -step)]
+    gaps = [month for month in due if month not in set(part.index.to_period("M"))]
+    short = "" if not gaps else (
+        f"；缺 {'、'.join(map(name, gaps))}" if len(gaps) <= 3
+        else f"；只有 {len(due) - len(gaps)}/{len(due)} 期")
+    newest_first = part[::-1]
+    return [f"{one_decimal(part[day])}（{name(day)}{short}）"
+            for day in (newest_first.idxmax(), newest_first.idxmin())]
+
+
+def dash_note(rows: list[list[object]]) -> str:
+    return "“—”是当期或对比期缺数，没有用别的月份代替。" if any(None in row for row in rows) else ""
 
 
 def _last(obs: Obs) -> str | None:

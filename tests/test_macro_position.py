@@ -592,33 +592,111 @@ def test_net_liquidity_waits_for_the_last_leg_and_its_base() -> None:
     assert later[pd.Timestamp("2026-12-21")] == pytest.approx(_expected(fed, "2026-12-16"))
 
 
+def test_three_year_range_names_what_is_missing() -> None:
+    def obs(first: str, last: str, freq: str, period: str, drop: tuple[str, ...] = ()) -> mp.Obs:
+        days = pd.date_range(first, last, freq=freq).difference(pd.DatetimeIndex(drop))
+        return mp.Obs(pd.Series(np.arange(len(days), dtype=float), index=days), pd.Series(days, index=days), period)
+
+    assert mp.three_year_range(obs("2020-01-01", "2026-11-01", "MS", "M")) == ["82.0（2026-11）", "47.0（2023-12）"]
+    # A gap is named and the window does not reach back to 36 observations.
+    holes = obs("2020-01-01", "2026-11-01", "MS", "M", ("2025-10-01", "2026-10-01"))
+    assert mp.three_year_range(holes) == [
+        "80.0（2026-11；缺 2025-10、2026-10）", "47.0（2023-12；缺 2025-10、2026-10）"]
+    assert mp.three_year_range(obs("2024-01-01", "2026-07-01", "QS", "Q"))[1] == "0.0（2024Q1；缺 2023Q4）"
+    survey = obs("1991-10-01", "1991-10-01", "QS", "M")
+    assert mp.three_year_range(survey, step=3) == ["0.0（1991-10；只有 1/12 期）"] * 2
+    assert mp.three_year_range(survey, pd.Timestamp("1999-10-01"), step=3) == ["—", "—"]
+    # The window ends at the period asked for, also when this series lacks it.
+    assert mp.three_year_range(holes, pd.Timestamp("2026-12-01"))[0].endswith("缺 2025-10、2026-10、2026-12）")
+
+
+SLOOS = ("tighter_large", "tighter_small", "demand_large", "demand_small")
+
+
 def test_bank_credit_table_pairs_standards_with_demand(tmp_path: Path) -> None:
     surveys = pd.date_range("2022-01-01", "2026-10-01", freq="QS")
     ramp = pd.Series(np.arange(len(surveys), dtype=float), index=surveys)
-    _store_columns(tmp_path, "sloos", "ci_loans", {
-        "tighter_large": ramp, "tighter_small": ramp * 0.0, "demand_large": -ramp, "demand_small": ramp})
-    table = us.bank_credit(mp.Context(us.INPUTS, "2026-11-02", root=tmp_path))
+    columns = dict(zip(SLOOS, (ramp, ramp * 0.0, -ramp, ramp)))
+    _store_columns(tmp_path, "sloos", "ci_loans", {k: v[:-1] for k, v in columns.items()}, "20260810T000000Z")
+    _store_columns(tmp_path, "sloos", "ci_loans", columns, "20261103T010000Z")
+    table = us.bank_credit(mp.Context(us.INPUTS, "2026-11-03", root=tmp_path))
     assert table.columns[1] == "2026-10 调查"
     assert table.rows[0] == ["标准净收紧：大中型企业", 19.0, 18.0, 15.0, "19.0（2026-10）", "8.0（2024-01）"]
     assert table.rows[1][4:] == ["0.0（2026-10）", "0.0（2026-10）"]  # a tie names the latest survey
     assert table.rows[2][1] == -19.0 and "不等于银行放贷宽松" in table.note
-    before = us.bank_credit(mp.Context(us.INPUTS, "2026-11-01", root=tmp_path))  # out on the 2nd
+    assert "问的是此前三个月（2026-07 至 2026-09）" in table.note
+    assert "最早在 2026-11-03，本地版本取得于 2026-11-03" in table.note and "“—”" not in table.note
+    # Two in the afternoon of 11-02 in Washington is 11-03 in Shanghai.
+    assert _in_shanghai("2026-11-02", "14:00") == pd.Timestamp("2026-11-03")
+    before = us.bank_credit(mp.Context(us.INPUTS, "2026-11-02", root=tmp_path))
     assert before.columns[1] == "2026-07 调查"
 
 
-def test_investment_split_takes_software_out_once(tmp_path: Path) -> None:
+def test_bank_credit_leaves_a_missing_answer_empty(tmp_path: Path) -> None:
+    surveys = pd.date_range("2022-01-01", "2026-10-01", freq="QS")
+    ramp = pd.Series(np.arange(len(surveys), dtype=float), index=surveys)
+    holed = ramp.copy()
+    holed["2026-10-01"] = np.nan
+    _store_columns(tmp_path, "sloos", "ci_loans", dict(zip(SLOOS, (holed, ramp, ramp, ramp))))
+    table = us.bank_credit(mp.Context(us.INPUTS, "2026-12-26", root=tmp_path))
+    assert table.columns[1] == "2026-10 调查"
+    assert table.rows[0][1:5] == [None, 18.0, 15.0, "18.0（2026-07；缺 2026-10）"]
+    assert table.rows[1][1:3] == [19.0, 18.0] and "“—”是当期或对比期缺数" in table.note
+
+
+def _investment(root: Path, asof: str = "2026-12-26", **changed: pd.Series) -> mp.Decomposition:
     quarters = pd.date_range("2022-01-01", "2026-07-01", freq="QS")
     flat = pd.Series(1.0, index=quarters)
     equipment = flat * 100.0
     equipment["2026-07-01"] = 150.0
-    _store_columns(tmp_path, "bea", "fixed_investment", {
-        "nonres": flat * 900.0 + equipment, "info_equip": equipment, "software": flat * 200.0,
-        "info": equipment + 200.0, "gdp": flat * 10_000.0})
-    table = us.investment_split(mp.Context(us.INPUTS, "2026-10-29", root=tmp_path))
+    columns = {"nonres": flat * 900.0 + equipment, "info_equip": equipment, "software": flat * 200.0,
+               "info": equipment + 200.0, "gdp": flat * 10_000.0} | changed
+    _store_columns(root, "bea", "fixed_investment", columns)
+    return us.investment_split(mp.Context(us.INPUTS, asof, root=root))
+
+
+def test_investment_split_takes_software_out_once(tmp_path: Path) -> None:
+    table = _investment(tmp_path)
     assert "2026 年三季度" in table.title
     rest = table.rows[3]
     assert rest[:6] == ["其余", 7.0, 7.0, 0.0, 0.0, 0.0]  # 1,050 − 350, not another 200 less
-    assert table.rows[1] == ["信息处理设备", 1.5, 1.0, 50.0, 0.0, 100.0, "50.0（2026Q3）", "0.0（2026Q2）"]
+    assert table.rows[1] == ["信息处理设备", 1.5, 1.0, 50.0, 0.0, 100.0,
+                             "50.0（2026Q3）", "0.0（2026Q2）"]
+    assert "最早在 2026-10-28，本地版本取得于 2026-12-26" in table.note
+
+
+def test_investment_split_without_growth_or_with_a_fall(tmp_path: Path) -> None:
+    quarters = pd.date_range("2022-01-01", "2026-07-01", freq="QS")
+    flat = pd.Series(1000.0, index=quarters)
+    table = _investment(tmp_path / "flat", nonres=flat)  # equipment up 50, the rest down 50
+    assert [row[5] for row in table.rows] == [None] * 4
+    assert table.rows[1][:5] == ["信息处理设备", 1.5, 1.0, 50.0, 0.0]  # the other columns stay
+    json.dumps(report._clean(table.rows), allow_nan=False)
+    fall = flat.copy()
+    fall["2026-07-01"] = 900.0
+    table = _investment(tmp_path / "fall", nonres=fall)
+    assert [row[5] for row in table.rows] == [100.0, -50.0, -0.0, 150.0]
+    assert "合计比一年前减少" in table.note
+
+
+def test_investment_split_keeps_one_quarter_for_all_rows(tmp_path: Path) -> None:
+    info = pd.Series(300.0, index=pd.date_range("2022-01-01", "2026-07-01", freq="QS"))
+    info["2026-07-01"] = np.nan
+    table = _investment(tmp_path, info=info)
+    assert "2026 年三季度" in table.title and table.rows[1][1] == 1.5
+    assert table.rows[3][1:6] == [None, 7.0, None, 0.0, None]
+
+
+def test_new_tables_do_not_replay_a_later_version(tmp_path: Path) -> None:
+    """Before the first fetch the only version holds figures, and revisions, from later on."""
+    _investment(tmp_path)
+    ctx = mp.Context(us.INPUTS, "2026-10-28", root=tmp_path)  # a day before 2026Q3 came out
+    with pytest.raises(mp.MissingInput, match="还没有取得过这个来源"):
+        us.investment_split(ctx)
+    ramp = pd.Series(1.0, index=pd.date_range("2022-01-01", "2026-10-01", freq="QS"))
+    _store_columns(tmp_path, "sloos", "ci_loans", dict.fromkeys(SLOOS, ramp))
+    with pytest.raises(mp.MissingInput, match="还没有取得过这个来源"):
+        us.bank_credit(mp.Context(us.INPUTS, "2026-11-02", root=tmp_path))
 
 
 def test_new_tables_feed_no_factor() -> None:

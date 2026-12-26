@@ -626,7 +626,7 @@ def to_markdown(rep: Report) -> str:
         if d.columns:
             out.append("| " + " | ".join(d.columns) + " |")
             out.append("|" + "---|" * len(d.columns))
-            out += ["| " + " | ".join(str(x) for x in row) + " |" for row in d.rows]
+            out += ["| " + " | ".join("—" if x is None else str(x) for x in row) + " |" for row in d.rows]
         if d.note:
             out += ["", d.note]
         out.append("")
