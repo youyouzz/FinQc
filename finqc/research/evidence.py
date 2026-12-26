@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from finqc.features import subjects
+from finqc.features import pit, subjects
 from finqc.research import report_index as index
 from finqc.research.archive import LOCAL
 
@@ -15,6 +16,7 @@ from finqc.research.archive import LOCAL
 VERSION = "research-events@3"
 # Expiry of a saved interpretation, separate from freshness checks on its underlying inputs.
 MAX_DAYS = {index.POSITION: 7, index.CHINA: 35}
+_STARTED = re.compile(r"(alert:[^:]+:[^:]+):\d{4}-\d\d-\d\d")
 
 
 def current(row: dict, when: datetime) -> bool:
@@ -32,6 +34,12 @@ def _usable(row: dict) -> bool:
         or row["grade"] == "C"
         or row["stale"]
     )
+
+
+def event_id(raw: str) -> str:
+    """Position reports up to @4 ended an alert id with the day it began. One alert, one id."""
+    match = _STARTED.fullmatch(raw)
+    return match[1] if match else raw
 
 
 def position(data: dict) -> tuple[list[str], list[dict]]:
@@ -123,15 +131,23 @@ def china(
     return ids, events
 
 
-def _judged(root: Path, row: dict) -> dict[str, set[str]]:
+def _judged(root: Path, row: dict, when: datetime) -> dict[str, set[str]]:
     """The events a position report could answer, raised or not, by factor.
 
-    An alert needs a usable reading and an extreme also needs enough history. The rest of
-    `coverage` was looked at without an answer. The index has checked the file's hash."""
+    A file that is not the one the index has checked, or that has another structure, answers
+    nothing: every event stays unknown, and the packet goes on."""
+    name = "report.json"
     try:
-        data = json.loads((root / row["path"]).with_name("report.json").read_text("utf-8"))
-    except (OSError, ValueError):
+        path = (root / row["path"]).with_name(name)
+        content = pit.report_file(path, when, root=root, sha256=row["files"][name])
+        return _answers(json.loads(content)) if content else {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
+
+
+def _answers(data: dict) -> dict[str, set[str]]:
+    """An alert needs a usable reading and an extreme also needs enough history. The rest of
+    `coverage` was looked at without an answer."""
     alerts: dict[str, list[str]] = {}
     for alert in data["alerts"]:
         if alert.get("on") is not None:
@@ -150,19 +166,28 @@ def _judged(root: Path, row: dict) -> dict[str, set[str]]:
 
 def _remembered(previous: dict) -> dict[str, dict]:
     """Events confirmed in earlier packets. Up to @2 a packet kept only the active ids."""
+    result: dict[str, dict] = {}
     if "memory" in previous:
-        return previous["memory"]
-    labels = {e["id"]: e["label"] for e in previous.get("events", [])}
-    days: dict[str, str] = {}
-    for row in previous.get("reports", []):
-        days[row["skill"]] = max(row["as_of"], days.get(row["skill"], ""))
-    return {
-        k: {
-            "label": labels.get(k, k),
-            "seen": days.get(index.CHINA if k.startswith("release:") else index.POSITION),
+        for raw, row in previous["memory"].items():
+            k = event_id(raw)
+            if k not in result or (row["seen"] or "") > (result[k]["seen"] or ""):
+                result[k] = row
+        return result
+    events = {e["id"]: e for e in previous.get("events", [])}
+    reports = previous.get("reports", [])
+    for raw in previous.get("active", []):
+        skill = index.CHINA if raw.startswith("release:") else index.POSITION
+        event = events.get(raw, {})
+        # Without its reference an event could come from any of several reports.
+        days = {
+            r["as_of"]
+            for r in reports
+            if r["skill"] == skill and event.get("ref") in (None, r["ref"])
         }
-        for k in previous.get("active", [])
-    }
+        k = event_id(raw)
+        seen = days.pop() if len(days) == 1 else None
+        result[k] = {"label": event.get("label", k), "seen": seen}
+    return result
 
 
 def _parts(event: str) -> tuple[str, str, str]:
@@ -203,13 +228,14 @@ def context(root: Path, when: datetime, previous: dict) -> dict[str, Any]:
             continue
         seen.add(scope)
         refs.append(index.citation(row))
-        for event in row["events"]:
+        for raw in row["events"]:
+            event = dict(raw, id=event_id(raw["id"]))
             available = [s for s in event["subjects"] if s not in covered]
             if available and event["id"] not in active:
                 active[event["id"]] = dict(event, subjects=available, ref=row["ref"])
                 confirmed[event["id"]] = {"label": event["label"], "seen": row["as_of"]}
         if kind == index.POSITION:
-            for subject, ids in _judged(root, row).items():
+            for subject, ids in _judged(root, row, when).items():
                 if subject not in covered:
                     answered |= ids
         # A newer reading that is missing or stale must also suppress the older scope.
@@ -217,7 +243,7 @@ def context(root: Path, when: datetime, previous: dict) -> dict[str, Any]:
 
     memory = _remembered(previous)
     editions = _editions(memory)
-    before = set(previous.get("active", []))
+    before = {event_id(k) for k in previous.get("active", [])}
     catalog = subjects.catalog()
     events, again, closed, unobserved, kept = [], [], [], [], {}
     for k, event in active.items():

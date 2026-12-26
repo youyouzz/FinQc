@@ -30,7 +30,7 @@ def reading(**changes) -> dict:
     return row | {"missing": None, "short": False} | changes
 
 
-def publish(root: Path, when: datetime, scope: str, rows: dict, *, on=True, extreme=True):
+def publish(root: Path, when: datetime, scope: str, rows: dict, *, on=True, extreme=True) -> Path:
     """One archived run, with the alerts and extremes its readings support."""
     alerts = [
         {"id": a, "label": a, "factor": key.split("@")[0], "on": on}
@@ -62,6 +62,7 @@ def publish(root: Path, when: datetime, scope: str, rows: dict, *, on=True, extr
     for name, text in (texts | {"manifest.json": json.dumps(record)}).items():
         (folder / name).write_text(text)
         os.utime(folder / name, (when.timestamp(), when.timestamp()))
+    return folder
 
 
 def ids(rows: list[dict]) -> set[str]:
@@ -185,6 +186,118 @@ def test_a_packet_from_before_the_memory_still_counts(tmp_path, first):
     packet = evidence.context(tmp_path, later, gap)
     assert not packet["events"] and ids(packet["reobserved"]) == ALL
     assert packet["memory"][HIBOR_ALERT]["label"] == "mp_alert_hk_hibor_jump"
+
+
+def dated(event: str, day: str = "2025-12-31") -> str:
+    """The form of an alert id before report @5, with the day the alert began."""
+    return f"{event}:{day}" if event.startswith("alert:") else event
+
+
+def test_alert_ids_with_a_start_date_are_the_same_alerts(tmp_path, first):
+    old = {"version": "research-events@2", "reports": first["reports"]}
+    old |= {"active": [dated(k) for k in first["active"]]}
+    old["events"] = [dict(e, id=dated(e["id"])) for e in first["events"]]
+    later = START + timedelta(days=1)
+    packet = evidence.context(tmp_path, later, old)
+    assert not (packet["events"] or packet["unobserved"] or packet["reobserved"])
+    assert set(packet["memory"]) == ALL
+    assert packet["memory"][GOLD_ALERT]["label"] == "mp_alert_gold_liquidation"
+    # A packet that already holds both forms gets rid of the old one, and keeps the later day.
+    mixed = packet | {
+        "memory": packet["memory"]
+        | {dated(HIBOR_ALERT): {"label": "旧", "seen": "2025-12-31"}}
+    }
+    gap = evidence.context(tmp_path, START + timedelta(days=8), mixed)
+    assert set(gap["memory"]) == ids(gap["unobserved"]) == ALL
+    assert gap["memory"][HIBOR_ALERT]["seen"] == "2026-01-02"
+    # A confirmed end holds for the old form too.
+    later = START + timedelta(days=9)
+    rows = {GOLD: reading(side=0), HIBOR: reading()}
+    publish(tmp_path, later, "us+cnhk", rows, on=False, extreme=False)
+    over = evidence.context(tmp_path, later, old)
+    assert ids(over["closed"]) == ALL and not over["memory"]
+
+
+def test_a_report_in_the_old_form_is_read_the_same_way(tmp_path, first, monkeypatch):
+    query = index.query
+
+    def older(*args):
+        return [
+            dict(row, events=[dict(e, id=dated(e["id"])) for e in row["events"]])
+            for row in query(*args)
+        ]
+
+    monkeypatch.setattr(index, "query", older)
+    packet = evidence.context(tmp_path, START, {})
+    assert set(packet["active"]) == set(packet["memory"]) == ALL
+    assert not evidence.context(tmp_path, START, first)["events"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{}",
+        "[]",
+        "{",
+        '{"alerts": [{"id": "x"}], "readings": {}}',
+        json.dumps({"alerts": [], "readings": {GOLD: {"value": 1.0}}}),
+        json.dumps({"alerts": [], "readings": [GOLD]}),
+    ],
+)
+def test_a_report_that_cannot_be_judged_ends_nothing(tmp_path, first, text):
+    later = START + timedelta(days=1)
+    folder = publish(tmp_path, later, "us+cnhk", {GOLD: reading()}, on=False, extreme=False)
+    # Published like this: the hash fits, the structure does not.
+    record = json.loads((folder / "manifest.json").read_text())
+    record["files"]["report.json"] = index.digest(text)
+    record["record_sha256"] = index._checksum(record)
+    for name, content in (("report.json", text), ("manifest.json", json.dumps(record))):
+        (folder / name).write_text(content)
+        os.utime(folder / name, (later.timestamp(), later.timestamp()))
+    packet = evidence.context(tmp_path, later, first)
+    assert packet["reports"][0]["as_of"] == "2026-01-03"
+    assert not packet["closed"] and {GOLD_ALERT, GOLD_EXTREME} <= ids(packet["unobserved"])
+
+
+def test_only_the_verified_content_of_a_report_is_judged(tmp_path, first, monkeypatch):
+    later = START + timedelta(days=1)
+    rows = {GOLD: reading(side=0), HIBOR: reading()}
+    folder = publish(tmp_path, later, "us+cnhk", rows, on=False, extreme=False)
+    assert ids(evidence.context(tmp_path, later, first)["closed"]) == ALL
+    query = index.query
+
+    def replaced(*args):
+        found = query(*args)
+        path = folder / "report.json"
+        path.write_text(path.read_text() + " ")  # after the index has checked it
+        os.utime(path, (later.timestamp(), later.timestamp()))
+        return found
+
+    monkeypatch.setattr(index, "query", replaced)
+    packet = evidence.context(tmp_path, later, first)
+    assert not packet["closed"] and ids(packet["unobserved"]) == ALL
+
+
+def test_an_old_packet_dates_only_what_it_can(tmp_path, first):
+    report = first["reports"][0]
+    reports = [
+        dict(report, ref="cnhk", scope="cnhk", as_of="2026-01-05"),
+        dict(report, ref="us", scope="us", as_of="2026-01-02"),
+    ]
+    old = {"version": "research-events@2", "reports": reports, "active": sorted(ALL)}
+    old["events"] = [
+        dict(e, ref="us" if e["id"] == GOLD_ALERT else "cnhk")
+        for e in first["events"]
+        if e["id"] != GOLD_EXTREME
+    ]
+    gap = evidence.context(tmp_path, START + timedelta(days=30), old)
+    assert {k: v["seen"] for k, v in gap["memory"].items()} == {
+        GOLD_ALERT: "2026-01-02",
+        HIBOR_ALERT: "2026-01-05",
+        GOLD_EXTREME: None,  # either report could have shown it
+    }
+    (line,) = long_term.continuity(gap)
+    assert "最近一次确认在 2026-01-02 至 2026-01-05 之间，部分日期不详" in line
 
 
 def test_china_releases_expire_on_their_own_schedule(monkeypatch, tmp_path):

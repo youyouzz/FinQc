@@ -112,6 +112,15 @@ def _states(rows: list[dict]) -> str:
     return "和 ".join(parts)
 
 
+def _confirmed(rows: list[dict]) -> str:
+    """The rows can come from several reports, so one day may not hold for all of them."""
+    days = sorted({r["seen"] for r in rows if r["seen"]})
+    if not days:
+        return "日期不详"
+    text = f"为 {days[0]}" if len(days) == 1 else f"在 {days[0]} 至 {days[-1]} 之间"
+    return text + ("" if all(r["seen"] for r in rows) else "，部分日期不详")
+
+
 def continuity(public: dict) -> list[str]:
     """Alerts and extremes confirmed earlier. An absent report never reads as an all-clear."""
     lines = []
@@ -125,10 +134,9 @@ def continuity(public: dict) -> list[str]:
     ):
         rows = [r for r in public.get("unobserved", []) if r["covered"] is covered]
         if rows:
-            seen = max(r["seen"] or "" for r in rows) or "日期不详"
             lines.append(
                 f"- 本期未观察到 {_states(rows)}，原因是{reason}。"
-                f"最近一次确认为 {seen}，不能当作已经解除。"
+                f"最近一次确认{_confirmed(rows)}，不能当作已经解除。"
             )
     return lines
 

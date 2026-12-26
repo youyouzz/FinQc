@@ -925,6 +925,22 @@ def watch_prices(
     return frame
 
 
+def report_file(path: Path, when: datetime, *, root: Path, sha256: str) -> bytes | None:
+    """One file of a published report, read once: what is returned is what was checked.
+
+    None for an alias, a file written after the cutoff or content the manifest does not name.
+    """
+    if root.is_symlink() or any(
+        (root / part).is_symlink()
+        for part in (path.relative_to(root), *path.relative_to(root).parents)
+    ):
+        return None
+    if not path.is_file() or path.stat().st_mtime > _utc(when).timestamp():
+        return None
+    content = path.read_bytes()
+    return content if hashlib.sha256(content).hexdigest() == sha256 else None
+
+
 def report_record(
     path: Path, when: datetime, *, root: Path, files: tuple[str, ...]
 ) -> dict[str, Any] | None:
@@ -965,11 +981,6 @@ def report_record(
         return None
     for name in files:
         item = path.with_name(name)
-        if (
-            item.is_symlink()
-            or not item.is_file()
-            or item.stat().st_mtime > cutoff.timestamp()
-            or hashlib.sha256(item.read_bytes()).hexdigest() != expected[name]
-        ):
+        if report_file(item, when, root=root, sha256=expected[name]) is None:
             return None
     return meta
