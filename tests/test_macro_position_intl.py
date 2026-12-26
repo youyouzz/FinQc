@@ -11,7 +11,13 @@ import pandas as pd
 import pytest
 
 from finqc.features import macro_position_intl as intl
-from finqc.features.macro_position import Context, Factor, Known, read_factor
+from finqc.features.macro_position import (
+    Context,
+    Factor,
+    Known,
+    MissingInput,
+    read_factor,
+)
 from finqc.ingest import macro, macro_intl
 from finqc.research import macro_position as report
 
@@ -283,6 +289,47 @@ def test_policy_breadth_counts_hikers_minus_cutters(tmp_path: Path) -> None:
     assert known["2009-01-31"] == -3.0
     assert known["2015-06-30"] == 0.0
     assert np.isnan(known["1998-12-31"])  # before the ECB
+
+
+def _trade_table(root: Path, trade: pd.Series, asof: str = "2026-12-24"):
+    flat = pd.Series(100.0, index=pd.date_range("2022-01-01", "2026-10-01", freq="MS"))
+    flat["2026-10-01"] = 99.99
+    folder = root / "macro" / "cpb" / "wtm"
+    folder.mkdir(parents=True)
+    pd.DataFrame({"trade": trade, "production": flat, "price": flat}).rename_axis("date").reset_index(
+        ).to_parquet(folder / "20261224T120000Z.parquet", index=False)
+    return intl.world_trade(Context(intl.INPUTS, asof, root=root))
+
+
+def _trade() -> pd.Series:
+    trade = pd.Series(100.0, index=pd.date_range("2022-01-01", "2026-10-01", freq="MS"))
+    trade["2026-08-01":] = [101.0, 102.0, 106.0]
+    return trade
+
+
+def test_world_trade_table(tmp_path: Path) -> None:
+    table = _trade_table(tmp_path, _trade())
+    assert "2026-10" in table.title and "2026-10 的数" in table.note
+    assert table.rows[0] == ["世界商品贸易量", 106.0, 3.9, 3.0, 6.0, "6.0（2026-10）", "0.0（2026-07）"]
+    assert str(table.rows[1][2]) == "0.0"  # not "-0.0"
+    assert "最早在 2026-12-24，本地版本取得于 2026-12-24" in table.note and "“—”" not in table.note
+    with pytest.raises(MissingInput, match="还没有取得过这个来源"):  # no version of that day
+        intl.world_trade(Context(intl.INPUTS, "2026-12-23", root=tmp_path))
+
+
+@pytest.mark.parametrize(("month", "cells"), [
+    ("2026-10-01", [None, None, None, None]),  # not September's figures under October's name
+    ("2025-10-01", [106.0, 3.9, 3.0, None]),  # no base: not September's change
+    ("2026-09-01", [106.0, None, None, 6.0]),  # neither the month nor the average reaches past it
+    ("2026-05-01", [106.0, 3.9, None, 6.0]),
+])
+def test_world_trade_leaves_a_missing_month_empty(tmp_path: Path, month: str, cells: list[object]) -> None:
+    trade = _trade()
+    trade[month] = np.nan
+    table = _trade_table(tmp_path, trade)
+    assert "2026-10" in table.title and table.rows[0][1:5] == cells
+    assert table.rows[1][1:5] == [100.0, 0.0, 0.0, 0.0] and "“—”" in table.note
+    assert "；缺 " in str(table.rows[0][5])
 
 
 def test_factor_set_is_consistent() -> None:

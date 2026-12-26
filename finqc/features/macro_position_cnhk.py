@@ -217,14 +217,30 @@ def _cn_margin(ctx: Context) -> Known:
     return ctx.known(obs)
 
 
-def _southbound(ctx: Context) -> Known:
-    # HKD million over HKD market value. A day both markets traded without a stored flow leaves
-    # the sums over it empty instead of stretching the window to an older day.
-    flow = ctx.obs("hk_southbound")
+def _southbound_days(ctx: Context) -> pd.Series:
+    """Net buying by day, HKD million. A day both markets traded without a stored flow is empty,
+    which leaves the sums over it empty instead of stretching the window to an older day."""
+    flow = ctx.obs("hk_southbound").values
     both = ctx.obs("hk_mcap").values.index.intersection(ctx.obs("cn_circ_mv").values.index)
-    due = both[(both >= SOUTHBOUND_CALENDAR_START) & (both <= flow.values.index[-1])]
-    flow20 = flow.map(lambda s: s.reindex(s.index.union(due)).rolling(20).sum())
-    return ctx.known(flow20) * 1e8 / ctx.known("hk_mcap")
+    due = both[(both >= SOUTHBOUND_CALENDAR_START) & (both <= flow.index[-1])]
+    return flow.reindex(flow.index.union(due))
+
+
+def _southbound(ctx: Context) -> Known:
+    days = _southbound_days(ctx)
+    flow20 = ctx.obs("hk_southbound").map(lambda _: days.rolling(20).sum())
+    return ctx.known(flow20) * 1e8 / ctx.known("hk_mcap")  # HKD million over HKD market value
+
+
+def southbound_roll(ctx: Context) -> str:
+    """The day that last entered the 20-day southbound sum and the one that left it: a large old
+    day dropping out moves the reading as much as new buying does."""
+    days = _southbound_days(ctx).iloc[-21:] / 100.0  # HKD 100 million
+    if len(days) < 21 or days.isna().any():
+        return ""
+    out, new = days.index[0], days.index[-1]
+    return (f"南向 20 日合计 {days.iloc[1:].sum():+.1f} 亿港元：{new:%m-%d} 移入 {days[new]:+.1f}，"
+            f"{out:%m-%d} 移出 {days[out]:+.1f}")
 
 
 def _hibor_usd(ctx: Context) -> Known:
@@ -388,7 +404,8 @@ def erp_decomposition(ctx: Context) -> Decomposition:
 PILLARS: dict[str, Pillar] = {
     "cn_mkt": Pillar("cn_mkt", "中国市场", "pillar", "偏热", "偏冷", region="cn"),
     "hk_fund": Pillar("hk_fund", "香港资金与联系汇率", "pillar", "偏紧", "偏松", region="hk"),
-    "hk_mkt": Pillar("hk_mkt", "香港市场", "pillar", "偏热", "偏冷", region="hk"),
+    "hk_mkt": Pillar("hk_mkt", "香港市场", "pillar", "偏热", "偏冷", region="hk", weak=True,
+                     beside=southbound_roll),
     "cn_macro": Pillar("cn_macro", "中国宏观与政策", "checklist", "偏热/偏紧", "偏冷/偏松",
                        region="cn"),
 }

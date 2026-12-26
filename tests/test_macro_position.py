@@ -301,8 +301,8 @@ def test_check_state_reports_since() -> None:
 
 def _reading(*, signed: list[float] | None = None, side: int = 0, extremity: float = 0.0,
              direction: int = 1, grade: str = "A", stale: bool = False,
-             windows: list[mp.WindowReading] | None = None, fid: str = "f") -> mp.Reading:
-    factor = mp.Factor(fid, "1", "p", fid, "", (), lambda c: None, direction=direction)  # type: ignore[arg-type,return-value]
+             windows: list[mp.WindowReading] | None = None, fid: str = "f", unit: str = "") -> mp.Reading:
+    factor = mp.Factor(fid, "1", "p", fid, unit, (), lambda c: None, direction=direction)  # type: ignore[arg-type,return-value]
     windows = windows or [mp.WindowReading(n, None, 200, 50.0) for n in ("a", "b", "c")]
     nan = float("nan")
     return mp.Reading(factor, 1.0, None, grade, windows, None, extremity, side,  # type: ignore[arg-type]
@@ -329,6 +329,30 @@ def test_pillar_divergence_overrides_direction() -> None:
     state = report.pillar_state(PILLAR, members)
     assert state.label == "分歧"
     assert state.extreme_high == ["hot"] and state.extreme_low == ["cold"]
+
+
+def test_weak_pillar_lists_its_members_by_side() -> None:
+    def member(fid: str, pcts: list[float], direction: int = 1, **kw) -> mp.Reading:
+        windows = [mp.WindowReading(n, None, 200, p) for n, p in zip("abc", pcts)]
+        return _reading(signed=[(p - 50) * direction for p in pcts], windows=windows,
+                        direction=direction, fid=fid, **kw)
+
+    readings = [member("hot", [75, 85, 90], unit="千人"), member("inverse", [20, 25, 30], direction=-1, unit="%"),
+                member("cool", [40, 45, 20], unit="σ"), member("split", [30, 60, 55]),
+                member("old", [90, 90, 90], stale=True), member("display", [50, 50, 50], direction=0)]
+    weak = mp.Pillar("p", "toy", "pillar", "偏热", "偏冷", weak=True, beside=lambda c: "a line")
+    state = report.pillar_state(weak, readings)
+    fs = mp.FactorSet((), (), pillars={"p": weak})
+    table = report.member_sides(fs, [state], {r.factor.id: r for r in readings}, None)  # type: ignore[arg-type]
+    rows = {side: text for _, side, text in table.rows}
+    assert {name for name, *_ in table.rows} == {"美国toy 中性（缺 1 票）"}
+    assert list(rows) == ["偏热", "偏冷", "各窗口不一", "没有投票", "只列读数"]
+    assert "hot 1.00 千人（" in rows["偏热"] and "cool 1.00σ（" in rows["偏冷"]
+    assert "inverse 1.00%（" in rows["偏热"]  # low is hot for an inverse member; no second unit
+    assert rows["偏热"].count("过线") == 2 and "过线" not in rows["偏冷"]
+    assert "split" in rows["各窗口不一"] and "已过期" in rows["没有投票"]
+    assert "display" not in str(table.rows) and rows["只列读数"] == "a line"
+    assert report.member_sides(mp.FactorSet((), (), pillars={"p": PILLAR}), [state], {}, None).rows == []  # type: ignore[arg-type]
 
 
 def test_short_history_does_not_vote_or_rank() -> None:
@@ -454,13 +478,233 @@ def test_credit_spread_is_monthly_until_the_daily_series_starts() -> None:
     assert then.iloc[-1] == pytest.approx(2.0)  # same answer before the daily series existed
 
 
-def test_reverse_repos_keep_their_balance_over_a_holiday() -> None:
-    days = pd.DatetimeIndex(["2013-09-18", "2013-09-20", "2024-03-28", "2024-04-01"])
-    rrp = pd.Series([1.0, 2.0, 594.0, 442.0], index=days)
-    ctx = mp.Context((), "2024-04-02", loaders={"rrp": _loader(rrp)})
-    known = ctx.known(us._rrp_daily(ctx)).v
-    assert known["2024-03-31"] == 594.0  # Good Friday
-    assert us._rrp_daily(ctx).values["2013-09-19"] == 0.0  # no operation in the early years
+NETLIQ = next(f for f in us.FACTORS if f.id == "mp_liq_netliq_yoy")
+#: H.4.1 releases that did not come on the Thursday after their Wednesday (the Board's calendar).
+LATE_H41 = {"2025-11-26": "2025-11-28", "2025-12-24": "2025-12-29", "2025-12-31": "2026-01-02",
+            "2026-11-25": "2026-11-27", "2026-12-23": "2026-12-28"}
+
+
+def _store_columns(
+    root: Path, source: str, series: str, columns: dict[str, pd.Series], stamp: str = "20261226T000000Z"
+) -> None:
+    folder = root / "macro" / source / series
+    folder.mkdir(parents=True, exist_ok=True)
+    frame = pd.DataFrame(columns).rename_axis("date").reset_index()
+    frame.to_parquet(folder / f"{stamp}.parquet", index=False)
+
+
+def _in_shanghai(day: object, clock: str) -> pd.Timestamp:
+    """The Shanghai day of a New York time."""
+    local = pd.Timestamp(f"{pd.Timestamp(day).date()} {clock}", tz="America/New_York")  # type: ignore[arg-type]
+    return local.tz_convert("Asia/Shanghai").tz_localize(None).normalize()
+
+
+def _fed() -> dict[str, pd.Series]:
+    """Stored balance sheet, Treasury account and reverse repos: every week and day differs."""
+    weeks = pd.date_range("2014-01-01", "2026-12-30", freq="W-WED")
+    days = pd.bdate_range("2014-01-01", "2026-12-30").difference(us.FEDERAL_HOLIDAYS)
+    noise = np.random.default_rng(7)
+    return {"WALCL": pd.Series(6e6 + noise.normal(0, 2e5, len(weeks)), index=weeks),
+            "WDTGAL": pd.Series(8e5 + noise.normal(0, 5e4, len(weeks)), index=weeks),
+            "RRPONTSYD": pd.Series(noise.uniform(1, 400, len(days)), index=days)}
+
+
+def _netliq(root: Path, fed: dict[str, pd.Series], asof: object) -> mp.Context:
+    for name, series in fed.items():
+        _store_columns(root, "fred", name, {"value": series})
+    return mp.Context(us.INPUTS, asof, root=root)
+
+
+def _expected(fed: dict[str, pd.Series], week: str) -> float:
+    def net(day: pd.Timestamp) -> float:
+        return (fed["WALCL"][day] - fed["WDTGAL"][day]) / 1000 - fed["RRPONTSYD"][day]
+    return (net(pd.Timestamp(week)) / net(pd.Timestamp(week) - pd.Timedelta(weeks=52)) - 1) * 100
+
+
+def test_net_liquidity_history_is_what_the_releases_allowed(tmp_path: Path) -> None:
+    """Data cut to what was out on a day give the reading that later history shows for that day."""
+    fed = _fed()
+    out = {day: _in_shanghai(LATE_H41.get(f"{day.date()}", day + pd.Timedelta(days=1)), "16:30")
+           for day in fed["WALCL"].index}
+    repos = {day: _in_shanghai(day, "13:15") for day in fed["RRPONTSYD"].index}
+    full = _netliq(tmp_path / "full", fed, "2026-12-31")
+    later = mp.daily_path(NETLIQ, full)
+    days = [*pd.date_range("2025-11-24", "2026-01-05"), *pd.date_range("2026-11-24", "2026-11-29"),
+            *pd.date_range("2026-12-23", "2026-12-31"), pd.Timestamp("2016-03-31"), pd.Timestamp("2019-08-31")]
+    for day in days:
+        cut = {name: series[[(repos if name == "RRPONTSYD" else out)[d] <= day for d in series.index]]
+               for name, series in fed.items()}
+        then = mp.read_factor(NETLIQ, _netliq(tmp_path / "cut", cut, day))
+        assert then.value == pytest.approx(later[day]), day
+    # Thanksgiving: out on Friday in Washington, Saturday in Shanghai. Christmas: on the Monday.
+    seen = NETLIQ.compute(full.at(pd.Timestamp("2026-12-29"))).d
+    assert seen.iloc[-1] == pd.Timestamp("2026-12-23")
+    for day, week in (("2026-11-27", "2026-11-18"), ("2026-11-28", "2026-11-25"), ("2026-12-28", "2026-12-16"),
+                      ("2026-12-10", "2026-12-02"), ("2026-12-11", "2026-12-09")):
+        reading = mp.read_factor(NETLIQ, full.at(pd.Timestamp(day)))
+        assert (reading.data_date, reading.value) == (week, pytest.approx(_expected(fed, week)))
+    assert NETLIQ.key == "mp_liq_netliq_yoy@5"
+
+
+def test_net_liquidity_rule_is_never_ahead_of_an_unlisted_week() -> None:
+    week = pd.DatetimeIndex(["2025-01-08", "2019-12-25", "2020-12-23"])
+    ctx = mp.Context((), "2026-12-31", loaders={"walcl": _loader(pd.Series(1.0, index=week))})
+    assert [f"{day.date()}" for day in us._h41(ctx, "walcl").pub] == ["2025-01-17", "2019-12-28", "2020-12-29"]
+
+
+def test_reverse_repos_only_carry_over_a_federal_holiday(tmp_path: Path) -> None:
+    fed = _fed()
+    holiday, gap = pd.Timestamp("2024-12-25"), pd.Timestamp("2026-12-16")
+    fed["RRPONTSYD"] = fed["RRPONTSYD"].drop(gap)
+    ctx = _netliq(tmp_path, fed, "2026-12-21")
+    net = us.net_liquidity(ctx)
+    before = fed["RRPONTSYD"][pd.Timestamp("2024-12-24")]
+    assert net.values[holiday] == pytest.approx((fed["WALCL"][holiday] - fed["WDTGAL"][holiday]) / 1000 - before)
+    # An ordinary Wednesday without a figure is a gap: not filled, although later days are there.
+    assert gap not in net.values.index and fed["RRPONTSYD"].index[-1] > gap
+    reading = mp.read_factor(NETLIQ, ctx)
+    assert (reading.data_date, reading.value) == ("2026-12-09", pytest.approx(_expected(fed, "2026-12-09")))
+    assert "2026-12-16 的资产负债表已公布" in reading.notes[0] and "沿用 2026-12-09" in reading.notes[0]
+    assert mp.read_factor(NETLIQ, ctx.at(pd.Timestamp("2026-12-12"))).notes == []
+    # A holiday behind a missing day is not known either; before the daily facility a gap is zero.
+    early = pd.Series([1.0, 2.0], index=pd.DatetimeIndex(["2013-09-17", "2024-12-23"]))
+    weeks = pd.DatetimeIndex(["2013-09-18", "2024-12-25"])
+    assert us._repos_on(mp.Context((), "2026-12-31", loaders={"rrp": _loader(early)}), weeks).values.to_dict() == {
+        weeks[0]: 0.0}
+
+
+def test_net_liquidity_waits_for_the_last_leg_and_its_base() -> None:
+    fed = _fed()
+    late = {pd.Timestamp("2026-12-16"): pd.Timestamp("2026-12-21"),  # this week's repos
+            pd.Timestamp("2025-12-10"): pd.Timestamp("2026-12-14")}  # and the base of the week before
+
+    def loader(series: pd.Series, delayed: bool = False):
+        pub = pd.Series([late.get(d, d + pd.Timedelta(days=1)) if delayed else d + pd.Timedelta(days=2)
+                         for d in series.index], index=series.index)
+        return lambda asof: mp.Obs(series[pub <= asof], pub[pub <= asof], "D")
+
+    loaders = {"walcl": loader(fed["WALCL"]), "tga": loader(fed["WDTGAL"]), "rrp": loader(fed["RRPONTSYD"], True)}
+    later = mp.daily_path(NETLIQ, mp.Context((), "2026-12-26", loaders=loaders))
+    for day in pd.date_range("2026-12-08", "2026-12-26"):
+        then = mp.read_factor(NETLIQ, mp.Context((), day, loaders=loaders))
+        assert then.value == pytest.approx(later[day]), day
+    assert later[pd.Timestamp("2026-12-13")] == pytest.approx(_expected(fed, "2026-12-02"))
+    assert later[pd.Timestamp("2026-12-20")] == pytest.approx(_expected(fed, "2026-12-09"))
+    assert later[pd.Timestamp("2026-12-21")] == pytest.approx(_expected(fed, "2026-12-16"))
+
+
+def test_three_year_range_names_what_is_missing() -> None:
+    def obs(first: str, last: str, freq: str, period: str, drop: tuple[str, ...] = ()) -> mp.Obs:
+        days = pd.date_range(first, last, freq=freq).difference(pd.DatetimeIndex(drop))
+        return mp.Obs(pd.Series(np.arange(len(days), dtype=float), index=days), pd.Series(days, index=days), period)
+
+    assert mp.three_year_range(obs("2020-01-01", "2026-11-01", "MS", "M")) == ["82.0（2026-11）", "47.0（2023-12）"]
+    # A gap is named and the window does not reach back to 36 observations.
+    holes = obs("2020-01-01", "2026-11-01", "MS", "M", ("2025-10-01", "2026-10-01"))
+    assert mp.three_year_range(holes) == [
+        "80.0（2026-11；缺 2025-10、2026-10）", "47.0（2023-12；缺 2025-10、2026-10）"]
+    assert mp.three_year_range(obs("2024-01-01", "2026-07-01", "QS", "Q"))[1] == "0.0（2024Q1；缺 2023Q4）"
+    survey = obs("1991-10-01", "1991-10-01", "QS", "M")
+    assert mp.three_year_range(survey, step=3) == ["0.0（1991-10；只有 1/12 期）"] * 2
+    assert mp.three_year_range(survey, pd.Timestamp("1999-10-01"), step=3) == ["—", "—"]
+    # The window ends at the period asked for, also when this series lacks it.
+    assert mp.three_year_range(holes, pd.Timestamp("2026-12-01"))[0].endswith("缺 2025-10、2026-10、2026-12）")
+
+
+SLOOS = ("tighter_large", "tighter_small", "demand_large", "demand_small")
+
+
+def test_bank_credit_table_pairs_standards_with_demand(tmp_path: Path) -> None:
+    surveys = pd.date_range("2022-01-01", "2026-10-01", freq="QS")
+    ramp = pd.Series(np.arange(len(surveys), dtype=float), index=surveys)
+    columns = dict(zip(SLOOS, (ramp, ramp * 0.0, -ramp, ramp)))
+    _store_columns(tmp_path, "sloos", "ci_loans", {k: v[:-1] for k, v in columns.items()}, "20260810T000000Z")
+    _store_columns(tmp_path, "sloos", "ci_loans", columns, "20261103T010000Z")
+    table = us.bank_credit(mp.Context(us.INPUTS, "2026-11-03", root=tmp_path))
+    assert table.columns[1] == "2026-10 调查"
+    assert table.rows[0] == ["标准净收紧：大中型企业", 19.0, 18.0, 15.0, "19.0（2026-10）", "8.0（2024-01）"]
+    assert table.rows[1][4:] == ["0.0（2026-10）", "0.0（2026-10）"]  # a tie names the latest survey
+    assert table.rows[2][1] == -19.0 and "不等于银行放贷宽松" in table.note
+    assert "问的是此前三个月（2026-07 至 2026-09）" in table.note
+    assert "最早在 2026-11-03，本地版本取得于 2026-11-03" in table.note and "“—”" not in table.note
+    # Two in the afternoon of 11-02 in Washington is 11-03 in Shanghai.
+    assert _in_shanghai("2026-11-02", "14:00") == pd.Timestamp("2026-11-03")
+    before = us.bank_credit(mp.Context(us.INPUTS, "2026-11-02", root=tmp_path))
+    assert before.columns[1] == "2026-07 调查"
+
+
+def test_bank_credit_leaves_a_missing_answer_empty(tmp_path: Path) -> None:
+    surveys = pd.date_range("2022-01-01", "2026-10-01", freq="QS")
+    ramp = pd.Series(np.arange(len(surveys), dtype=float), index=surveys)
+    holed = ramp.copy()
+    holed["2026-10-01"] = np.nan
+    _store_columns(tmp_path, "sloos", "ci_loans", dict(zip(SLOOS, (holed, ramp, ramp, ramp))))
+    table = us.bank_credit(mp.Context(us.INPUTS, "2026-12-26", root=tmp_path))
+    assert table.columns[1] == "2026-10 调查"
+    assert table.rows[0][1:5] == [None, 18.0, 15.0, "18.0（2026-07；缺 2026-10）"]
+    assert table.rows[1][1:3] == [19.0, 18.0] and "“—”是当期或对比期缺数" in table.note
+
+
+def _investment(root: Path, asof: str = "2026-12-26", **changed: pd.Series) -> mp.Decomposition:
+    quarters = pd.date_range("2022-01-01", "2026-07-01", freq="QS")
+    flat = pd.Series(1.0, index=quarters)
+    equipment = flat * 100.0
+    equipment["2026-07-01"] = 150.0
+    columns = {"nonres": flat * 900.0 + equipment, "info_equip": equipment, "software": flat * 200.0,
+               "info": equipment + 200.0, "gdp": flat * 10_000.0} | changed
+    _store_columns(root, "bea", "fixed_investment", columns)
+    return us.investment_split(mp.Context(us.INPUTS, asof, root=root))
+
+
+def test_investment_split_takes_software_out_once(tmp_path: Path) -> None:
+    table = _investment(tmp_path)
+    assert "2026 年三季度" in table.title
+    rest = table.rows[3]
+    assert rest[:6] == ["其余", 7.0, 7.0, 0.0, 0.0, 0.0]  # 1,050 − 350, not another 200 less
+    assert table.rows[1] == ["信息处理设备", 1.5, 1.0, 50.0, 0.0, 100.0,
+                             "50.0（2026Q3）", "0.0（2026Q2）"]
+    assert "最早在 2026-10-28，本地版本取得于 2026-12-26" in table.note
+
+
+def test_investment_split_without_growth_or_with_a_fall(tmp_path: Path) -> None:
+    quarters = pd.date_range("2022-01-01", "2026-07-01", freq="QS")
+    flat = pd.Series(1000.0, index=quarters)
+    table = _investment(tmp_path / "flat", nonres=flat)  # equipment up 50, the rest down 50
+    assert [row[5] for row in table.rows] == [None] * 4
+    assert table.rows[1][:5] == ["信息处理设备", 1.5, 1.0, 50.0, 0.0]  # the other columns stay
+    json.dumps(report._clean(table.rows), allow_nan=False)
+    fall = flat.copy()
+    fall["2026-07-01"] = 900.0
+    table = _investment(tmp_path / "fall", nonres=fall)
+    assert [row[5] for row in table.rows] == [100.0, -50.0, -0.0, 150.0]
+    assert "合计比一年前减少" in table.note
+
+
+def test_investment_split_keeps_one_quarter_for_all_rows(tmp_path: Path) -> None:
+    info = pd.Series(300.0, index=pd.date_range("2022-01-01", "2026-07-01", freq="QS"))
+    info["2026-07-01"] = np.nan
+    table = _investment(tmp_path, info=info)
+    assert "2026 年三季度" in table.title and table.rows[1][1] == 1.5
+    assert table.rows[3][1:6] == [None, 7.0, None, 0.0, None]
+
+
+def test_new_tables_do_not_replay_a_later_version(tmp_path: Path) -> None:
+    """Before the first fetch the only version holds figures, and revisions, from later on."""
+    _investment(tmp_path)
+    ctx = mp.Context(us.INPUTS, "2026-10-28", root=tmp_path)  # a day before 2026Q3 came out
+    with pytest.raises(mp.MissingInput, match="还没有取得过这个来源"):
+        us.investment_split(ctx)
+    ramp = pd.Series(1.0, index=pd.date_range("2022-01-01", "2026-10-01", freq="QS"))
+    _store_columns(tmp_path, "sloos", "ci_loans", dict.fromkeys(SLOOS, ramp))
+    with pytest.raises(mp.MissingInput, match="还没有取得过这个来源"):
+        us.bank_credit(mp.Context(us.INPUTS, "2026-11-02", root=tmp_path))
+
+
+def test_new_tables_feed_no_factor() -> None:
+    for name, sources in (("us", {"sloos", "bea"}), ("intl", {"cpb"})):
+        fs = report.region(name)
+        keys = {i.key for i in fs.inputs if i.source in sources}
+        assert keys and not any(keys & set(f.inputs) for f in fs.factors)
 
 
 def test_us_factor_set_is_consistent() -> None:
@@ -477,7 +721,7 @@ def test_us_factor_set_is_consistent() -> None:
     # (since macro_position_report@2; notebooks/macro_position_coherence.py).
     assert fs.pillars["pol"].kind == "checklist"
     assert [c for c, p in fs.pillars.items() if p.kind == "pillar"] == ["inf", "gro", "cred", "val"]
-    assert report.VERSION == "macro_position_report@7"
+    assert report.VERSION == "macro_position_report@8"
 
 
 # ---------------------------------------------------------------------------------------------
