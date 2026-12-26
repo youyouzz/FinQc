@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+import pandas as pd
 import pytest
 
 from finqc.features import china_macro, macro_watch, market_flows, monitor, pit
@@ -79,7 +80,18 @@ def test_map_inputs_take_the_revision_rule_from_the_catalog() -> None:
         "USDCNY", "EURUSD", "GBPUSD", "CGB2", "CGB10", "UST10_MATCHED",
         "SOUTHBOUND", "CN_MARGIN", "HIBOR_1M", "ECB_DFR", "JP_CALL", "UK_BANK_RATE",
     }
-    assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@6"
+    assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@7"
+
+
+def test_pmi_is_not_visible_before_the_delayed_february_release() -> None:
+    rule = mi.CN_PMI.release
+    periods = pd.DatetimeIndex(["2026-01-01", "2026-02-01"])
+    days = pd.date_range("2026-03-01", "2026-03-04")
+    values = pd.Series([49.3, 49.0], index=periods)
+    assert pit.known_at(values, pit.published(periods, rule), days).tolist() == [
+        49.3, 49.3, 49.3, 49.0
+    ]
+    assert mi.max_age(rule) == 49
 
 
 def test_pink_sheet_columns_share_one_release() -> None:

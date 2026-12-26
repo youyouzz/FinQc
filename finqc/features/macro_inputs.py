@@ -1,4 +1,4 @@
-"""Raw macro series shared by several panels (macro_inputs@6).
+"""Raw macro series shared by several panels (macro_inputs@7).
 
 One definition per stored column: `data/macro/<source>/<series>/` column `column`, its
 publication rule, the unit of the stored value and whether the source revises published values.
@@ -29,7 +29,7 @@ from dataclasses import dataclass
 
 from finqc.features import pit
 
-VERSION = "macro_inputs@6"
+VERSION = "macro_inputs@7"
 R = pit.Release
 D0 = R("D", 0)
 D1 = R("D", 1)  # daily market series posted the next morning
@@ -110,7 +110,7 @@ US_CAPE = Raw("shiller", "ie_data", R("M", 5), "cape", "倍")
 # --- China (Tushare copies of NBS / PBoC releases; SAFE fixing)
 CN_CPI = tushare("cpi_yoy", R("M", 15))
 CN_PPI = tushare("ppi_yoy", R("M", 15))
-CN_PMI = tushare("pmi_mfg", R("M", 1), "点")
+CN_PMI = tushare("pmi_mfg", R("M", 4), "点")  # estimate: 2026-02 was released on March 4
 CN_M1 = tushare("m1_yoy", R("M", 20))
 CN_M2 = tushare("m2_yoy", R("M", 20))
 CN_TSF_STOCK = tushare("tsf_stock", R("M", 20), "万亿元")
