@@ -44,7 +44,8 @@ def page(title: str, when: str, rows: list[list[str]] = ROWS, head=HEAD) -> str:
     byline = "<p>中国统计信息服务中心</p><p>卓创资讯</p>"
     text = f"{byline}<p>{title}</p><table>{table}</table>"
     body = f'<div class="txt-content">{text}</div>'
-    return f'<meta name="PubDate" content="{when}">{body}{body}'
+    head = f'<title>{title} - 国家统计局</title><meta name="PubDate" content="{when}">'
+    return head + body + body
 
 
 def titled(span: str) -> str:

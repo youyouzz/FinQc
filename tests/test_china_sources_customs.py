@@ -36,7 +36,7 @@ def bulletin(month: int, missing: bool = False) -> str:
     monthly = ["…", "…"] if missing else None
     stamp, year = ("2026/01/19", 2025) if month == 12 else ("2026/03/16", 2026)
     prefix = (
-        f'<meta name="PubDate" content="{stamp} 10:00">'
+        f'<title>国民经济</title><meta name="PubDate" content="{stamp} 10:00">'
         f'<div class="txt-content"><p>附表 {year}年1—{month}月份主要指标</p>'
     )
     return (

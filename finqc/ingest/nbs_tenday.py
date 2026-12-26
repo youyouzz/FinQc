@@ -30,6 +30,7 @@ import pandas as pd
 from finqc.ingest.china.nbs import _text
 from finqc.ingest.china.nbs_property import (
     URL,
+    article,
     number,
     published_at,
     read,
@@ -195,7 +196,7 @@ def fetch(series: str) -> Fetched:
     start = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=75)
     rows: list[dict[str, Any]] = []
     for last, day, address in islice(releases(get, start, period), KEEP):
-        page = read(get, address)
+        page = read(get, address, article(day, period, last))
         when = published_at(page, day, address)
         page_day, page_id = re.findall(r"t(\d{8})_(\d+)\.html$", address)[0]
         rows.append(

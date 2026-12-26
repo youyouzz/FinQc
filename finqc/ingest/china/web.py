@@ -23,6 +23,10 @@ class OffSite(ValueError):
     """An address outside the official sites, which only a redirect can lead to."""
 
 
+class Stopped(ValueError):
+    """Nothing was asked for, because an earlier request of this run had failed."""
+
+
 def official(url: str) -> str:
     parts = urlsplit(url)
     host = parts.hostname or ""

@@ -1,8 +1,9 @@
 """统计局每月两份房地产稿：“全国房地产市场基本情况”和“70 个大中城市商品住宅销售价格”。
 
 两份稿不在经济运行发布会栏目，从“最新发布”目录按标题查找。取初次发布值，按统计期末筛选。
-目录重复、不再往前、返回空页或改了版面就报错，只停当前这一组。统计局网站的每次请求都经过这里的 `read`，
-经济运行稿、海关、工业和旬价也一样。拒绝访问（403、429 等）或返回认不出的页面后，一小时内不再请求这个网站。
+目录重复、不再往前或返回空页就报错，只停当前这一组。统计局网站的每次请求都经过这里的 `read`，经济运行稿、
+海关、工业和旬价也一样。拒绝访问（403、429 等），或者返回的页面里没有要取的目录或稿件，一小时内都不再请求
+这个网站。真的改了版面也这样处理：分不清是改版还是验证页时，宁可停一轮。
 
 到位资金是年初至当月累计，1—2 月合并发布，没有单独 1 月。同比取公布的可比口径。二手房网签首期是
 2026 年 1—8 月，2026 年 9 月 15 日公布，更早各期一律留空，不拼接其他来源。施工、新开工、竣工、待售和
@@ -24,7 +25,7 @@ from typing import Any
 
 from . import nbs
 from .storage import LOCAL, month_end
-from .web import OffSite
+from .web import OffSite, Stopped
 
 URL = "https://www.stats.gov.cn/sj/zxfb/"
 #: Thirteen months of releases take about 14 list pages.
@@ -92,43 +93,64 @@ FEEDS: dict[str, dict[str, Any]] = {
 _refused: list[tuple[float, str]] = []
 REFUSAL = 3600.0
 
-#: What the publishing system puts on its pages. A list has dated links to releases, a release a
-#: body with a title or a time, a column four equal tags and the title, the home page its domain.
-_LINK = r"""href=["']\./\d{6}/t\d{8}_\d+\.html["']"""
-_BODY = r"""<div\b[^>]*\bclass=["'][^"']*\b(?:txt-content|TRS_Editor|TRS_UEDITOR)\b"""
-_HEAD = r"""name=["'](?:ArticleTitle|PubDate)["']|>\s*\d{4}/\d{2}/\d{2} \d{2}:\d{2}"""
-_COLUMN = r"""name=["']Column(?:Name|Type|Description|Keywords)["']\s+content=["']([^"']+)"""
-_HOME = r"""name=["']SiteDomain["']\s+content=["']www\.stats\.gov\.cn["']"""
+_LINK = r"""href=["']\./(\d{6}/t\d{8}_\d+\.html)["']"""
 
 
-def _kind(page: str) -> str | None:
-    """Which page of the site this is, None for one that cannot be placed.
-
-    Pages are known by their structure. The words of a check are not looked for: there is always
-    another way to put them, and a release may use them too."""
-    for item in re.findall(r"<li\b[^>]*>(.*?)</li>", page, re.DOTALL | re.IGNORECASE):
-        if re.search(_LINK, item) and re.search(r"\d{4}-\d{2}-\d{2}", item):
-            return "list"
-    if re.search(_BODY, page, re.IGNORECASE) and re.search(_HEAD, page, re.IGNORECASE):
-        return "release"
-    title = re.search(r"<title[^>]*>\s*(.*?)\s*</title>", page, re.DOTALL | re.IGNORECASE)
-    tags = re.findall(_COLUMN, page, re.IGNORECASE)
-    if len(tags) == 4 and title and {f"{tag} - 国家统计局" for tag in tags} == {title[1]}:
-        return "column"
-    return "home" if re.search(_HOME, page, re.IGNORECASE) else None
+def entries(index: str) -> Iterator[tuple[date, str, str]]:
+    """Publication day, address and code of each item of a list that has a release and a day."""
+    for item in re.findall(r"<li\b[^>]*>(.*?)</li>", index, re.DOTALL | re.IGNORECASE):
+        link, stamp = re.search(_LINK, item), re.search(r"\d{4}-\d{2}-\d{2}", item)
+        if link and stamp:
+            yield date.fromisoformat(stamp[0]), link[1], item
 
 
-def read(get: Callable[[str], str], url: str) -> str:
+def _stamp(page: str, day: date) -> re.Match | None:
+    """The publication time, in the header or above the text. Older releases have only that."""
+    return re.search(
+        rf"""(?:name=["']PubDate["']\s+content=["']|>\s*)({day:%Y/%m/%d} \d{{2}}:\d{{2}})""",
+        page,
+        re.IGNORECASE,
+    )
+
+
+def article[T](day: date, read_title: Callable[[str], T], expected: T) -> Callable[[str], bool]:
+    """Whether a page is the release that was asked for: a title that reads as expected, published
+    on the day in the list, and figures in a table or in the text."""
+
+    def wanted(page: str) -> bool:
+        header = r"""name=["']ArticleTitle["']\s+content=["']([^"']+)|<title[^>]*>(.*?)</title>"""
+        found = re.finditer(header, page, re.DOTALL | re.IGNORECASE)
+        titles = [nbs._text(match[1] or match[2] or "") for match in found]
+        if expected not in map(read_title, titles) or not _stamp(page, day):
+            return False
+        # Titles have figures too: 增长4.6%.
+        body = re.sub(r"(?is)<(script|style|title)\b.*?</\1>", "", page)
+        text = nbs._text(body)
+        for title in titles:
+            text = text.replace(title.removesuffix("-国家统计局"), "")
+        cell = r"<td\b[^>]*>(?:\s|&nbsp;|<[^>]+>)*-?\d+(?:\.\d+)?(?:\s|&nbsp;|<[^>]+>)*</td>"
+        return bool(
+            re.search(r"\d(?:%|‰|万|亿|元|个百分点)", text)
+            or re.search(cell, body, re.IGNORECASE)
+        )
+
+    return wanted
+
+
+def read(get: Callable[[str], str], url: str, wanted: Callable[[str], object]) -> str:
     """One list or release of the site, with a pause after each request that was not a cache hit.
 
     Every request to the site goes through here. The first refusal ends them for the rest of the
-    run, for the bulletins and the ten-day prices alike. A page that is not empty and cannot be
-    placed counts as a refusal. An empty page, or another page of the site, only fails the group
-    that asked for it."""
+    run, for the bulletins and the ten-day prices alike.
+
+    `wanted` tells whether the page has what its reader came for. An empty page only fails the
+    group that asked for it. Any other page without it counts as a refusal, whatever else it is.
+    That includes a release in a new layout: a check cannot be told from it for certain, and
+    stopping once too often costs a day, asking on could cost the access."""
     if _refused and time.monotonic() - _refused[0][0] >= REFUSAL:
         _refused.clear()
     if _refused:
-        raise ValueError(f"统计局本轮已拒绝访问，不再请求（{_refused[0][1]}）")
+        raise Stopped(f"统计局本轮已停止访问，不再请求（{_refused[0][1]}）")
     before = getattr(get, "requests", None)
     try:
         page = get(url)
@@ -136,7 +158,7 @@ def read(get: Callable[[str], str], url: str) -> str:
         # A cut gzip body. The updater would not catch these and every later group would be lost.
         raise ValueError(f"统计局页面传输不完整：{url}") from error
     except (UnicodeDecodeError, OffSite):
-        page = "?"  # not text, or a redirect to another site: nothing that can be placed
+        page = "?"  # not text, or a redirect to another site
     except Exception as error:
         response = getattr(error, "response", None)
         status = getattr(error, "code", None) or getattr(response, "status_code", None)
@@ -148,31 +170,27 @@ def read(get: Callable[[str], str], url: str) -> str:
             time.sleep(PAUSE)
     if not page.strip():
         raise ValueError(f"统计局返回空页：{url}")
-    kind = _kind(page)
-    if kind is None:
-        _refused.append((time.monotonic(), "返回的不是目录或稿件"))
-        raise ValueError(f"统计局返回的不是目录或稿件，可能要求验证：{url}")
-    if kind not in ("list", "release"):
-        raise ValueError(f"统计局页面结构变化，不是认得的目录或稿件：{url}")
+    try:
+        found = page != "?" and wanted(page)
+    except ValueError:  # a day or a month that is none
+        found = False
+    if not found:
+        _refused.append((time.monotonic(), "返回的页面里没有要取的目录或稿件"))
+        raise ValueError(f"统计局返回的页面里没有要取的目录或稿件，可能要求验证，也可能改了版面：{url}")
     return page
+
+
+def _titled(index: str) -> list[tuple[date, str, str]]:
+    return [
+        (day, URL + path, nbs._text(title[3]))
+        for day, path, item in entries(index)
+        if (title := re.search(_LINK + r"""[^>]*?\btitle=(["'])(.*?)\2""", item, re.DOTALL))
+    ]
 
 
 def listing(index: str) -> list[tuple[date, str, str]]:
     """Publication day, address and title of each release on one page, newest first."""
-    found = []
-    for item in re.findall(r"<li\b[^>]*>(.*?)</li>", index, re.DOTALL | re.IGNORECASE):
-        link = re.search(
-            r"""href=["']\./(\d{6}/t\d{8}_\d+\.html)["'][^>]*?\btitle=(["'])(.*?)\2""",
-            item,
-            re.DOTALL,
-        )
-        stamp = re.search(r"\d{4}-\d{2}-\d{2}", item)
-        if link and stamp:
-            found.append(
-                (date.fromisoformat(stamp[0]), URL + link[1], nbs._text(link[3]))
-            )
-    if not found:
-        raise ValueError("未读到统计局最新发布目录")
+    found = _titled(index)
     days = [day for day, _, _ in found]
     if days != sorted(days, reverse=True):
         raise ValueError("统计局最新发布目录顺序异常")
@@ -191,15 +209,15 @@ def releases(
     links: set[str] = set()
     oldest = date.max
     for page in range(MAX_PAGES):
-        entries = listing(read(get, URL + (f"index_{page}.html" if page else "")))
+        found = listing(read(get, URL + (f"index_{page}.html" if page else ""), _titled))
         # A release published during the walk shifts entries to the next page, so an overlap is
         # normal and a page without anything new is not.
-        if links.issuperset(url for _, url, _ in entries):
+        if links.issuperset(url for _, url, _ in found):
             raise ValueError(f"统计局最新发布目录第 {page + 1} 页与前面重复")
-        if entries[-1][0] > oldest:
+        if found[-1][0] > oldest:
             raise ValueError(f"统计局最新发布目录第 {page + 1} 页没有往前推进")
-        oldest = entries[-1][0]
-        for published, url, title in entries:
+        oldest = found[-1][0]
+        for published, url, title in found:
             links.add(url)
             if published <= start:
                 return
@@ -215,13 +233,10 @@ def releases(
 
 def published_at(page: str, day: date, url: str) -> datetime:
     """Publication time on the article. The address may carry an earlier date."""
-    stamp = re.search(
-        r'name="PubDate" content="(\d{4}/\d{2}/\d{2} \d{2}:\d{2})', page, re.IGNORECASE
-    )
-    when = datetime.strptime(stamp[1], "%Y/%m/%d %H:%M") if stamp else None
-    if when is None or when.date() != day:
-        raise ValueError(f"统计局稿件发布日期不符或访问受阻：{url}")
-    return when.replace(tzinfo=LOCAL)
+    stamp = _stamp(page, day)
+    if stamp is None:
+        raise ValueError(f"统计局稿件发布日期不符：{url}")
+    return datetime.strptime(stamp[1], "%Y/%m/%d %H:%M").replace(tzinfo=LOCAL)
 
 
 def _now() -> datetime:
@@ -419,7 +434,7 @@ def fetch(
     for last, published, url in releases(get, start, period):
         if not start <= last <= end:
             continue
-        page = read(get, url)
+        page = read(get, url, article(published, period, last))
         # The store keeps the day only. A page up before its printed time waits for the next check.
         if published_at(page, published, url) <= _now():
             yield {

@@ -11,6 +11,7 @@ from weakref import WeakKeyDictionary
 
 from . import nbs, nbs_property, storage
 from .storage import month_end
+from .web import Stopped
 
 URL = "https://www.stats.gov.cn/sj/zxfb/"
 
@@ -551,9 +552,11 @@ def _releases(feed: str, start: date, get: Callable[..., Any]):
             url = URL + (f"index_{number}.html" if number else "")
             # A page that could not be read stops all four scans in this run.
             directory[number] = None
-            directory[number] = _listing(nbs_property.read(get, url))
+            directory[number] = _listing(
+                nbs_property.read(get, url, lambda page: any(nbs_property.entries(page)))
+            )
         if directory[number] is None:
-            raise ValueError(f"统计局数据发布目录第 {number + 1} 页本次没有读到，不再请求")
+            raise Stopped(f"统计局数据发布目录第 {number + 1} 页本次没有读到，不再请求")
         oldest, entries = directory[number]
         if oldest >= previous:
             raise ValueError("统计局数据发布目录未向前翻页")
@@ -606,7 +609,7 @@ class ReleaseClient:
             self.pages[url] = None
             self.pages[url] = self.get(url, *args, **kwargs)
         if self.pages[url] is None:
-            raise ValueError("统计局数据发布目录本次没有读到，不再请求")
+            raise Stopped("统计局数据发布目录本次没有读到，不再请求")
         return self.pages[url]
 
     def cooling(self, feed, day):
@@ -644,7 +647,7 @@ class ReleaseClient:
             if feed in result["errors"]:
                 detail = result["errors"][feed] + "；" + detail
             result["errors"][feed] = detail
-            state["failures"][feed] = {
+            state["failures"][feed] = state["failures"].get(feed, {}) | {
                 "checked": now.isoformat(),
                 "detail": detail,
                 "rejected": rejected,
@@ -676,28 +679,12 @@ def fetch(
             continue
         if client and client.cooling(feed_id, last):
             continue
-        page = nbs_property.read(get, url)
-        title = re.search(
-            r"""name=["']ArticleTitle["']\s+content=["']([^"']+)["']""",
-            page,
-            re.IGNORECASE,
+        page = nbs_property.read(
+            get, url, nbs_property.article(published, _issue, (feed_id, last))
         )
-        if not title:
-            title = re.search(r"<title>(.*?)</title>", page, re.DOTALL | re.IGNORECASE)
-        pub = re.search(
-            r"""name=["']PubDate["']\s+content=["'](\d{4}/\d{2}/\d{2}) \d{2}:\d{2}""",
-            page,
-            re.IGNORECASE,
-        )
-        if not pub and not re.search(
-            r"""name=["']ArticleTitle["']""", page, re.IGNORECASE
-        ):
-            raise ValueError(f"统计局工业稿件缺少页面标识，可能受阻：{url}")
         period = _period(feed_id, last)
         try:
-            if not title or _issue(_text(title[1])) != (feed_id, last):
-                raise ValueError("标题或期别不符")
-            if not pub or published < last or pub[1] != f"{published:%Y/%m/%d}":
+            if published < last:
                 raise ValueError("发布日期不符")
             if feed_id == "nbs_pmi":
                 observations = _pmi(page, last)

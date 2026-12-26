@@ -422,7 +422,10 @@ def releases(
     get: Callable[..., Any],
     parse: Callable[[str, str, date], dict[str, Any]],
 ) -> Iterator[dict[str, Any]]:
-    from .nbs_property import read  # which imports this module
+    from .nbs_property import article, entries, read  # which imports this module
+
+    def listed(index: str) -> bool:
+        return any("经济" in item for _, _, item in entries(index))
 
     first = date(2021, 12, 31) if freq == "Y" else date(2024, 1, 1)
     if end < first:
@@ -432,7 +435,7 @@ def releases(
     page = 0
     previous = date.max
     while start <= end:
-        index = read(get, URL + (f"index_{page}.html" if page else ""))
+        index = read(get, URL + (f"index_{page}.html" if page else ""), listed)
         found = False
         for item in re.findall(
             r"<li\b[^>]*>(.*?)</li>", index, re.IGNORECASE | re.DOTALL
@@ -456,13 +459,7 @@ def releases(
             if last > end or last.month % step or last.month == 1:
                 continue
             url = URL + link[1]
-            article = read(get, url)
-            # 旧版只有正文时间戳，迁站后的网址日期可能晚于实际发布日期。
-            if not re.search(
-                rf'(?:name="PubDate" content="|>\s*){published:%Y/%m/%d} \d{{2}}:\d{{2}}',
-                article,
-            ):
-                raise ValueError(f"统计局稿件发布日期不符或访问受阻：{url}")
+            text = read(get, url, article(published, lambda title: "经济" in title, True))
             period = {
                 "Y": str(last.year),
                 "Q": f"{last.year}-Q{last.month // 3}",
@@ -472,7 +469,7 @@ def releases(
                 "period": period,
                 "published": stamp[0],
                 "url": url,
-            } | parse(freq, article, last)
+            } | parse(freq, text, last)
             if last == start:
                 return
         if not found:

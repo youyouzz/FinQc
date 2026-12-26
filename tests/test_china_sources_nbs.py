@@ -395,7 +395,7 @@ def test_pagination_skips_census_and_navigation() -> None:
 @pytest.mark.parametrize(
     ("before", "after", "message"),
     [
-        ("2026/01/16", "2026/01/15", "发布日期"),
+        ("2026/01/16", "2026/01/15", "没有要取的"),
         ("2025年", "2024年", "年份"),
         ("同比增长", "环比增长", "列顺序"),
         ("亿元", "万元", "国内生产总值"),
@@ -415,8 +415,8 @@ def test_a_refused_release_keeps_the_ones_before_and_ends_the_run(
     answer, tmp_path, monkeypatch
 ) -> None:
     monkeypatch.setattr(nbs, "_values", lambda *args: {"cpi_yoy": 1.0})
-    pages = release(date(2026, 12, 15), [])
-    older = release(date(2026, 11, 16), [])
+    pages = release(date(2026, 12, 15), [], "同比上涨1.0%。")
+    older = release(date(2026, 11, 16), [], "同比上涨1.0%。")
     pages[nbs.URL] += older.pop(nbs.URL)
     refused, asked = next(iter(older)), []
 

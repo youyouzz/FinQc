@@ -246,7 +246,7 @@ def test_drift_rejected(func, page, last, before, after):
         func(page.replace(before, after), last)
 
 
-def test_mobile_conflict_and_directory_failures(caplog):
+def test_mobile_conflict_and_directory_failures():
     with pytest.raises(ValueError, match="重复版本"):
         nbs._output(output() + output().replace("5.5", "6.1"), NOV)
     get = Mock(return_value="验证")
@@ -254,22 +254,19 @@ def test_mobile_conflict_and_directory_failures(caplog):
         with pytest.raises(ValueError, match="目录"):
             list(nbs.fetch(feed, NOV, NOV, get))
     get.assert_called_once()
-    for before, after in (
-        ("2026/12/15", "2026/12/16"),
-        ("2026年11月", "2025年11月"),
-        ("ArticleTitle", "OtherTitle"),
-        ("PubDate", "OtherDate"),
+    for change in (
+        lambda page: page.replace("2026/12/15", "2026/12/16"),
+        lambda page: page.replace("2026年11月", "2025年11月"),
+        lambda page: page.replace("ArticleTitle", "OtherTitle"),
+        lambda page: page.replace("PubDate", "OtherDate"),
+        lambda page: "验证码",
     ):
         nbs_property._refused.clear()  # each case is a run of its own
         pages = {}
         url = article(
             pages, "2026年11月份规模以上工业增加值", date(2026, 12, 15), output()
         )
-        pages[url] = pages[url].replace(before, after)
-        assert not list(nbs.fetch("nbs_output", NOV, NOV, pages.__getitem__))
-        assert "标题" in caplog.text or "发布日期" in caplog.text
-        caplog.clear()
-        pages[url] = "验证码"
+        pages[url] = change(pages[url])
         with pytest.raises(ValueError, match="可能要求验证"):
             list(nbs.fetch("nbs_output", NOV, NOV, pages.__getitem__))
 

@@ -41,10 +41,11 @@ def table(rows: list[list[str]]) -> str:
     )
 
 
-def page(when: str, body: str) -> str:
+def page(title: str, when: str, body: str) -> str:
     # The site prints everything twice, for desktop and for phones.
     text = f'<div class="txt-content">{body}</div>'
-    return f'<meta name="PubDate" content="{when} 10:00">{text}{text}'
+    head = f'<title>{title} - 国家统计局</title><meta name="PubDate" content="{when} 10:00">'
+    return head + text + text
 
 
 def index(*items: tuple[str, str, str]) -> str:
@@ -57,7 +58,9 @@ def index(*items: tuple[str, str, str]) -> str:
 
 def funds_page(span: str, when: str, rows: list[list[str]]) -> str:
     return page(
-        when, f"<p>表1 {span}全国房地产开发和销售情况</p>" + table([HEAD, *rows])
+        f"{span}全国房地产市场基本情况",
+        when,
+        f"<p>表1 {span}全国房地产开发和销售情况</p>" + table([HEAD, *rows]),
     )
 
 
@@ -79,6 +82,7 @@ OLD = [("100.1", "99.0")] * 2 + [("99.6", "95.2")] * 33 + [("99.5", "94.8")] * 3
 def homes_page(month: str, when: str, **kwargs) -> str:
     sizes = table([["城市", "90m2及以下"], ["北京", "99.9"]])
     return page(
+        f"{month}70个大中城市商品住宅销售价格变动情况",
         when,
         f"<p>表1：{month}70个大中城市新建商品住宅销售价格指数</p>"
         + city_table(NEW, **kwargs)
@@ -184,7 +188,7 @@ def test_missing_foreign_growth_is_left_out_not_zero(site) -> None:
 @pytest.mark.parametrize(
     ("before", "after", "message"),
     [
-        ("2026/12/15", "2026/12/14", "发布日期"),
+        ("2026/12/15", "2026/12/14", "没有要取的"),
         ("表1 2026年1—11月份", "表1 2026年1—10月份", "年份或月份"),
         ("到位资金（亿元）", "到位资金（万元）", "单位"),
         ("定金及预收款", "定金", "定金及预收款"),
@@ -545,19 +549,50 @@ def test_a_refusal_ends_the_run_for_every_group(status, site) -> None:
 def test_a_refusal_wears_off_in_a_process_that_stays_up(site, monkeypatch) -> None:
     clock = [100.0]
     monkeypatch.setattr(prop.time, "monotonic", lambda: clock[0])
+    listed = prop.listing
     with pytest.raises(ValueError, match="要求验证"):
-        prop.read(lambda url: "请完成验证", prop.URL)
+        prop.read(lambda url: "请完成验证", prop.URL, listed)
     clock[0] += prop.REFUSAL - 1
     with pytest.raises(ValueError, match="不再请求"):
-        prop.read(site.__getitem__, prop.URL)
+        prop.read(site.__getitem__, prop.URL, listed)
     clock[0] += 1
-    assert prop.read(site.__getitem__, prop.URL) == site[prop.URL]
+    assert prop.read(site.__getitem__, prop.URL, listed) == site[prop.URL]
+
+
+#: What the reader of the November release asks for.
+WANTED = prop.article(date(2026, 12, 15), lambda title: "房地产市场基本情况" in title, True)
 
 
 def test_a_release_about_drones_is_not_a_check(site) -> None:
     words = "民用无人机产量增长，受煤矿安全检查影响，原煤产量下降。"
     page = site[prop.URL + NOV] + words
-    assert prop.read(lambda url: page, prop.URL + NOV) == page
+    assert prop.read(lambda url: page, prop.URL + NOV, WANTED) == page
+
+
+def test_a_release_has_its_title_its_day_and_figures() -> None:
+    title = "2026年1—11月份全国房地产市场基本情况"
+    stamp = '<meta name="PubDate" content="2026/12/15 10:00">'
+    figure, cell = "<p>同比下降9.5%。</p>", "<table><td><span>400</span></td></table>"
+    meta = f'<meta name="ArticleTitle" content="{title}">'
+    for head in (meta, f"<title>{title} - 国家统计局</title>"):
+        for body in (figure, cell):
+            assert WANTED(head + stamp + body)
+    # Older releases print the time above the text only.
+    assert WANTED(meta + "<p>2026/12/15 10:00</p>" + figure)
+    for lacking in (
+        stamp + figure,
+        meta + figure,
+        meta + stamp,
+        meta + stamp.replace("12/15", "12/16") + figure,
+        '<meta name="ArticleTitle" content="国家统计局">' + stamp + figure,
+        # A check can carry the address, the title and the day it was asked for.
+        meta + stamp + f"<h1>{title}</h1><p>请在60秒内完成验证</p><script>w=100%;h=400</script>",
+    ):
+        assert not WANTED(lacking)
+    growth = "11月份经济运行增长4.6%"
+    titled = f"<title>{growth} - 国家统计局</title>{stamp}<h1>{growth}</h1>"
+    wanted = prop.article(date(2026, 12, 15), lambda text: "经济" in text, True)
+    assert not wanted(titled + "请完成验证") and wanted(titled + "<p>工业增长4.6%</p>")
 
 
 def column(name: str, body: str = "<ul><li>新版目录</li></ul>") -> str:
@@ -571,8 +606,14 @@ def column(name: str, body: str = "<ul><li>新版目录</li></ul>") -> str:
 
 BARE = "<html><title>{}</title><p>{}</p></html>"
 FOOTER = '<a href="/wzgl/202306/t20230613_1940500.html">网站地图</a>'
-#: Pages that show neither a list nor a release, however they put it and whatever tags they copy.
+#: Pages without the list that was asked for, whatever they are and whatever tags they carry.
 CHECKS = [
+    column("数据发布"),
+    column("最新发布", '<div class="txt-content">请完成验证</div>'),
+    '<meta name="SiteDomain" content="www.stats.gov.cn">',
+    '<meta name="SiteDomain" content="www.stats.gov.cn"><p>请完成验证</p>',
+    # A list the site still prints as one, without the titles the reader needs.
+    index(("2026-11-16", OCT, "")).replace("title=", "rel="),
     BARE.format("访问受限 - 国家统计局", "请拖动滑块完成人机校验"),
     BARE.format("国家统计局", "请稍候，正在进行安全检查"),
     BARE.format("数据发布 - 国家统计局", "新版目录") + FOOTER,
@@ -593,14 +634,10 @@ CHECKS = [
     [
         ("", "返回空页", False),
         (" \n", "返回空页", False),
-        (column("数据发布"), "页面结构变化", False),
-        ('<meta name="SiteDomain" content="www.stats.gov.cn">', "页面结构变化", False),
-        # A list the site still prints as one, without the titles the reader needs.
-        (index(("2026-11-16", OCT, "")).replace("title=", "rel="), "未读到", False),
         *((page, "可能要求验证", True) for page in CHECKS),
     ],
 )
-def test_only_a_verification_page_costs_the_other_groups(
+def test_only_an_empty_page_spares_the_other_groups(
     body, message, shared, site, tmp_path, monkeypatch, pauses
 ) -> None:
     """The funds need the second list page, the home prices of November only the first."""
@@ -625,7 +662,7 @@ def test_only_a_verification_page_costs_the_other_groups(
 SITE = [k for k in FEEDS if k.startswith("nbs_")] + ["customs_trade"]
 
 
-@pytest.mark.parametrize("answer", [403, 429, CHECKS[6]])
+@pytest.mark.parametrize("answer", [403, 429, CHECKS[0], CHECKS[2], CHECKS[-3]])
 @pytest.mark.parametrize("first", SITE)
 def test_the_first_refusal_ends_every_request_to_the_site(
     first, answer, tmp_path, monkeypatch
@@ -658,9 +695,9 @@ def test_an_answer_that_is_no_page_of_the_site_is_a_refusal(error, site) -> None
         raise error
 
     with pytest.raises(ValueError, match="可能要求验证"):
-        prop.read(answer, prop.URL)
-    with pytest.raises(ValueError, match="不再请求"):
-        prop.read(site.__getitem__, prop.URL)
+        prop.read(answer, prop.URL, prop.listing)
+    with pytest.raises(web.Stopped, match="不再请求"):
+        prop.read(site.__getitem__, prop.URL, prop.listing)
 
 
 def test_release_tables_are_read_without_the_shared_row_reader(
