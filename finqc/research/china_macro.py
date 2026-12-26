@@ -221,25 +221,32 @@ def _previous_report(root: Path, cache: dict) -> dict:
 
 
 def _filled(root: Path, data: dict, previous: dict, when: datetime) -> dict[str, int]:
-    """Known periods per feed that only gained fields since the last report. Not revisions."""
+    """Known periods per feed that only gained fields since the last report. Not revisions.
+
+    Every edition since then is compared with the one before it, so a figure that changed and
+    changed back, or was corrected after it was first read, still makes the period a revision."""
     counts = {}
     for feed, rows in data.items():
         cursor = previous.get("keys", {}).get(feed, 0)
         latest = previous.get("latest", {}).get(feed) or ""
-        touched = {
-            p: r["values"] for p, r in rows.items() if r["id"] > cursor and p <= latest
-        }
-        if not touched:
+        if not any(r["id"] > cursor and p <= latest for p, r in rows.items()):
             continue
-        before = {
-            r["period"]: r["values"]
-            for r in pit.china_versions(feed, when, root=root)
-            if r["id"] <= cursor
-        }
-        counts[feed] = sum(
-            p in before and not storage.revised_fields(before[p], values)
-            for p, values in touched.items()
-        )
+        editions: dict[str, dict] = {}
+        reported: set[str] = set()
+        gained: set[str] = set()
+        changed: set[str] = set()
+        for row in pit.china_versions(feed, when, root=root):
+            period, values = row["period"], row["values"]
+            before = editions.get(period, {})
+            editions[period] = values
+            if row["id"] <= cursor:
+                reported.add(period)
+                continue
+            if values.keys() - before.keys():
+                gained.add(period)
+            if storage.revised_fields(before, values):
+                changed.add(period)
+        counts[feed] = len(reported & gained - changed)
     return counts
 
 

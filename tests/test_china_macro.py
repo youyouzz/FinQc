@@ -137,6 +137,55 @@ def test_new_field_at_a_known_period_is_filled_not_revised(tmp_path):
     assert "其中历史补录或修订 1 期，旧期补读新字段 1 期" in report
 
 
+@pytest.mark.parametrize(
+    ("editions", "revised", "filled"),
+    [
+        # Changed and changed back: the figure is the reported one, but it was revised twice.
+        ([{"cpi_yoy": 0.5}, {"cpi_yoy": 0.6}], 1, 0),
+        # First read, then corrected.
+        (
+            [
+                {"cpi_yoy": 0.6, "core_cpi_yoy": 0.8},
+                {"cpi_yoy": 0.6, "core_cpi_yoy": 0.9},
+            ],
+            1,
+            0,
+        ),
+        # One edition that both gains a field and changes an old figure.
+        ([{"cpi_yoy": 0.5, "core_cpi_yoy": 0.8}], 1, 0),
+        # Two rounds of new fields.
+        (
+            [
+                {"cpi_yoy": 0.6, "core_cpi_yoy": 0.8},
+                {"cpi_yoy": 0.6, "core_cpi_yoy": 0.8, "ppirm_yoy": 8.4},
+            ],
+            0,
+            1,
+        ),
+    ],
+)
+def test_report_counts_every_edition_since_the_last_one(
+    tmp_path, editions, revised, filled
+):
+    def store(values, when):
+        rec = {"period": "2026-11", "published": "2026-12-15", "values": values}
+        rec["url"] = "https://www.stats.gov.cn/x.html"
+        spec = dict(FEEDS["nbs_month"], fetch=Mock(return_value=[rec]))
+        with storage.lock(tmp_path):
+            assert not cli.refresh(tmp_path, {"nbs_month": spec}, when, force=True)[
+                "errors"
+            ]
+
+    store({"cpi_yoy": 0.6}, NOW)
+    run(tmp_path, "analysis", "--no-forecast")
+    for i, values in enumerate(editions, 1):
+        store(values, NOW + timedelta(hours=i))
+    later = NOW + timedelta(hours=9)
+    text = run(tmp_path, "analysis", "--preview", now=later)["report"]["markdown"]
+    extra = f"，旧期补读新字段 {filled} 期" if filled else ""
+    assert f"更新 1 期（其中历史补录或修订 {revised} 期{extra}）" in text
+
+
 def test_partial_failure_cooldown_and_retry_only_missing(tmp_path):
     def fail(*_args):
         yield release("2026-11", 3)
