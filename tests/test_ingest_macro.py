@@ -247,6 +247,38 @@ def test_new_days_do_not_make_up_for_lost_ones(tmp_path: Path) -> None:
 def test_required_columns_belong_to_registered_sources() -> None:
     for source, required in macro.REQUIRED.items():
         assert set(required) <= set(macro.SOURCES[source].columns)
+    # Read from one table or file each, so a column without values is a broken page.
+    for source in ("censtatd", "hkma", "fiscaldata", "cpb", "sloos", "bea"):
+        assert source not in macro.REQUIRED and macro.SOURCES[source].columns
+
+
+def test_a_new_specification_empties_one_product_and_keeps_the_rest(tmp_path: Path) -> None:
+    source = "nbs_tenday"
+    columns = macro.SOURCES[source].columns
+    frame = _days("2026-12-01", 3, **dict.fromkeys(columns, 1.0))
+    _keep(tmp_path, source, frame, 1, *columns)
+    rolled = _days("2026-12-02", 3, **dict.fromkeys(columns, 2.0))
+    rolled.loc[1:, ["rebar", "rebar_change", "rebar_pct"]] = float("nan")
+    record = _keep(tmp_path, source, rolled, 2, *columns)
+    assert record["written"] and record["lost"] == ["rebar", "rebar_change", "rebar_pct"]
+    with pytest.raises(macro.MacroError, match="no values in published"):
+        _keep(tmp_path, source, rolled.assign(published=float("nan")), 3, *columns)
+
+
+def test_rolling_quotes_move_on_and_a_late_column_is_not_a_loss(tmp_path: Path) -> None:
+    # The 364-day bill keeps its newest 250 quotes, so a week drops five days and adds five.
+    _keep(tmp_path, "hkma", _days("2026-01-01", 250, value=3.3), 1, "value")
+    record = _keep(tmp_path, "hkma", _days("2026-01-06", 250, value=3.4), 2, "value")
+    assert record["written"] and "lost" not in record
+    # World production can come out a month after trade.
+    columns = macro.SOURCES["cpb"].columns
+    old = _days("2026-01-01", 30, **dict.fromkeys(columns, 100.0))
+    new = _days("2026-01-01", 31, **dict.fromkeys(columns, 100.0))
+    new.loc[30, "production"] = float("nan")
+    _keep(tmp_path, "cpb", old, 1, *columns)
+    assert "lost" not in _keep(tmp_path, "cpb", new, 2, *columns)
+    with pytest.raises(macro.MacroError, match="production ends"):
+        _keep(tmp_path, "cpb", new.assign(production=[100.0] * 29 + [None] * 2), 3, *columns)
 
 
 def test_run_continues_after_a_failing_source(

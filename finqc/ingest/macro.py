@@ -453,10 +453,12 @@ _register("flow_sources", "cash, cross-border securities, custody and futures")
 
 # What a vintage cannot do without, for the sources where that is not every column. A price
 # index has no valuation, a fund files its net asset value late, and a contract can be missing
-# from one weekly table: losing those is recorded, not refused.
+# from one weekly table: losing those is recorded, not refused. The ten-day prices leave a
+# product empty once its specification changes, so only the page's own columns are needed.
 REQUIRED: dict[str, tuple[str, ...]] = {
     "csindex": ("close",),
     "etf": ("shares",),
+    "nbs_tenday": ("published", "page_day", "page_id", "signed"),
     "shfe": (),
     "worldbank": ("gold", "brent", "copper"),
 }
