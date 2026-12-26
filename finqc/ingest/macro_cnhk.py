@@ -7,7 +7,8 @@ validates and stores the frames as vintages exactly like its own sources.
 
 Every series here has one column, ``value``. Monthly and quarterly series are dated on the first
 day of their period (as FRED dates them), daily series on the observation day. Publication lags
-are not applied here; `finqc.features.macro_position_cnhk` declares them.
+are applied by readers. The cash comparison keeps the auction or quote day even for data
+published in monthly batches.
 
 Sources and series:
 
@@ -21,7 +22,10 @@ Sources and series:
   of SSE + SZSE in CNY, only days on which both exchanges report).
 - ``hkma`` (HKMA open API): ``hibor_1m`` (1-month HIBOR fixing, %), ``aggregate_balance``
   (closing aggregate balance, HKD million), both from the daily interbank-liquidity figures;
-  ``usdhkd`` (HKD per USD, end of day, from the daily exchange-rate table).
+  ``usdhkd`` (HKD per USD, end of day, from the daily exchange-rate table). The monthly bulletin
+  supplies the composite rate (new segment), deposit quotes and 364-day Exchange Fund bills.
+- ``censtatd``: Hong Kong Composite CPI, published year-on-year change (%).
+- ``fiscaldata``: US Treasury 52-week bill auction investment rate (%) for the yuan comparison.
 - ``safe`` (State Administration of Foreign Exchange): ``cny_fixing``, the USD/CNY central parity
   (CNY per USD; SAFE quotes CNY per 100 USD).
 - ``eastmoney_hsgt`` (Eastmoney datacenter ``RPT_MUTUAL_DEAL_HISTORY``, type 006 = Shanghai +
@@ -64,6 +68,17 @@ HKMA_FX_URL = (
     "monthly-statistical-bulletin/er-ir/er-eeri-daily"
 )
 HKMA_PAGE = 1000
+# HKMA API terms §§12–13: attribute the unmodified readings separately from calculations.
+# https://www.hkma.gov.hk/eng/other-information/terms-and-conditions-of-use/
+HKMA_BULLETIN = "https://api.hkma.gov.hk/public/market-data-and-statistics/monthly-statistical-bulletin/"
+# Hong Kong SAR Government, Census and Statistics Department. Select the published series only.
+# https://www.censtatd.gov.hk/en/page_31.html
+HK_CPI_URL = "https://www.censtatd.gov.hk/api/get.php?id=510-60001&lang=en&full_series=1"
+# https://fiscaldata.treasury.gov/about-us/
+BILLS_URL = (
+    "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/"
+    "treasury_securities_auctions_v2"
+)
 SAFE_URL = "https://www.safe.gov.cn/AppStructured/hlw/RMBQuery.do"
 SAFE_CHUNKS = (("1994-01-01", "2005-12-31"), ("2006-01-01", "2015-12-31"), ("2016-01-01", None))
 SAFE_PAUSE = 6.0  # seconds between SAFE requests
@@ -280,8 +295,32 @@ HKMA_SERIES: dict[str, tuple[str, str, str]] = {
     "usdhkd": (HKMA_FX_URL, "end_of_day", "usd"),
 }
 
+# One page per table. Keep the latest daily quotes in the monthly bulletin, not a full crawl.
+HKMA_MONTHLY = {
+    "composite_rate": ("er-ir/composite-ir?segment=new&pagesize=1000", "end_of_month", "interest_rate"),
+    "deposit_1m": ("er-ir/hkd-ir-periodaverage?pagesize=1000", "end_of_month", "dr_1m"),
+    "deposit_3m": ("er-ir/hkd-ir-periodaverage?pagesize=1000", "end_of_month", "dr_3m"),
+    "efb_364d": ("efbn/efbn-yield-daily?pagesize=250&sortby=end_of_day&sortorder=desc",
+                 "end_of_day", "efb_364d"),
+}
+
+
+@cache
+def _hkma_bulletin(url: str) -> list[dict[str, Any]]:
+    payload = _request(url).json()
+    if not payload["header"]["success"]:
+        raise MacroError(f"HKMA error: {payload['header'].get('err_msg')}")
+    return payload["result"]["records"]
+
 
 def fetch_hkma(series: str) -> Fetched:
+    if series in HKMA_MONTHLY:
+        path, date_key, field = HKMA_MONTHLY[series]
+        url = HKMA_BULLETIN + path
+        frame = parse_hkma_records(_hkma_bulletin(url), date_key, field)
+        if series == "composite_rate" and (frame["date"] < date(2019, 6, 1)).any():
+            raise MacroError("unexpected old HKMA composite rate segment")
+        return url, frame
     url, date_key, field = HKMA_SERIES[series]
     fields = ",".join(
         [date_key] + sorted({f for u, k, f in HKMA_SERIES.values() if u == url})
@@ -290,6 +329,43 @@ def fetch_hkma(series: str) -> Fetched:
     if series == "aggregate_balance":
         frame = frame[frame["value"] > 0].reset_index(drop=True)
     return f"{url}?{urlencode({'fields': fields})}", frame
+
+
+def parse_hk_cpi(payload: dict[str, Any]) -> pd.DataFrame:
+    """Table 510-60001 includes other household groups, frequencies and the index level."""
+    if payload["header"]["status"]["code"] != 0:
+        raise MacroError("C&SD query failed")
+    rows = [
+        r for r in payload["dataSet"]
+        if r["freq"] == "M" and r["sv"] == "CC_CM_1920"
+        and r["svDesc"] == "Year-on-year % change"
+    ]
+    if not rows or len({r["period"] for r in rows}) != len(rows):
+        raise MacroError("missing or ambiguous Composite CPI series; check the base")
+    return _frame(_first_of_month(pd.Series([r["period"] for r in rows])),
+                  [r["figure"] for r in rows])
+
+
+def fetch_hk_cpi(series: str) -> Fetched:
+    return HK_CPI_URL, parse_hk_cpi(_request(HK_CPI_URL).json())
+
+
+def fetch_us_bill(series: str) -> Fetched:
+    """Only auctions with results. record_date is the issue date, not the auction date."""
+    params = {
+        "filter": "security_desc:eq:52-Week Bill",
+        "fields": "security_desc,comp_auction_close_date,investment_rate,pdf_filenm_comp_results",
+        "sort": "-comp_auction_close_date",
+        "page[size]": 100,
+    }
+    rows = [
+        r for r in _request(BILLS_URL, params=params).json()["data"]
+        if r["security_desc"] == "52-Week Bill"
+        and r["pdf_filenm_comp_results"] not in (None, "", "null")
+    ]
+    return f"{BILLS_URL}?{urlencode(params)}", _frame(
+        [r["comp_auction_close_date"] for r in rows], [r["investment_rate"] for r in rows]
+    )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -356,7 +432,9 @@ def fetch_southbound(series: str) -> Fetched:
 
 SOURCES = {
     "tushare": Source(("value",), tuple(TUSHARE_SERIES), fetch_tushare),
-    "hkma": Source(("value",), tuple(HKMA_SERIES), fetch_hkma),
+    "hkma": Source(("value",), (*HKMA_SERIES, *HKMA_MONTHLY), fetch_hkma),
+    "censtatd": Source(("value",), ("composite_cpi_yoy",), fetch_hk_cpi),
+    "fiscaldata": Source(("value",), ("bill_52w",), fetch_us_bill),
     "safe": Source(("value",), ("cny_fixing",), fetch_safe),
     "eastmoney_hsgt": Source(("value",), ("southbound_net",), fetch_southbound),
 }
