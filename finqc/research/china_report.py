@@ -23,10 +23,18 @@ import math
 import re
 from datetime import date
 
+from finqc.ingest.china import nbs_industry
 from finqc.models import china_macro, cohort_factors, demography
 from finqc.models.china_macro import baselines, forward, fx_stats, growth
 
 VERSION = "china_macro_report@3"
+
+_INDUSTRY_TITLES = {
+    "nbs_profit": "利润、回款与库存",
+    "nbs_output": "工业增加值与实物产量",
+    "nbs_capacity": "产能利用率",
+    "nbs_pmi": "制造业调查",
+}
 
 TITLES = {
     "safe_fx": "美元与港元",
@@ -39,6 +47,7 @@ TITLES = {
     "mof_debt": "地方政府债务",
     "mof_fiscal": "财政与税收",
     "customs_trade": "货物贸易",
+    **_INDUSTRY_TITLES,
 }
 
 HEADER = "# 中国宏观经济观察"
@@ -381,12 +390,188 @@ def insights(feed: str, rows: dict):
             yield f"**需复核**　{total} 与 {a}、{b} 的分项关系异常，先检查单位与范围。"
 
 
+# Each manufacturing division appears once. The other two sectors have published totals.
+PROFIT_GROUP_VERSION = "nbs_profit_groups@2"
+PROFIT_GROUPS = {
+    "原材料制造（不含燃料加工）": ("20", "26", "29", "30", "31", "32"),
+    "石油、煤炭及其他燃料加工业": ("25",),
+    "电子": ("39",),
+    "其余装备": ("33", "34", "35", "36", "37", "38", "40"),
+    "消费品": (
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
+        "21",
+        "22",
+        "23",
+        "24",
+        "27",
+        "28",
+    ),
+    "其他制造（含修理、废弃资源）": ("41", "42", "43"),
+}
+
+
+def _reading(v, key, unit="", *, signed=False):
+    value = v.get(key)
+    if not _number(value):
+        return "—"
+    return ("+" if signed and value > 0 else "") + fmt(value) + unit
+
+
+def _profit_distribution(v):
+    total = v.get("profit_ytd")
+    if not _number(total) or total <= 0:
+        return
+
+    def base(key):
+        amount, rate = v.get(key), v.get(key + "_yoy")
+        if _number(amount) and _number(rate) and rate != -100:
+            prior = amount / (1 + rate / 100)
+            if prior > 0:
+                return prior
+        return None
+
+    denominator = base("profit_ytd")
+    groups = {
+        "采矿业": ("mining",),
+        "公用事业": ("utilities",),
+        "制造业（小计）": ("manufacturing",),
+        **{"　" + name: codes for name, codes in PROFIT_GROUPS.items()},
+    }
+    yield "\n|行业|累计利润（亿元）|占全部工业|公布同比|估算拉动（百分点）|"
+    yield "|---|---:|---:|---:|---:|"
+    amounts, contributions = [], []
+    for name, codes in groups.items():
+        keys = [f"profit_{code}_ytd" for code in codes]
+        if not all(_number(v.get(k)) for k in keys):
+            yield f"|{name}|—|—|—|—|"
+            continue
+        amount = sum(v[k] for k in keys)
+        prior = [base(k) for k in keys]
+        growth = (
+            _reading(v, keys[0] + "_yoy", "%", signed=True) if len(keys) == 1 else "—"
+        )
+        pull = "—"
+        if codes != ("manufacturing",):
+            amounts.append(amount)
+        if denominator and None not in prior:
+            contribution = 100 * (amount - sum(prior)) / denominator
+            pull = f"{contribution:+.2f}"
+            if codes != ("manufacturing",):
+                contributions.append(contribution)
+        if codes == ("25",) and prior == [None]:
+            yield f"|{name}|{amount:,.1f}|—|—|—|"
+        else:
+            yield f"|{name}|{amount:,.1f}|{100 * amount / total:.1f}%|{growth}|{pull}|"
+    if len(amounts) == len(groups) - 1:
+        error = round(total - sum(amounts), 1)
+        residual = (
+            f"{v['profit_ytd_yoy'] - sum(contributions):+.2f}" if denominator else "—"
+        )
+        yield f"|缺基数的行业及舍入差|{error:+.1f}|—|—|{residual}|"
+    yield (
+        f"\n分组 `{PROFIT_GROUP_VERSION}`。三大门类取原表，制造业下分六组，小计不重复相加。"
+        "用本期利润和公布同比反推上年可比基数，以各组可比增量除以上年全部工业可比利润估算拉动。"
+        "组内有行业缺基数时，该组拉动留空。末行金额为尾差，拉动包含无法拆分的组和舍入差。"
+    )
+    missing = [
+        name
+        for code, name in nbs_industry.DIVISIONS.items()
+        if _number(v.get(f"profit_{code}_ytd")) and base(f"profit_{code}_ytd") is None
+    ]
+    if missing:
+        yield "\n缺可比基数的行业有" + "、".join(missing) + "。"
+
+
+def _profit_readings(v):
+    yield "|规上工业企业|本期|公布同比|"
+    yield "|---|---:|---:|"
+    for key, (name, unit) in nbs_industry.FINANCIALS.items():
+        delta = {"%": "个百分点", "天": "天"}.get(unit)
+        change = _reading(
+            v, key + ("_yoy_change" if delta else "_yoy"), delta or "%", signed=True
+        )
+        yield f"|{name}|{_reading(v, key, unit)}|{change}|"
+    if _number(v.get("profit_yoy")):
+        yield f"|利润总额（当月）|—|{_reading(v, 'profit_yoy', '%', signed=True)}|"
+    yield "\n平均回收期和周转天数只与上年同月比较，天数变化取公报可比口径。"
+    yield from _profit_distribution(v)
+
+
+def _output_readings(v, combined):
+    if combined:
+        yield "1—2 月合并发布，未列单月读数。\n"
+    yield "|规上工业增加值|当月实际同比|累计实际同比|"
+    yield "|---|---:|---:|"
+    for key, name in nbs_industry.VALUE_ADDED.items():
+        monthly = _reading(v, key + "_yoy", "%", signed=True)
+        cumulative = _reading(v, key + "_ytd_yoy", "%", signed=True)
+        yield f"|{name}|{monthly}|{cumulative}|"
+    breadth = []
+    for key, label in (("industries", "行业增加值"), ("products", "产品产量")):
+        count, total = v.get(key + "_growing"), v.get(key + "_total")
+        if _number(count) and _number(total):
+            breadth.append(f"{label}同比增长 {count:g}/{total:g}")
+    if breadth:
+        yield (
+            "\n" + ("1—2 月" if combined else "当月") + "，" + "，".join(breadth) + "。"
+        )
+    yield "\n|产品（单位）|当月产量|公布同比|累计产量|累计公布同比|"
+    yield "|---|---:|---:|---:|---:|"
+    for key, (name, unit) in nbs_industry.PRODUCTS.items():
+        monthly = _reading(v, key + "_yoy", "%", signed=True)
+        cumulative = _reading(v, key + "_ytd_yoy", "%", signed=True)
+        yield f"|{name}（{unit}）|{_reading(v, key)}|{monthly}|{_reading(v, key + '_ytd')}|{cumulative}|"
+
+
+def _industry_readings(feed, period, v):
+    if feed == "nbs_profit":
+        if period.endswith("-02"):
+            yield "1—2 月合并发布，未列单月利润。\n"
+        yield from _profit_readings(v)
+    elif feed == "nbs_output":
+        yield from _output_readings(v, period.endswith("-02"))
+    elif feed == "nbs_capacity":
+        yield "产能利用率未季调，只与上年同季比较。\n"
+        yield "|行业|当季|比上年同季（百分点）|"
+        yield "|---|---:|---:|"
+        for key, name in nbs_industry.CAPACITY.items():
+            change = _reading(v, key + "_yoy_change", signed=True)
+            yield f"|{name}|{_reading(v, key, '%')}|{change}|"
+    else:
+        yield "指数已季调。购进价格、出厂价格和产成品库存均不参与合成制造业 PMI。\n"
+        yield "|调查指标|本月（%）|"
+        yield "|---|---:|"
+        for key, name in nbs_industry.SURVEY.items():
+            yield f"|{name}|{_reading(v, key)}|"
+
+
 def section(feed: str, spec: dict, rows: dict, day: str) -> str:
     """一个公报组的章节正文（不含标题）。"""
     if not rows:
         return EMPTY_SECTION
     p = max(rows)
     row = rows[p]
+    if feed in _INDUSTRY_TITLES:
+        source = f"统计期 **{p}**　[国家统计局]({row['url']}) · {row['published']} 发布"
+        body = "\n".join(_industry_readings(feed, p, row["values"]))
+        if feed == "nbs_profit":
+            missing = [
+                period
+                for period, item in sorted(rows.items())
+                if not period.endswith("-02")
+                and not _number(item["values"].get("profit_yoy"))
+            ]
+            if missing:
+                body += (
+                    "\n\n" + "、".join(missing) + " 未取得可确认的当月利润同比，留空。"
+                )
+        return source + "\n\n" + body
     lines = [f"观察期 **{p}**　[原始发布]({row['url']}) · {row['published']}"]
     notes = list(insights(feed, rows))
     if feed == "safe_fx":
@@ -546,6 +731,10 @@ def section_version(feed: str, spec: dict, day: str) -> str:
     分龄参数核对日前后输出不同，因此键里包含 ``day >= VINTAGE``。
     """
     parts = [VERSION, china_macro.VERSION, china_macro.FX_VERSION, repr(spec["fields"])]
+    if feed in _INDUSTRY_TITLES:
+        parts.append(spec["version"])
+    if feed == "nbs_profit":
+        parts.extend((PROFIT_GROUP_VERSION, repr(PROFIT_GROUPS)))
     if feed == "nbs_year":
         parts += [
             demography.VERSION,
@@ -651,6 +840,7 @@ def render(
         parts += ["## 覆盖与缺口", "\n".join("- " + line for line in warnings)]
     combined = list(synthesis(data))
     sections: dict[str, str] = {}
+    first_industry = next((k for k in _INDUSTRY_TITLES if k in feeds), None)
     for feed, title in TITLES.items():
         if feed not in feeds:
             continue
@@ -659,7 +849,12 @@ def render(
         else:
             block = section(feed, feeds[feed], data.get(feed, {}), day)
         sections[feed] = block
-        parts += ["## " + title, block]
+        if feed in _INDUSTRY_TITLES:
+            if feed == first_industry:
+                parts.append("## 工业企业")
+            parts += ["### " + title, block]
+        else:
+            parts += ["## " + title, block]
         if combined and (feed == "safe_fx" or "safe_fx" not in feeds):
             parts += ["## 同期交叉观察", "\n".join("- " + line for line in combined)]
             combined = []

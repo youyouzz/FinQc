@@ -64,6 +64,7 @@ MODULE_NAMES = {
     "fiscal": "中国财政",
     "forex": "中国外汇",
     "income": "中国居民收入与消费",
+    "industry": "中国工业企业",
     "money": "中国货币信用",
     "population": "中国人口结构",
     "prices": "中国物价",

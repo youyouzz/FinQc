@@ -17,7 +17,7 @@ from types import ModuleType
 
 from finqc.features import china_macro as official
 from finqc.features import pit
-from finqc.ingest.china import FEEDS, MODULES, select, storage, web
+from finqc.ingest.china import FEEDS, MODULES, nbs_industry, select, storage, web
 from finqc.ingest.china.storage import LOCAL
 from finqc.models import china_macro as models
 from finqc.models import cohort_factors, demography
@@ -174,17 +174,23 @@ def refresh(
 ) -> dict:
     """Call under storage.lock. The long-term job also uses this path, without publishing forecasts."""
     data = pit.china_releases(feeds, now, root=root)
-    return storage.update(
+    state = storage.check_state(root)
+    client = nbs_industry.ReleaseClient(
+        web.Client(), state, feeds, now, force or retry, data
+    )
+    result = storage.update(
         root,
         feeds,
         data,
-        storage.check_state(root),
+        state,
         now,
-        web.Client(),
+        client,
         force=force,
         retry=retry,
         clock=clock,
     )
+    client.save_errors(root, state, result, now)
+    return result
 
 
 def _digest(obj) -> str:
