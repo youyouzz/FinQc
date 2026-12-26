@@ -18,7 +18,6 @@ from finqc.features import macro_watch as indicators
 from finqc.features import pit
 from finqc.features.basic_stats import percent_change
 from finqc.models.china_macro import fx_return, fx_stats, year_ago
-from finqc.research import evidence
 from finqc.research.archive import LOCAL
 from finqc.research.china_report import credit_change
 
@@ -471,8 +470,7 @@ def matching(
 
 
 def already_seen(event: dict, previous: dict, links: set[str]) -> bool:
-    """A later public report may cite a release already present in the previous packet, also in
-    another edition of the period with the same figure.
+    """A later public report may cite a release already present in the previous packet.
 
     Only a row that can remind counts. One shown for reference has told no one about the release."""
     if "edition" not in event:
@@ -483,8 +481,8 @@ def already_seen(event: dict, previous: dict, links: set[str]) -> bool:
         field not in indicators.READ_ONLY
         and (row := rows.get(field, {})).get("status") == "ok"
         and not row.get("waiting")
+        and row.get("id") == event["edition"]
         and row.get("period") == event["period"]
-        and evidence.told(event, field, row.get("id", 0))
         for field in fields
     )
 

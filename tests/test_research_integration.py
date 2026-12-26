@@ -447,33 +447,15 @@ def test_a_reference_row_is_silent_and_leaves_the_release_to_the_report(clock, k
 
 
 REVENUE, SPENDING = SUBJECT, "cn:mof_fiscal.fiscal_spending"
-EDUCATION, TOPIC = "cn:mof_fiscal.education", "topic:cn_fiscal"
+EDUCATION, INTEREST = "cn:mof_fiscal.education", "cn:mof_fiscal.interest"
+TOPIC = "topic:cn_fiscal"
 
 
-@pytest.mark.parametrize(
-    ("steps", "changes", "told", "about"),
-    [
-        # A release told about, then stored again with a field the parser has learned to read.
-        ("report weekly", {}, {EDUCATION, TOPIC}, {EDUCATION}),
-        # A real revision is news, and about that figure alone.
-        (
-            "report weekly",
-            {"fiscal_spending": 51.0},
-            {EDUCATION, TOPIC, SPENDING},
-            {EDUCATION, SPENDING},
-        ),
-        # The last packet had no report, but its table had shown both figures.
-        ("weekly", {}, {EDUCATION, TOPIC}, {EDUCATION, REVENUE, SPENDING}),
-        # Nobody had read the first report. Nothing may get lost with it.
-        (
-            "report",
-            {},
-            {EDUCATION, TOPIC, REVENUE, SPENDING},
-            {EDUCATION, REVENUE, SPENDING},
-        ),
-    ],
-)
-def test_a_backfill_tells_again_only_what_is_new(clock, steps, changes, told, about):
+@pytest.mark.parametrize("steps", ["report weekly", "weekly", "report"])
+@pytest.mark.parametrize("changes", [{}, {"fiscal_spending": 51.0}])
+def test_a_release_stored_again_is_told_once_more(clock, steps, changes):
+    """Also with nothing new but a field the parser has learned to read. Which figures a reader
+    has been told is not worked out: that has kept back real corrections."""
     folder = archive.private_dir("research")
     (folder / "universe.private.json").write_text('{"as_of":"2020-01-01"}')
     month = (clock.stamp.date().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
@@ -518,64 +500,36 @@ def test_a_backfill_tells_again_only_what_is_new(clock, steps, changes, told, ab
     store(2, values | {"education": 9.0} | changes)
     clock.stamp += timedelta(seconds=1)
     china(clock.stamp)
-    (event,) = index.query(ROOT, clock.stamp, skill=index.CHINA)[0]["events"]
-    kept = {REVENUE, SPENDING} - {f"cn:mof_fiscal.{k}" for k in changes}
-    assert event["edition"] == 2 and event["same"] == {key: [1] for key in kept}
-    # Once, to the questions it is new to, and naming only what the reader has not been told.
     _, triggers = weekly()
-    assert triggers == {subject: [(2, about)] for subject in told}
+    whole = (2, {REVENUE, SPENDING, EDUCATION})
+    assert triggers == {s: [whole] for s in (REVENUE, SPENDING, EDUCATION, TOPIC)}
     _, triggers = weekly()
     assert triggers == {}
 
 
-INTEREST = "cn:mof_fiscal.interest"
-
-
+@pytest.mark.parametrize("lost", [(), (0,), (1,)])
 @pytest.mark.parametrize(
-    ("editions", "lost", "about"),
+    "editions",
     [
-        # Corrected and back again. The file in between is gone, or is there.
-        (
-            [
-                {0: {"fiscal_revenue": 100.0}},
-                {0: {"fiscal_revenue": 101.0}},
-                {0: {"fiscal_revenue": 100.0, "education": 7.0}},
-            ],
-            lost,
-            {REVENUE, EDUCATION},
-        )
-        for lost in ((), (1,))
-    ]
-    + [
-        # Two periods corrected together. The report told of the later one, so the correction of
-        # the earlier one was never told. Another field brings it up.
-        (
-            [
-                {-1: {"fiscal_revenue": 100.0, "interest": 8.0}, 0: {"fiscal_revenue": 120.0}},
-                {-1: {"fiscal_revenue": 100.0, "interest": 9.0}, 0: {"fiscal_revenue": 121.0}},
-                {-1: {"fiscal_revenue": 100.0, "interest": 9.0, "education": 15.0}},
-            ],
-            (),
-            {REVENUE, INTEREST, EDUCATION},
-        ),
-        # Nothing but a new field. Lost files before the report that was read do not matter.
-        (
-            [
-                {0: {"fiscal_revenue": 99.0}},
-                {0: {"fiscal_revenue": 100.0}},
-                {0: {"fiscal_revenue": 100.0, "education": 7.0}},
-            ],
-            (0,),
-            {EDUCATION},
-        ),
+        # Corrected and back again, with a new field.
+        [
+            {0: {"fiscal_revenue": 100.0}},
+            {0: {"fiscal_revenue": 101.0}},
+            {0: {"fiscal_revenue": 100.0, "education": 7.0}},
+        ],
+        # Two periods corrected together. The report tells of the later one, and the earlier one
+        # comes up with its next edition.
+        [
+            {-1: {"fiscal_revenue": 100.0, "interest": 8.0}, 0: {"fiscal_revenue": 120.0}},
+            {-1: {"fiscal_revenue": 100.0, "interest": 9.0}, 0: {"fiscal_revenue": 121.0}},
+            {-1: {"fiscal_revenue": 100.0, "interest": 9.0, "education": 15.0}},
+        ],
     ],
 )
 @pytest.mark.parametrize("reader", ["packet", "table", "question"])
-def test_a_correction_is_told_whatever_the_history_lacks(clock, editions, lost, about, reader):
-    """The packet's memory, its table and a cited report ask the same question: was this very
-    figure of this very period told? Anything short of proof tells it again."""
+def test_a_correction_is_told_whatever_the_history_lacks(clock, editions, lost, reader):
     now = clock.stamp
-    rows, files, news, number = {}, [], [], 0
+    rows, files, number = {}, [], 0
     last = now.date().replace(day=1) - timedelta(days=1)
     months = {0: f"{last:%Y-%m}", -1: f"{last.replace(day=1) - timedelta(days=1):%Y-%m}"}
     old: dict = {}
@@ -602,13 +556,12 @@ def test_a_correction_is_told_whatever_the_history_lacks(clock, editions, lost, 
         (event,) = index.query(ROOT, now, skill=index.CHINA)[0]["events"]
         if reader == "packet":
             news = [s for e in packet["research"]["events"] for s in e["subjects"]]
-        elif reader == "question":
-            read = evidence.editions([old["event"]] if old else [])
-            news = evidence.news(event, read)
-        else:
+        elif reader == "table":
             table = old.get("macro_watch", {})
             news = [s for s in event["subjects"] if not macro_watch.already_seen(event, table, {s})]
+        else:
+            news = event["subjects"] if event["id"] != old.get("event") else []
+        # Every figure of the edition the report is about, whatever is left of the files.
+        assert set(news) == {f"cn:mof_fiscal.{k}" for k in edition[max(edition)]}
         old = packet | {"event": event["id"]}
-    # The table never shows education, and only the latest period, so it can prove less.
-    extra = {REVENUE} if reader == "table" and len(editions[1]) == 2 else set()
-    assert set(news) == about | extra
+    assert not evidence.context(ROOT, now + timedelta(seconds=1), old["research"])["events"]

@@ -10,7 +10,6 @@ import re
 import secrets
 import sys
 import tempfile
-from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import date, datetime, time
 from pathlib import Path
@@ -244,12 +243,14 @@ def _previous_report(root: Path, cache: dict) -> dict:
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else cache
 
 
-def _filled(data: dict, previous: dict, versions: Callable[[str], list[dict]]) -> dict[str, int]:
+def _filled(root: Path, data: dict, previous: dict, when: datetime) -> dict[str, int | None]:
     """Known periods per feed that only gained fields since the last report. Not revisions.
 
     Every edition since then is compared with the one before it, so a figure that changed and
-    changed back, or was corrected after it was first read, still makes the period a revision."""
-    counts = {}
+    changed back, or was corrected after it was first read, still makes the period a revision.
+    None if an older edition cannot be read: the report then says that the two are not told
+    apart."""
+    counts: dict[str, int | None] = {}
     for feed, rows in data.items():
         cursor = previous.get("keys", {}).get(feed, 0)
         latest = previous.get("latest", {}).get(feed) or ""
@@ -259,7 +260,13 @@ def _filled(data: dict, previous: dict, versions: Callable[[str], list[dict]]) -
         reported: set[str] = set()
         again: set[str] = set()
         changed: set[str] = set()
-        for row in versions(feed):
+        try:
+            versions = list(pit.china_versions(feed, when, root=root))
+        except OSError as exc:
+            print(f"china_macro: 不再区分 {feed} 的补录和修订，{exc}", file=sys.stderr)
+            counts[feed] = None
+            continue
+        for row in versions:
             period, values = row["period"], row["values"]
             before = editions.get(period, {})
             editions[period] = values
@@ -362,22 +369,6 @@ def make_report(root, feeds, data, coverage, when, *, historical=False, preview=
         for k, v in cache.get("sections", {}).items()
         if k in fingerprints and cache.get("versions", {}).get(k) == fingerprints[k]
     }
-    # An older file that cannot be read costs its group the comparison with earlier editions, not
-    # the report: what was told before is then told again, and the report says so.
-    lost: set[str] = set()
-
-    def versions(feed: str, period: str | None = None) -> list[dict]:
-        try:
-            return list(pit.china_versions(feed, when, root=root, period=period))
-        except OSError as exc:
-            print(f"china_macro: 不再比对 {feed} 的历史版本，{exc}", file=sys.stderr)
-            lost.add(feed)
-            return []
-
-    ids: list[str] = []
-    events: list[dict] = []
-    if not historical:
-        ids, events = evidence.china(feeds, data, coverage, report.TITLES, versions)
     summary = None
     if not (historical or selected):
         previous = _previous_report(root, cache)
@@ -386,9 +377,8 @@ def make_report(root, feeds, data, coverage, when, *, historical=False, preview=
             keys,
             previous.get("keys"),
             previous.get("latest", {}),
-            _filled(data, previous, versions),
+            _filled(root, data, previous, when),
         )
-    coverage = {k: dict(c, history_lost=True) if k in lost else c for k, c in coverage.items()}
     text, sections = report.render(
         feeds,
         data,
@@ -406,6 +396,7 @@ def make_report(root, feeds, data, coverage, when, *, historical=False, preview=
         # Keep the existing latest.md pointers. A citation always targets a fixed pair.
         run = f"{when:%Y%m%d-%H%M%S-%f}-{secrets.token_hex(4)}"
         archive = archive_dir / f"{run}.md"
+        ids, events = evidence.china(feeds, data, coverage, report.TITLES)
         meta = report_index.manifest(
             report_index.CHINA,
             run,

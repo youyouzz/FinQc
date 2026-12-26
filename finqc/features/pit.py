@@ -804,13 +804,28 @@ def released(
     return frame[column].astype(float).dropna().rename(f"{series}.{column}")
 
 
+def _china_rows(path: Path, feed: str) -> list[dict[str, Any]]:
+    with _readable(path):
+        rows = []
+        for record in pq.read_table(path).to_pylist():
+            record.pop("date")
+            row = {k: record.pop(k) for k in ("id", "period", "published", "seen", "url")}
+            if unread := record.pop("unread", None):
+                row["unread"] = unread.split(",")
+            for column in ("mismatch", "printed"):
+                if pairs := record.pop(column, None):
+                    figures = (pair.split("=") for pair in pairs.split(","))
+                    row[column] = {k: float(v) for k, v in figures}
+            # Neither date may be anything else, or the row could not be placed in time.
+            date.fromisoformat(row["published"])
+            _utc(datetime.fromisoformat(row["seen"]))
+            values = {k: x for k, x in record.items() if x is not None}
+            rows.append(row | {"feed": feed, "values": values})
+        return rows
+
+
 def china_versions(
-    feed: str,
-    when: datetime,
-    *,
-    root: Path = DATA,
-    latest_only: bool = False,
-    period: str | None = None,
+    feed: str, when: datetime, *, root: Path = DATA, latest_only: bool = False
 ) -> Iterator[dict[str, Any]]:
     """Official bulletin versions available by an exact instant, in acquisition order.
 
@@ -818,6 +833,7 @@ def china_versions(
     metadata. A row copied unchanged into a later vintage is not another release. `unread` and
     `mismatch` are there when the release prints figures that were not taken: the fields, and for
     the latter the figure refused. `printed` is the worth of the last digit of some figures.
+    A file that cannot be read, or whose rows lack a date or an id, raises FileNotFoundError.
     """
     cutoff = _utc(when)
     today = cutoff.astimezone(ZoneInfo("Asia/Shanghai")).date()
@@ -830,34 +846,17 @@ def china_versions(
     ]
     previous: dict[str, int] = {}
     for path in paths[-1:] if latest_only else paths:
-        with _readable(path):
-            wanted = [("period", "=", period)] if period else None
-            records = pq.read_table(path, filters=wanted).to_pylist()
-        for record in records:
-            label = record["period"]
-            if previous.get(label) == record["id"]:
+        for row in _china_rows(path, feed):
+            label = row["period"]
+            if previous.get(label) == row["id"]:
                 continue
             if (
-                date.fromisoformat(record["published"]) > today
-                or _utc(datetime.fromisoformat(record["seen"])) > cutoff
+                date.fromisoformat(row["published"]) > today
+                or _utc(datetime.fromisoformat(row["seen"])) > cutoff
             ):
                 continue
-            previous[label] = record["id"]
-            record.pop("date")
-            metadata = {
-                k: record.pop(k) for k in ("id", "period", "published", "seen", "url")
-            }
-            if unread := record.pop("unread", None):
-                metadata["unread"] = unread.split(",")
-            for column in ("mismatch", "printed"):
-                if pairs := record.pop(column, None):
-                    figures = (pair.split("=") for pair in pairs.split(","))
-                    metadata[column] = {k: float(v) for k, v in figures}
-            yield dict(
-                metadata,
-                feed=feed,
-                values={k: x for k, x in record.items() if x is not None},
-            )
+            previous[label] = row["id"]
+            yield row
 
 
 def china_releases(
@@ -881,7 +880,8 @@ _CHINA_METADATA = frozenset(
 def china_fields(when: datetime, *, root: Path = DATA) -> dict[str, set[str]]:
     """Fields each stored bulletin feed defined in any vintage by an exact instant.
 
-    Includes fields or feeds a source no longer publishes, so history keeps its own meaning.
+    Includes fields or feeds a source no longer publishes, so history keeps its own meaning. A
+    vintage that cannot be read adds none. Whoever needs its rows learns so from `china_versions`.
     """
     cutoff = _utc(when)
     home = root / "macro" / "cn_official"
@@ -895,8 +895,9 @@ def china_fields(when: datetime, *, root: Path = DATA) -> dict[str, set[str]]:
             continue
         for stamp, path in _vintages(folder):
             if stamp <= cutoff:
-                names = set(pq.read_schema(path).names) - _CHINA_METADATA
-                result.setdefault(folder.name, set()).update(names)
+                with suppress(FileNotFoundError), _readable(path):
+                    names = set(pq.read_schema(path).names) - _CHINA_METADATA
+                    result.setdefault(folder.name, set()).update(names)
     return result
 
 

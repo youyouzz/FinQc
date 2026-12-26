@@ -989,24 +989,28 @@ def release_summary(
     keys: dict,
     previous: dict | None,
     prior: dict,
-    filled: dict[str, int] | None = None,
+    filled: dict[str, int | None] | None = None,
 ) -> str:
     """相对上份综合报告的变化文字。纯函数，存储查询由调用方完成。
 
     ``keys`` 为本次 :func:`release_keys`；``previous`` 为上份综合报告的 keys，首次为
     ``None``；``prior[feed]`` 为上份报告时该组已有的最大期间（没有则省略或 ``None``）；
-    ``filled[feed]`` 为其中只补读了新字段、旧值未变的期数，单独列出，不算修订。
+    ``filled[feed]`` 为其中只补读了新字段、旧值未变的期数，单独列出，不算修订；历史版本
+    读不出、分不清时为 ``None``，照写不分。
     只新增期次的组超过 :data:`NAMED` 个时只报组数，各组期次在自己的章节里。
     """
     if previous is None:
         return "初次建立本地观察基线。"
-    fresh, revised, read = [], [], []
+    fresh, revised, read, unknown = [], [], [], []
     for k, end in keys.items():
         old = previous.get(k, 0)
         if end <= old:
             continue
         periods = [p for p, row in data[k].items() if row["id"] > old]
         title, added = TITLES.get(k, k), (filled or {}).get(k, 0)
+        if added is None:
+            unknown.append(title)
+            added = 0
         old_periods = sum(1 for p in periods if p <= (prior.get(k) or ""))
         if new := len(periods) - old_periods:
             fresh.append(f"{title}新增 {new} 期，最新到 {max(data[k])}")
@@ -1021,6 +1025,8 @@ def release_summary(
         news.append("历史补录或修订：" + "，".join(revised))
     if read:
         news.append("旧期补读新字段，旧值未变：" + "，".join(read))
+    if unknown:
+        news.append("、".join(unknown) + "有历史版本读不出，这次分不清补录和修订，都计入上面的期数")
     return "。".join(news) + "。" if news else NO_NEWS
 
 
@@ -1066,8 +1072,6 @@ def _warnings(coverage: dict, fields: dict):
         if c.get("latest") and c.get("missing_fields"):
             names = (fields[f][0] if f in fields else f for f in c["missing_fields"])
             yield f"{title}最新一期未列出 " + "、".join(names) + "。"
-        if c.get("history_lost"):
-            yield f"{title}有历史版本读不出，没有与旧版比对，已提示过的旧字段可能再提示一次。"
         refused = [*c.get("unread", ()), *c.get("mismatch", ())]
         reasons: dict[str, list[str]] = {}
         for f in refused:
@@ -1092,6 +1096,10 @@ def _baseline_block(data: dict, fields: dict, scores) -> list[str]:
         f"首次取得值 {r['actual']:.2f}，误差 {r['error']:+.2f}。"
         for r in scored[:6]
     )
+    lost = sorted({r["metric"] for r in scores if r.get("status") == "unreadable"} & set(fields))
+    if lost:
+        names = "、".join(fields[k][0] for k in lost)
+        review = f"{review}\n\n{names}有历史版本读不出，这次没有复核。".strip()
     return [
         "## 下一年同期间的机械基线",
         "下表只延续历史变化，未估计政策冲击、统计偏差或概率。实绩按后续首次取得的公布值复核。",

@@ -13,6 +13,8 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from finqc.ai.briefs import long_term
@@ -192,25 +194,54 @@ def test_report_counts_every_edition_since_the_last_one(
     assert (f"旧期补读新字段，旧值未变：{name} 1 期。" in text) == bool(filled)
 
 
+def _damage(path, how):
+    """An older vintage cut short, without a column, or with a time that is none."""
+    if how == "cut":
+        path.write_bytes(b"cut")
+        return
+    table = pq.read_table(path)
+    if how == "bad seen":
+        at = table.column_names.index("seen")
+        table = table.set_column(at, "seen", pa.array(["no date"] * len(table)))
+    else:
+        table = table.drop([how])
+    pq.write_table(table, path)
+
+
+@pytest.mark.parametrize("how", ["cut", "bad seen", "id", "date", "period", "seen", "published"])
 @pytest.mark.parametrize("scope", [(), ("--module", "prices")])
-def test_an_unreadable_older_version_does_not_stop_the_report(tmp_path, capsys, scope):
+def test_an_unreadable_older_version_does_not_stop_the_report(tmp_path, capsys, scope, how):
     spec, seen = FEEDS["nbs_month"], NOW - timedelta(hours=2)
     row = {"period": "2026-11", "published": "2026-12-15", "url": "https://www.stats.gov.cn/x"}
-    for i, values in enumerate(({"cpi_yoy": 0.6}, {"cpi_yoy": 0.6, "ppirm_yoy": 8.4}), 1):
-        when = seen + timedelta(hours=i - 1)
+
+    def store(i, values):
+        when = seen + timedelta(minutes=i)
         full = row | {"id": i, "feed": "nbs_month", "seen": when.isoformat(), "values": values}
-        path = storage.write_vintage(tmp_path, "nbs_month", spec, {"2026-11": full}, when)
-        if i == 1:
-            older = path
-    older.write_bytes(b"cut")
+        return storage.write_vintage(tmp_path, "nbs_month", spec, {"2026-11": full}, when)
+
+    older = store(1, {"cpi_yoy": 0.6})
+    run(tmp_path, "analysis", "--no-forecast", *scope)
+    # A forecast on record reads the older versions as well, for the first figure stored.
+    made = {"metric": "cpi_yoy", "made": NOW.isoformat(), "target": "2027-11", "basis": "2026-11"}
+    storage.write_json(
+        tmp_path / "macro/cn_official/imported_forecasts.json",
+        {"forecasts": [made | {"estimate": 0.6, "method": "m", "model": "v"}]},
+    )
+    store(2, {"cpi_yoy": 0.6, "ppirm_yoy": 8.4})
+    _damage(older, how)
+    preview = run(tmp_path, "analysis", "--preview", *scope)["report"]["markdown"]
     result = run(tmp_path, "analysis", "--no-forecast", *scope)
     text = Path(result["report"]["path"]).read_text(encoding="utf-8")
     name = china_report.TITLES["nbs_month"]
-    assert f"{name}有历史版本读不出，没有与旧版比对，已提示过的旧字段可能再提示一次。" in text
-    assert "不再比对 nbs_month 的历史版本" in capsys.readouterr().err
-    (manifest,) = tmp_path.glob("reports/china_macro/*/*.json")
-    (event,) = json.loads(manifest.read_text(encoding="utf-8"))["events"]
-    assert event["edition"] == 2 and "same" not in event
+    for shown in (preview, text):
+        assert "居民消费价格当月同比有历史版本读不出，这次没有复核。" in shown
+        assert (f"{name}有历史版本读不出，这次分不清补录和修订" in shown) == (not scope)
+        assert (f"历史补录或修订：{name} 1 期" in shown) == (not scope)
+    assert ("不再区分 nbs_month 的补录和修订" in capsys.readouterr().err) == (not scope)
+    assert run(tmp_path, "backtest")["forecasts"][0]["status"] == "unreadable"
+    manifests = tmp_path.glob("reports/china_macro/*/*.json")
+    events = [json.loads(p.read_text(encoding="utf-8"))["events"] for p in manifests]
+    assert sorted(e["edition"] for (e,) in events) == [1, 2]
 
 
 def test_back_to_extends_a_forced_window_once(tmp_path, monkeypatch):

@@ -62,6 +62,8 @@ def backtest(when: datetime, root: Path) -> list[dict]:
     A metric is scored only against the feed that defined it, including a field or feed since
     retired and the predecessors of a renamed feed. When several unrelated feeds defined the same
     name, the one whose basis period was visible at issue decides; otherwise it is unverifiable.
+    Without one of its older editions a feed has no first value to go by. Its forecasts are then
+    `unreadable`, and the others are scored all the same.
     """
     forecasts = pit.china_forecasts(when, root=root, ledger=ledger_dir(root))
     if not forecasts:
@@ -109,11 +111,15 @@ def backtest(when: datetime, root: Path) -> list[dict]:
 
     for row in forecasts:
         metric, target = row["metric"], row["target"]
-        feeds = source(row)
+        try:
+            feeds = source(row)
+            history = [v for v in versions(feeds or []) if metric in v["values"]]
+        except OSError:
+            row["status"] = "unreadable"
+            continue
         if feeds is None:
             row["status"] = "unverifiable"
             continue
-        history = [v for v in versions(feeds) if metric in v["values"]]
         latest = max((v["period"] for v in history), default="")
         row["status"] = "unverifiable" if latest >= target else "pending"
         outcomes = [v for v in history if v["period"] == target]
