@@ -190,3 +190,84 @@ def test_only_january_accepts_monthly_flows_as_ytd() -> None:
     }
     assert pbc._values(page, date(2026, 2, 28)) == {"m2": 100, "hh_deposits_ytd": 0.018}
     assert pbc._values(page, date(2026, 11, 30)) == {"m2": 100}
+
+
+def _credit_table() -> str:
+    def row(*columns):
+        return "<tr>" + "".join(f"<td>{v}</td>" for v in columns) + "</tr>"
+
+    rows = [
+        row("金融机构人民币信贷收支表"),
+        row("单位：亿元"),
+        row("项目 Item", *(f"2026.{m:02d}" for m in range(1, 13))),
+    ]
+    for label, value in (
+        ("1.住户存款", 50.01),
+        ("（1）活期存款", 20),
+        ("（2）定期及其他存款", 30),
+        ("1.住户贷款", 21),
+        ("（1）短期贷款", 7),
+        ("消费贷款", 3),
+        ("经营贷款", 4),
+        ("（2）中长期贷款", 14),
+        ("消费贷款", 8),
+        ("经营贷款", 6),
+        ("2.企（事）业单位贷款", 100),
+        ("（1）短期贷款", 50),
+    ):
+        rows.append(row(label, 2 * int(value), *([""] * 8), value, "", ""))
+    return "<table>" + "".join(rows) + "</table>"
+
+
+def test_household_directory_scopes_year_table_and_month() -> None:
+    from unittest.mock import Mock, call
+
+    tree = """
+        <a href='/diaochatongjisi/116219/116319/y/index.html'>2026年统计数据</a>
+        <a href='/diaochatongjisi/116219/116319/y/a/index.html'>金融机构信贷收支统计</a>
+        <a href='/diaochatongjisi/116219/116319/old/index.html'>2025年统计数据</a>
+        <a href='/diaochatongjisi/116219/116319/old/a/index.html'>金融机构信贷收支统计</a>
+    """
+    path = "/diaochatongjisi/attachDir/2026/11/20261114150300321.htm"
+    index = f"""
+        <tr><td>存款类金融机构人民币信贷收支表</td></tr>
+        <tr><td>金融机构人民币信贷收支表<br>RMB</td><td><a href="{path}">htm</a></td></tr>
+    """
+    get = Mock(side_effect=[tree, index, _credit_table()])
+    (record,) = pbc.fetch("pbc_household", date(2026, 10, 31), date(2026, 12, 31), get)
+    assert get.call_args_list == [
+        call(pbc._CREDIT_INDEX),
+        call(urljoin(pbc._CREDIT_INDEX, "y/a/index.html")),
+        call(urljoin(pbc._CREDIT_INDEX, path), encoding="gb18030"),
+    ]
+    assert record["period"] == "2026-10" and record["published"] == "2026-11-14"
+    assert record["values"] == {
+        "hh_deposits": 50.01,
+        "hh_demand": 20,
+        "hh_time_other": 30,
+        "hh_loans": 21,
+        "hh_short": 7,
+        "hh_short_consumer": 3,
+        "hh_short_operating": 4,
+        "hh_ml": 14,
+        "hh_ml_consumer": 8,
+        "hh_ml_operating": 6,
+    }
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("亿元", "万元"),
+        ("2026.10", "2026.1"),
+        ("（2）定期及其他存款", "定期存款"),
+        (">50.01<", ">50.02<"),
+        (">14<", ">15<"),
+        (">8<", ">7<"),
+        (">3<", "><"),
+        ("消费贷款", "经营贷款"),
+    ],
+)
+def test_household_rejects_bad_labels_units_and_totals(old, new) -> None:
+    with pytest.raises(ValueError):
+        pbc._credit_table(_credit_table().replace(old, new), 2026)

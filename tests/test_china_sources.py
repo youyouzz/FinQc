@@ -52,7 +52,7 @@ def test_select_by_module() -> None:
     assert set(china.select("forex")) == {"safe_fx", "safe_reserves", "safe_flows"}
     assert set(china.select("trade,tax")) == {"customs_trade", "mof_fiscal"}
     # a whole bulletin is selected when any of its fields is in the module
-    assert set(china.select("debt")) == {"mof_debt", "pbc_money"}
+    assert set(china.select("debt")) == {"mof_debt", "pbc_money", "pbc_household"}
     with pytest.raises(ValueError, match="未知模块"):
         china.select("forex,bogus")
 

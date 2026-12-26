@@ -9,6 +9,7 @@ import re
 from calendar import monthrange
 from collections.abc import Callable, Iterator
 from datetime import date
+from html import unescape
 from html.parser import HTMLParser
 from typing import Any
 from unicodedata import normalize
@@ -66,7 +67,24 @@ FEEDS: dict[str, dict[str, Any]] = {
             "interbank_rate": ("同业拆借月加权平均利率", "%", "money"),
             "repo_rate": ("质押式回购月加权平均利率", "%", "money"),
         },
-    }
+    },
+    "pbc_household": {
+        "lag": 8,
+        "freq": "M",
+        "history": 13,
+        "fields": {
+            "hh_deposits": ("住户存款余额", "亿元", "money"),
+            "hh_demand": ("住户活期存款余额", "亿元", "money"),
+            "hh_time_other": ("住户定期及其他存款余额", "亿元", "money"),
+            "hh_loans": ("住户贷款余额", "亿元", "debt"),
+            "hh_short": ("住户短期贷款余额", "亿元", "debt"),
+            "hh_short_consumer": ("住户短期消费贷款余额", "亿元", "debt"),
+            "hh_short_operating": ("住户短期经营贷款余额", "亿元", "debt"),
+            "hh_ml": ("住户中长期贷款余额", "亿元", "debt"),
+            "hh_ml_consumer": ("住户中长期消费贷款余额", "亿元", "debt"),
+            "hh_ml_operating": ("住户中长期经营贷款余额", "亿元", "debt"),
+        },
+    },
 }
 
 _MONTHS = {"一季度": 3, "第一季度": 3, "上半年": 6, "前三季度": 9, "全年": 12, "": 12}
@@ -236,10 +254,144 @@ def _values(page: _Page, when: date) -> dict[str, float]:
     return values
 
 
+_CREDIT_INDEX = "https://www.pbc.gov.cn/diaochatongjisi/116219/116319/index.html"
+_CREDIT_TITLE = "金融机构人民币信贷收支表"
+
+
+def _plain(fragment: str) -> str:
+    return "".join(unescape(re.sub(r"<[^>]+>", "", fragment)).split())
+
+
+def _credit_table(html: str, year: int) -> dict[date, dict[str, float]]:
+    rows = [
+        [_plain(c) for c in re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S | re.I)]
+        for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", html, re.S | re.I)
+    ]
+    rows = [r for r in rows if r and any(r)]
+    if not any(r[0] == _CREDIT_TITLE for r in rows) or not any(
+        "单位：亿元" in r for r in rows
+    ):
+        raise ValueError("央行信贷收支表名称或单位不符")
+    header = next((r for r in rows if r[0].startswith("项目")), [])
+    if header[1:13] != [f"{year}.{m:02}" for m in range(1, 13)]:
+        raise ValueError("央行信贷收支表月份不符")
+
+    def block(fields):
+        labels = list(fields.values())
+        starts = [i for i, row in enumerate(rows) if row[0].startswith(labels[0])]
+        if len(starts) != 1:
+            raise ValueError(f"央行信贷收支表缺少或重复列示{labels[0]}")
+        part = rows[starts[0] : starts[0] + len(labels)]
+        if len(part) != len(labels) or any(
+            not r[0].startswith(label) or len(r) < 13 for r, label in zip(part, labels)
+        ):
+            raise ValueError(f"央行信贷收支表{labels[0]}分项不符")
+        return dict(zip(fields, part, strict=True))
+
+    # Consumption and operating loans repeat under both maturities.
+    fields = block(
+        {
+            "hh_deposits": "1.住户存款",
+            "hh_demand": "（1）活期存款",
+            "hh_time_other": "（2）定期及其他存款",
+        }
+    ) | block(
+        {
+            "hh_loans": "1.住户贷款",
+            "hh_short": "（1）短期贷款",
+            "hh_short_consumer": "消费贷款",
+            "hh_short_operating": "经营贷款",
+            "hh_ml": "（2）中长期贷款",
+            "hh_ml_consumer": "消费贷款",
+            "hh_ml_operating": "经营贷款",
+        }
+    )
+    result = {}
+    for month in range(1, 13):
+        cells = {key: row[month] for key, row in fields.items()}
+        if not any(cells.values()):
+            continue
+        if any(not re.fullmatch(_NUMBER, c) for c in cells.values()):
+            raise ValueError("央行住户存贷款金额缺失或格式异常")
+        amounts = {key: float(c) for key, c in cells.items()}
+        for total, a, b in (
+            ("hh_deposits", "hh_demand", "hh_time_other"),
+            ("hh_loans", "hh_short", "hh_ml"),
+            ("hh_short", "hh_short_consumer", "hh_short_operating"),
+            ("hh_ml", "hh_ml_consumer", "hh_ml_operating"),
+        ):
+            # Each amount is rounded to the nearest 0.01 hundred million yuan.
+            if abs(amounts[total] - amounts[a] - amounts[b]) >= 0.015:
+                raise ValueError("央行住户存贷款分项与合计不符")
+        day = date(year, month, monthrange(year, month)[1])
+        result[day] = amounts
+    if not result:
+        raise ValueError("央行住户存贷款无有效月份")
+    return result
+
+
+def _household(
+    start: date, end: date, get: Callable[..., Any]
+) -> Iterator[dict[str, Any]]:
+    # The navigation tree links to each year's directory, including older numeric paths.
+    links = re.findall(
+        r"""href=['"](/diaochatongjisi/116219/116319/[\w/]+/index\.html)['"][^>]*>\s*([^<]+?)\s*</a>""",
+        get(_CREDIT_INDEX),
+    )
+    years = {
+        int(label[:4]): path
+        for path, label in links
+        if re.fullmatch(r"\d{4}年统计数据", label)
+    }
+    if not years:
+        raise ValueError("未识别央行统计数据年度目录")
+    for year in range(end.year, start.year - 1, -1):
+        if year > max(years):
+            continue
+        base = years[year].removesuffix("index.html")
+        paths = {
+            path
+            for path, label in links
+            if path.startswith(base) and label == "金融机构信贷收支统计"
+        }
+        if len(paths) != 1:
+            raise ValueError(f"未识别央行{year}年金融机构信贷收支统计目录")
+        index = get(urljoin(_CREDIT_INDEX, paths.pop()))
+        tables = [
+            row
+            for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", index, re.I | re.S)
+            if _plain(row).startswith(_CREDIT_TITLE)
+        ]
+        if len(tables) != 1:
+            raise ValueError("未识别唯一的金融机构人民币信贷收支表")
+        link = re.search(
+            r"""href=['"](/diaochatongjisi/attachDir/\d{4}/\d{2}/(\d{8})\d+\.htm)['"]""",
+            tables[0],
+        )
+        if not link:
+            raise ValueError("央行信贷收支表缺少带日期的 HTM 链接")
+        url = urljoin(_CREDIT_INDEX, link[1])
+        published = date.fromisoformat(link[2])
+        data = _credit_table(get(url, encoding="gb18030"), year)
+        if max(data) > published:
+            raise ValueError("央行信贷收支表版本日期早于观测期末")
+        for day, values in data.items():
+            if start <= day <= end:
+                yield {
+                    "period": day.strftime("%Y-%m"),
+                    "published": published.isoformat(),
+                    "url": url,
+                    "values": values,
+                }
+
+
 def fetch(
     feed_id: str, start: date, end: date, get: Callable[..., Any]
 ) -> Iterator[dict[str, Any]]:
     """Filter by observation month-end, not the publication day in the following month."""
+    if feed_id == "pbc_household":
+        yield from _household(start, end, get)
+        return
     url: str | None = INDEX
     seen = set()
     while url:
