@@ -7,6 +7,7 @@
 ```bash
 .venv/bin/python -m finqc.research.china_macro status
 .venv/bin/python -m finqc.research.china_macro analysis --preview --module population
+.venv/bin/python -m finqc.research.china_macro analysis --preview --module industry
 .venv/bin/python -m finqc.research.china_macro analysis --preview --as-of 2026-12-23
 .venv/bin/python -m finqc.research.china_macro backtest
 ```
@@ -39,7 +40,9 @@
 
 ## 刷新与复核
 
-[日常增量](../jobs/daily.sh)和[长期研究](../jobs/long_term.sh)的 `--sync`、`--refresh` 都检查全部十组公报，含人民币中间价和人口年报。每组按各自的发布时间、缺口及失败冷却决定是否发请求。一次完整同步由研究面板统一执行公报更新，避免重复抓取。单独执行日常增量时，结果在 `data/runs/daily/logs/china-macro-*.json`。这些更新均不发布中国公报预测。日常增量的 `--skip-download` 和长期研究的离线、预览模式不抓公报。
+[日常增量](../jobs/daily.sh)和[长期研究](../jobs/long_term.sh)的 `--sync`、`--refresh` 都检查全部公报，含人民币中间价、人口年报和工业企业四组公报。每组按各自的发布时间、缺口及失败冷却决定是否发请求。一次完整同步由研究面板统一执行公报更新，避免重复抓取。单独执行日常增量时，结果在 `data/runs/daily/logs/china-macro-*.json`。这些更新均不发布中国公报预测。日常增量的 `--skip-download` 和长期研究的离线、预览模式不抓公报。
+
+单独补工业企业用 `update --module industry`。工业生产、企业利润、产能利用率和制造业调查共用国家统计局数据发布目录。首次检查近 13 个月及 5 个季度，约需 45 至 50 次请求。制造业调查一页含 13 个月，回填期沿用该页发布日期。四组分开存版、按各自最新期展示，利润和产量缺单月时不由累计数倒推。
 
 新版报告按实际数据、字段、版本、模板与计算源码校验缓存。人口参数变动单独使人口章节失效。模型或参数改变仍须升版本。首份综合报告沿用旧库的上次报告基准，后续以最近一次综合报告为准。专题报告与历史复盘不推进这一基准。
 

@@ -25,7 +25,7 @@ description: 在 FinQc 更新、分析和离线复盘中国宏观公报，覆盖
 | 核对既往点预测 | `backtest`，可加 `--as-of YYYY-MM-DD` |
 | 人口、地产或财政专题 | 例如 `analysis --preview --module population`、`run --module fiscal,tax,debt` 或 `update --module property` |
 
-`--module` 按整份公报选择，逗号两侧不留空格。支持 `forex,population,economy,prices,employment,property,income,money,debt,fiscal,tax,trade`。专项报告单列。复盘使用北京时间当日结束前已发布、且本地实际取得的版本，今天只到本次运行时刻。日期早于首次取得时，明确无当时快照。
+`--module` 按整份公报选择，逗号两侧不留空格。支持 `forex,population,economy,prices,employment,property,income,money,debt,fiscal,tax,trade,industry`。`industry` 合看工业生产、企业利润、产能利用率和制造业调查。专项报告单列。复盘使用北京时间当日结束前已发布、且本地实际取得的版本，今天只到本次运行时刻。日期早于首次取得时，明确无当时快照。
 
 当期报告按真实生成时间记录新增或变化的点预测，离线时也只使用届时可见的公报。先 `update` 再 `analysis` 只在第二步记录预测。用 `forecasts_added` 核对新增条数。预览、指定历史日期、单独更新、换汇测算和定时数据刷新均不写入中国宏观预测。
 
