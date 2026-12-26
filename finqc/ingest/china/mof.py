@@ -43,6 +43,14 @@ SPENDING_ITEMS = {
     "agriculture": "农林水支出",
     "transport": "交通运输支出",
 }
+#: The rest of the spending passage of a release: the totals and the items not kept.
+_OTHER_SPENDING = (
+    "全国一般公共预算支出",
+    "中央一般公共预算本级支出",
+    "地方一般公共预算支出",
+    "文化旅游体育与传媒支出",
+    "债务付息支出",
+)
 #: Spending whose announced growth is kept too, for restated bases.
 _TOTALS_YOY = ("fiscal_spending", "fund_spending", "local_fund_spending")
 SPENDING_YOY = (*_TOTALS_YOY, *SPENDING_ITEMS)
@@ -167,14 +175,16 @@ def _fiscal(
                 values[key + "_yoy"] = rate
             elif comparison.visible(text, match):
                 gaps.append(key + "_yoy")
-    # Limit spending functions to the general budget, before the fund budget.
-    general = text.partition("全国一般公共预算支出")
-    general = (general[1] + general[2]).partition("全国政府性基金预算")[0]
+    # Limit spending functions to the general budget, before the fund budget. The sentence opens
+    # with the span of the release or with the total. Any other word stays, and nothing is read.
+    general = re.search("[^。]*全国一般公共预算支出.*?(?=全国政府性基金预算|$)", text)
+    general = re.sub(f"^(?:{'|'.join(spans)})，", "", general[0] if general else "")
     items = {
         key: (name.removesuffix("支出"), f"{name}(?P<amount>{comparison.NUMBER})亿元")
         for key, name in SPENDING_ITEMS.items()
     }
-    for key, match in comparison.read(general, items, comparison.GROWTH).items():
+    others = f"(?:{'|'.join(_OTHER_SPENDING)}){comparison.NUMBER}亿元"
+    for key, match in comparison.read(general, items, others, comparison.GROWTH).items():
         if isinstance(match, str):
             gaps += [key, key + "_yoy"] if match == comparison.UNREAD else [key]
             continue

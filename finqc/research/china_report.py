@@ -24,7 +24,7 @@ import re
 from datetime import date
 
 from finqc.ingest.china import mof, nbs_industry
-from finqc.ingest.china.comparison import MISMATCH, UNREAD, UNREAD_ITEM, gap
+from finqc.ingest.china.comparison import MISMATCH, UNCHECKED, UNREAD, UNREAD_ITEM, gap
 from finqc.models import china_macro, cohort_factors, demography
 from finqc.models.china_macro import baselines, forward, fx_stats, growth
 
@@ -67,7 +67,7 @@ LIMITS = (
     "表中“变动”标“公布”的取公报同比，其余按两期原公布值计算，不含基期修订。"
     "货币与信用的年内累计增减可正可负，变动列差额，不算百分比。"
     "标“自算”的没有取得公布值，由两期已舍入的数算出，末位可能差 1。"
-    f"标“{UNREAD}”“{UNREAD_ITEM}”或“{MISMATCH}”的留空，不用自算值代替。"
+    f"标“{UNREAD}”“{UNREAD_ITEM}”“{MISMATCH}”或“{UNCHECKED}”的留空，不用自算值代替。"
     "月度是自然月，累计从年初起算。金额同比按原值重算时可能受修订、舍入及口径调整影响。"
     "未取得的值不填零。汇率变化取基准日或之前最近报价，超过十天不使用。"
 )

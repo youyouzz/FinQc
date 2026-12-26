@@ -123,6 +123,13 @@ _FLOWS = {
     "gov_bond_net": ("政府债券", "政府债券" + _NET),
     "equity": ("企业境内股票", "非金融企业境内股票融资为?(?P<sign>[-−+]?)"),
 }
+#: The rest of the list.
+_OTHER_FLOWS = (
+    "对实体经济发放的外币贷款折合人民币",
+    "委托贷款",
+    "信托贷款",
+    "未贴现的银行承兑汇票",
+)
 _DEPOSITS = {"hh_deposits_ytd": "住户存款", "nonbank_deposits_ytd": "非银行业金融机构存款"}
 #: Loans by borrower, the total first, then the kinds listed below it.
 _DEPARTMENTS = {
@@ -138,6 +145,13 @@ _DEPARTMENTS = {
         "bills_ytd": "票据融资",
     },
 }
+#: Every name in these lists. Another one may say that the amounts are of another period.
+_LISTED = frozenset(
+    {"非金融企业存款", "财政性存款", *_DEPOSITS.values()}.union(
+        *(names.values() for names in _DEPARTMENTS.values())
+    )
+)
+_BORROWERS = "|".join(map(re.escape, (*_DEPARTMENTS, "非银行业金融机构贷款")))
 
 
 def _report(title: str) -> date | None:
@@ -204,12 +218,12 @@ def _amount(match: re.Match) -> float:
 
 def _parts(sentence: str, names: dict[str, str]) -> tuple[dict[str, float], list[str]]:
     """The changes in a list such as 短期贷款减少1亿元,中长期贷款增加2亿元, and the keys in it
-    that were not taken. One part in another form leaves the whole list unread: its amount may
-    speak of the names around it."""
+    that were not taken. One part in another form or of another name leaves the whole list unread:
+    it may speak of the names around it."""
     parts = [p for p in sentence.split(",") if p not in ("", "其中")]
     found = [re.fullmatch(f"(?P<name>[^、和及与\\d]+?){_RISE}{_AMOUNT}", p) for p in parts]
     read = {m["name"]: _amount(m) for m in found if m}
-    if len(read) < len(parts):
+    if len(read) < len(parts) or not read.keys() <= _LISTED:
         return {}, [key for key, name in names.items() if name in sentence]
     return {key: read[name] for key, name in names.items() if name in read}, [
         key for key, name in names.items() if name not in read and name in sentence
@@ -243,7 +257,8 @@ def _flows(
             key: (words, (total if key == "tsf_flow" else "") + name + _AMOUNT)
             for key, (words, name) in _FLOWS.items()
         }
-        for key, match in comparison.read(flow[0], items, comparison.DIFFERENCE).items():
+        others = f"(?:{'|'.join(_OTHER_FLOWS)}){_RISE}{_AMOUNT}"
+        for key, match in comparison.read(flow[0], items, others, comparison.DIFFERENCE).items():
             # Of an amount that is itself a decrease, 多 alone can mean a larger fall.
             if not isinstance(match, str) and match["sign"] == "减少" and match["verb"] in ("多", "少"):
                 match = comparison.UNREAD
@@ -269,12 +284,14 @@ def _flows(
     change = r"(?:增加|减少)[\d.]+万?亿元。"
     lists: list[tuple[str, dict[str, str]]] = []
     if loans := re.search(span + "人民币贷款" + change + r"分部门看,(住户贷款[^。]+)", text):
+        known = True
         for sentence in loans[1].split(";"):
+            known &= re.match(f"(?:{_BORROWERS}){_RISE}", sentence) is not None
             named = [d for d in _DEPARTMENTS if d in sentence]
             for department in named:
                 names = _DEPARTMENTS[department]
-                if len(named) > 1 or not sentence.startswith(department):
-                    gaps += names  # no telling whose maturities these are
+                if not known or len(named) > 1 or not sentence.startswith(department):
+                    gaps += names  # no telling whose maturities these are, or of which period
                     continue
                 own, _, terms = sentence.partition(",")
                 key = next(iter(names))

@@ -3,9 +3,9 @@
 One rule for the central bank and the finance ministry: the right figure or none.
 
 `read` takes the items that have an amount and a comparison of their own. The whole clause must
-be the name, one amount and one comparison. A second name, a second amount, a bracket or any
-other word leaves both figures unread. `growth` serves balances and totals whose amount is read
-elsewhere.
+be a lead-in the releases use, the name, one amount and one comparison. A second name, a second
+amount, a bracket or any other word leaves both figures unread, here and in every clause after
+it. `growth` serves balances and totals whose amount is read elsewhere.
 
 A report may work out a change itself only when the release prints none. So an amount without a
 comparison is taken only if no comparison is left over anywhere in the passage. What counts as
@@ -22,6 +22,7 @@ from unicodedata import normalize
 UNREAD = "原文有同比，未能识别"
 UNREAD_ITEM = "原文有此项，句式不同，未能识别"
 MISMATCH = "公布值与库内上年值不符，未采用，请核对原文"
+UNCHECKED = "原文未印同比，无法核对，未采用"
 
 #: Percentage points by which an announced growth may miss the one worked out from the two
 #: stored amounts. To be changed here, and nowhere else, if it turns out to refuse right figures.
@@ -45,9 +46,9 @@ DIFFERENCE = (
     f"(?P<since>{_SINCE})(?:(?P<verb>[多少][增减]?)(?P<by>{NUMBER})(?P<wan>万?)亿元"
     "|持平|零增长)"
 )
-_LEAD = r"(?:其中,|\d+\.|分中央和地方看,)*"
-#: A span of time. The one in the first clause is the release's own, and items have none.
-_SPAN = re.compile(r"月|季|半年|全年|年内|以来|累计|截至|\d年")
+#: All that stands before a name in the ten releases on file, six of the bank's and four of the
+#: ministry's. Anything else may say that the figures are of another period.
+_LEAD = r"(?:其中[,:]|\d+\.|分中央和地方看,|主要支出科目情况如下:)*"
 _WAY = "(?:增长|下降|增加|减少|[多少][增减]?)"
 #: Any sign of a comparison, once those with another period are taken out. A flow such as
 #: 贷款增加2亿元 is an amount.
@@ -59,11 +60,6 @@ _OTHER = re.compile(
     "(?:环比|[比较与和](?:上[月季]末?|年初|(?:上年|去年)[末底]))"
     f"(?:持平|零增长|{_WAY}(?:{NUMBER}(?:%|倍|个百分点|万?亿元))?)"
     f"|(?:增加|减少){NUMBER}万?亿元"
-)
-#: One item with one amount and at most one comparison. What it compares is its own.
-_PLAIN = re.compile(
-    rf"{_LEAD}(?:\d{{4}}年)?(?:\d+月份?)?(?:(?!{_SIGN})[^\d,])+(?:增加|减少)?[-−+]?{NUMBER}万?亿元"
-    f"(?:,?{_SINCE}(?:{_WAY}{NUMBER}(?:%|倍|万?亿元)|持平|零增长))?"
 )
 
 
@@ -77,29 +73,40 @@ def _odd(clause: str) -> bool:
 
 
 def read(
-    passage: str, items: Mapping[str, tuple[str, str]], change: str
+    passage: str, items: Mapping[str, tuple[str, str]], others: str, change: str
 ) -> dict[str, re.Match | str]:
     """Each named item's own clause, or the reason why it was not taken.
 
     `items` maps a key to the words that betray the item anywhere, and to the pattern of its
-    name and amount. An item the passage does not name is left out.
+    name and amount. `others` is the pattern of the items the release lists among them. An item
+    the passage does not name is left out.
 
-    The passage opens with its total and the span of the release. A span named after that holds
-    for all that follows, so none of it is taken, not even when it is the same one again."""
-    clauses = [c for c in re.split("[;。:]", normalize("NFKC", passage)) if c]
-    left = any(_odd(c) for c in clauses if not _PLAIN.fullmatch(c))
-    dated = next((i for i, c in enumerate(clauses) if i and _SPAN.search(c)), len(clauses))
+    The passage opens with its total and the span of the release. It is read for as long as
+    every clause is one of these items in its full form. The first other clause ends that, for
+    what it says may hold for all that follows: 上期数据如下, or a span of time."""
+    clauses = [c for c in re.split("[;。]", normalize("NFKC", passage)) if c]
+    forms = {key: own for key, (_, own) in items.items()} | {"": others}
+    matches = [
+        {
+            key: match
+            for key, form in forms.items()
+            if (match := re.fullmatch(f"{_LEAD}{form}(?:,?{change})?", clause))
+        }
+        for clause in clauses
+    ]
+    end = next((i for i, match in enumerate(matches) if not match), len(clauses))
+    left = any(_odd(c) for c, match in zip(clauses, matches, strict=True) if not match)
     found: dict[str, re.Match | str] = {}
-    for key, (words, own) in items.items():
-        named = [c for c in clauses if words in c]
+    for key, (words, _) in items.items():
+        named = [i for i, clause in enumerate(clauses) if words in clause]
         if not named:
             continue
-        match = re.fullmatch(f"{_LEAD}{own}(?:,?{change})?", named[0])
-        plain = match and len(named) == 1 and clauses.index(named[0]) < dated
-        if match and plain and (match["since"] or not left):
+        match = matches[named[0]].get(key)
+        if match and len(named) == 1 and named[0] < end and (match["since"] or not left):
             found[key] = match
         else:
-            found[key] = UNREAD if left or any(map(_odd, named)) else UNREAD_ITEM
+            odd = left or any(_odd(clauses[i]) for i in named)
+            found[key] = UNREAD if odd else UNREAD_ITEM
     return found
 
 
@@ -159,9 +166,11 @@ def visible(text: str, item: re.Match) -> bool:
 
 
 def gap(row: Mapping, *fields: str | None) -> str | None:
-    """Why a stored release lacks one of these fields, None when it simply has no such figure."""
-    if not set(row.get("mismatch", ())).isdisjoint(fields):
-        return MISMATCH
+    """Why a stored release lacks one of these fields, None when it simply has no such figure.
+
+    Ask with an amount and its change: an amount refused by itself had none beside it."""
+    if refused := set(row.get("mismatch", ())).intersection(fields):
+        return MISMATCH if any("_yoy" in f for f in refused) else UNCHECKED
     unread = set(row.get("unread", ())).intersection(fields)
     return (UNREAD if any("_yoy" in f for f in unread) else UNREAD_ITEM) if unread else None
 
@@ -205,7 +214,8 @@ def _computed(spec: Mapping, change: str, now: float, old: float) -> float | Non
 def mismatched(
     spec: Mapping, row: Mapping, prior: Mapping, digits: Mapping[str, float]
 ) -> dict[str, float]:
-    """The figures of a release whose announced change does not lead back to last year's amount.
+    """The figures of a release whose announced change does not lead back to last year's amount,
+    and the amounts it prints without any change to check them by.
 
     `spec["announced"]` maps a change to its amount. Which of the two is wrong cannot be told,
     or whether last year's was restated, so both are given up. A difference may be off by the
@@ -218,7 +228,12 @@ def mismatched(
     bad: dict[str, float] = {}
     values, before = row["values"], prior.get("values", {})
     for change, level in spec.get("announced", {}).items():
-        if change not in values or level not in values or level not in before:
+        if level not in values or level not in before:
+            continue
+        if change not in values:
+            # A release stored before `printed` was kept may have had one that was not read then.
+            if level in row.get("printed", {}):
+                bad[level] = values[level]
             continue
         now, old, told = values[level], before[level], values[change]
         own = _computed(spec, change, now, old)
@@ -237,11 +252,12 @@ def mismatched(
 
 
 def sides(spec: Mapping, change: str, row: Mapping, prior: Mapping) -> str:
-    """The two figures that did not agree: the announced change and the one worked out."""
+    """The figures that did not agree: the announced change, if any, and the one worked out."""
     level = spec["announced"][change]
-    now, told = (row["mismatch"][f] for f in (level, change))
+    now, told = (row["mismatch"].get(f) for f in (level, change))
     unit, scale = spec["fields"][change][1], spec["fields"][level][1]
-    text = f"公布 {told:+,.10g}{unit}，本期 {now:,.10g}{scale}"
+    text = "" if told is None else f"公布 {told:+,.10g}{unit}，"
+    text += f"本期 {now:,.10g}{scale}"
     old = prior.get("values", {}).get(level)
     if old is None:
         return text + "，库内现无上年同期值"

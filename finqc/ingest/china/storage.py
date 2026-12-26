@@ -27,7 +27,7 @@ DEFAULT_ROOT = Path(__file__).resolve().parents[3] / "data"
 SOURCE = "cn_official"
 VERSION = "china_releases@1"
 #: Fields a release prints that were not taken: in words the parser does not know, or at odds
-#: with last year's stored amount, then with the figure refused.
+#: with last year's stored amount or without a change to check them by, then with the figure.
 GAPS = ("unread", "mismatch")
 #: And what one step in the last digit of a figure is worth, for that comparison with last year's.
 #: Text columns, there only when a row needs them.
@@ -356,7 +356,8 @@ def _changed(feed, spec, group, records, known, now):
 
 
 def _refuse_mismatches(spec, existing, updates) -> None:
-    """Drop the figures of a period that do not lead back to the amount stored a year before.
+    """Drop the figures of a period that do not lead back to the amount stored a year before,
+    and the amounts printed without the change that would tell.
 
     Over all periods, oldest first: a year that has just come in is the first check of the year
     after it, and a figure given up is no measure for the next."""
@@ -381,7 +382,7 @@ def _year_before(period: str) -> str:
 
 def untaken(spec, rows, periods=None) -> list[str]:
     """The printed figures that were left out, with their periods and the reason, for the reader
-    to look up. Those at odds with last year's follow one by one, with both sides of it.
+    to look up. Those that last year's amount did not confirm follow one by one, with both sides.
 
     `rows` are all stored releases of a feed, `periods` the ones asked about."""
     found: dict[tuple[str, str], list[str]] = {}
@@ -398,10 +399,10 @@ def untaken(spec, rows, periods=None) -> list[str]:
             name = spec["fields"].get(field, (field,))[0]  # a retired field has only its id
             found.setdefault((name, why), []).append(period)
         for change, level in pairs.items():
-            if change in row.get("mismatch", ()):
+            if level in row.get("mismatch", ()):
+                why = comparison.gap(row, change, level)
                 both = comparison.sides(spec, change, row, rows.get(_year_before(period), {}))
-                name = spec["fields"][level][0]
-                odd.append(f"{name} {period}：{comparison.MISMATCH}（{both}）")
+                odd.append(f"{spec['fields'][level][0]} {period}：{why}（{both}）")
     return [f"{name} {'、'.join(seen)}：{why}" for (name, why), seen in found.items()] + odd
 
 

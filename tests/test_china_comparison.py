@@ -113,7 +113,7 @@ def test_the_next_items_credit_change_is_never_taken(key, joint) -> None:
     after = "对实体经济发放的外币贷款折合人民币增加2589亿元，"
     for since, (words, _) in product(SINCE, _amounts()):
         cells, watch = _shown(key, f"{FLOWS[key]}2.5万亿元{joint}{after}{since}{words}")
-        apart = joint in ("；", "。")
+        apart = joint in ("；", "。") and _announced(words, 0) != GAP
         assert cells == (("2.5", "+1.00 万亿元（自算）") if apart else GAP), (since, words)
         assert watch in ("", "缺公布的同比增减" if apart else UNREAD), (since, words)
 
@@ -168,11 +168,12 @@ def test_spending_growth_is_the_printed_one_or_missing(key, joint) -> None:
 @pytest.mark.parametrize("joint", JOINTS)
 @pytest.mark.parametrize("key", mof.SPENDING_ITEMS)
 def test_the_next_items_growth_is_never_taken(key, joint) -> None:
-    name, apart = mof.SPENDING_ITEMS[key], joint in ("；", "。")
+    name, other = mof.SPENDING_ITEMS[key], "文化旅游体育与传媒支出"
     for since, (words, right) in product(SINCE, _rates()):
-        cells = _spending(key, f"{name}10亿元{joint}其他支出9亿元，{since}{words}")
+        apart = joint in ("；", "。") and right != GAP
+        cells = _spending(key, f"{name}10亿元{joint}{other}9亿元，{since}{words}")
         assert cells == (("10", "+25.00%（自算）") if apart else GAP), (since, words)
-        cells = _spending(key, f"其他支出9亿元{joint}{name}10亿元，{since}{words}")
+        cells = _spending(key, f"{other}9亿元{joint}{name}10亿元，{since}{words}")
         assert cells == (right if apart else GAP), (since, words)
 
 
@@ -278,6 +279,43 @@ def test_an_item_with_a_span_of_its_own_is_a_gap(span) -> None:
     assert unread[0] == "gov_bond_net_ytd"
 
 
+#: What may stand before an item without a word on its period, and what is not known to.
+KNOWN = ("", "其中，", "其中：", "3.")
+UNKNOWN = (
+    "上期：", "上期数据如下：", "本期：", "上年同期：", "前三季度：", "1至9月份：", "上期", "其中，上期：",
+    "以下为上期数据；", "以下为上期数据。", "上期情况如下。其中，", "上期其他项目9亿元；", "其他项目9亿元。",
+)
+
+
+@pytest.mark.parametrize("lead", [*KNOWN, *UNKNOWN])
+def test_an_item_is_read_after_the_words_of_the_releases_only(lead) -> None:
+    for told in (False, True):
+        phrase = f"{lead}教育支出10亿元" + told * "，同比下降8.6%"
+        values, unread = _budget(phrase + "。3.科学技术支出5亿元，同比增长2%")
+        if lead in KNOWN:
+            assert values["education"] == 10 and values["science"] == 5 and not unread
+        else:
+            # Nor what comes after it, for the words may speak of the whole list.
+            assert not {"education", "education_yoy", "science", "science_yoy"} & values.keys()
+            assert {"education", "science"} <= {*unread}
+        phrase = f"{lead}企业债券净融资2万亿元" + told * "，同比多100亿元"
+        values, unread = _money("", phrase + "；政府债券净融资3万亿元，同比多200亿元")
+        read = {"corp_bond_net_ytd", "gov_bond_net_ytd"}
+        assert read & values.keys() == (read if lead in KNOWN else set()), phrase
+        assert read & {*unread} == (set() if lead in KNOWN else read), phrase
+
+
+def test_spending_items_belong_to_the_span_of_their_total() -> None:
+    text = (
+        "1-11月，全国一般公共预算收入90亿元，税收收入80亿元。（二）支出情况。{}全国一般公共预算支出150亿元。"
+        "主要支出科目情况如下：1.教育支出10亿元，同比增长1.5%。"
+    )
+    for span, read in (("1-11月，", True), ("", True), ("1-10月，", False), ("上期：", False)):
+        unread: list[str] = []
+        values = mof._fiscal(text.format(span), DAY, unread)
+        assert ("education" in values) == read and ("education" in unread) != read, span
+
+
 def test_an_item_in_another_form_says_so_without_a_comparison() -> None:
     values, unread = _money("", "政府债券净融资约2.5万亿元")
     assert unread == ["gov_bond_net_ytd"] and "gov_bond_net_ytd" not in values
@@ -368,7 +406,10 @@ SECTORS = {
         ("减少1658亿元；", "减少1658亿元，", {k for k in SECTORS if "deposits" not in k}),
         ("短期贷款增加4.6万亿元，中长", "短期和中长", {"corp_ml_ytd", "bills_ytd"}),
         ("财政性存款", "单位存款及财政性存款", {"hh_deposits_ytd", "nonbank_deposits_ytd"}),
-        ("中长期贷款减少1658", "前三季度中长期贷款减少1658", {"hh_ml_ytd"}),
+        ("中长期贷款减少1658", "前三季度中长期贷款减少1658", {"hh_short_ytd", "hh_ml_ytd"}),
+        ("短期贷款减少1.64", "上期：短期贷款减少1.64", {"hh_short_ytd", "hh_ml_ytd"}),
+        ("财政性存款增加", "上期财政性存款增加", {"hh_deposits_ytd", "nonbank_deposits_ytd"}),
+        ("企(事)业单位贷款增加", "以下为上期；企(事)业单位贷款增加", {k for k in SECTORS if k[:4] in ("corp", "bill")}),
         ("中长期贷款减少1658", "前三季度，中长期贷款减少1658", {"hh_short_ytd", "hh_ml_ytd"}),
         ("非银行业金融机构存款增加", "1-9月非银行业金融机构存款增加", {"hh_deposits_ytd", "nonbank_deposits_ytd"}),
         ("住户存款增加10.13", "住户存款和单位存款增加10.13", {"hh_deposits_ytd", "nonbank_deposits_ytd"}),
@@ -455,7 +496,7 @@ def test_an_unread_item_is_no_reason_to_ask_again_every_week() -> None:
 def _bonds(phrase: str, period: str = "2026-11") -> dict:
     """企业债券净融资 as a stored release has it, with the digits it was printed with."""
     printed: dict[str, float] = {}
-    text = f"{period[:4]}年前十一个月社会融资规模增量累计为30万亿元。其中，企业债券净融资{phrase}。"
+    text = f"{period[:4]}年前十一个月社会融资规模增量累计为30万亿元，同比持平。其中，企业债券净融资{phrase}。"
     values = pbc._flows(text, date(int(period[:4]), 11, 30), [], printed)
     assert printed.keys() <= values.keys() and "corp_bond_net_ytd" in values
     return _row(values, [], period) | {"printed": printed}
@@ -499,7 +540,12 @@ def test_a_credit_difference_leads_back_to_last_years_amount(phrase, before, rig
     pair = {"corp_bond_net_ytd", "corp_bond_net_yoy_diff"}
     assert _refused("pbc_money", now, prior) == (set() if right else pair)
     assert not _refused("pbc_money", now, _row({}, [], "2025-11"))
-    assert not _refused("pbc_money", _bonds(phrase.partition("，")[0]), prior)
+    # Without its change there is nothing to check the amount by.
+    alone = _bonds(phrase.partition("，")[0])
+    assert _refused("pbc_money", alone, prior) == {"corp_bond_net_ytd"}
+    # That was not kept in older versions, so there it says nothing.
+    del alone["printed"]
+    assert not _refused("pbc_money", alone, prior)
 
 
 def test_an_amount_stored_without_its_digits_is_as_rough_as_the_roughest() -> None:
@@ -577,6 +623,43 @@ def test_a_figure_at_odds_with_the_store_is_a_gap_with_its_reason(tmp_path) -> N
     assert not _store(tmp_path, feed, later, before, right)["errors"]
     row = _stored(tmp_path, feed, later)["2026-11"]
     assert row["values"]["education"] == 8.12 and "mismatch" not in row
+
+
+def test_an_amount_without_a_comparison_needs_a_year_without_an_amount(tmp_path) -> None:
+    feed = "mof_fiscal"
+    alone = _release("")
+    assert not _store(tmp_path, feed, NOW, alone)["errors"]
+    assert _stored(tmp_path, feed, NOW)["2026-11"]["values"]["education"] == 10
+
+    # Last year's amount comes in, and the release has nothing that could be checked by it.
+    later = NOW.replace(hour=13)
+    before = _release("，同比增长2%", year=2025, amount="8")
+    result = _store(tmp_path, feed, later, before, alone)
+    told = (
+        f"教育支出（累计） 2026-11：{comparison.UNCHECKED}"
+        "（本期 10亿元，上年同期 8亿元，自算 +25.00%）"
+    )
+    assert "原文未印同比，无法核对" in told and result["errors"] == {feed: told}
+    rows = _stored(tmp_path, feed, later)
+    assert rows["2026-11"]["mismatch"] == {"education": 10}
+    assert "education" not in rows["2026-11"]["values"]
+    assert _cells(feed, "education", rows["2026-11"], rows["2025-11"]) == ("—", comparison.UNCHECKED)
+    status = cli.parse(["status", "--module", "fiscal", "--data-dir", str(tmp_path)])
+    assert cli.execute(status, later)["untaken"] == {feed: [told]}
+    # The same pages again: told again, stored once.
+    last = NOW.replace(hour=14)
+    assert _store(tmp_path, feed, last, before, alone)["errors"] == {feed: told}
+    assert _stored(tmp_path, feed, last)["2026-11"]["id"] == rows["2026-11"]["id"]
+
+
+def test_a_flow_without_a_comparison_is_told_in_the_tracking_table() -> None:
+    now = _row({}, []) | {"mismatch": {"corp_bond_net_ytd": 2.5}}
+    before = _row({"corp_bond_net_ytd": 1.5}, [], "2025-11")
+    assert _cells("pbc_money", "corp_bond_net_ytd", now, before) == ("—", comparison.UNCHECKED)
+    now["mismatch"] = {"gov_bond_net_ytd": 2.5}
+    rows: dict = {}
+    macro_watch._official({"pbc_money": {"2026-11": now, "2025-11": before}}, NOW, rows)
+    assert rows["cn:pbc_money.gov_bond_net_ytd"]["note"] == comparison.UNCHECKED
 
 
 def test_last_years_amount_checks_what_was_stored_before_it(tmp_path) -> None:
