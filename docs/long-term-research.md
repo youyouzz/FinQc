@@ -38,7 +38,7 @@ T3 每周调用 [$long-term-investment](../skills/long-term-investment/SKILL.md)
 | 汇率与外汇收支 | 美元、港元用人民币中间价。欧元、英镑、百日元用 H.10 同日交叉价。广义美元指数、月度银行结售汇、外储分列。 |
 | 货币信用 | 中国 M0、M1、M2、存贷款、社融与政府融资分开。美国 M2 严格取上年同月计算同比。 |
 | 利率与利差 | 中美各自的 10 年减 2 年、中债减美债 10 年均用同日数据。分列境内拆借与回购月均、港元 HIBOR、美元 SOFR、政策利率、实际利率和高收益债利差。日本隔夜拆借是市场利率。境内 LPR、隔夜逆回购利率、DR001 和存款挂牌利率未接入。按[人民银行第 13 号公告](https://www.pbc.gov.cn/zhengcehuobisi/125207/125213/125431/125469/2026103016375865177/index.html)，2026-11-02 起固定利率操作由 7 天改为隔夜，7 天仍做但改为多重价位中标。DR001 相对政策利率的利差在此处分段，不能连线。 |
-| 海外通胀与就业 | 每周读取本地版本，沿用原抓取频率。美国 CPI、核心 CPI 按季调指数与上年同月求同比，缺同月不补。欧元区 HICP、日本和英国 CPI 取已发布的同比。美国、欧元区、日本、英国失业率均为百分数，英国按三个月中心月标记。美国非农就业另列季调人数和单月增减，单位为千人。 |
+| 海外通胀与就业 | 每周读取本地版本。美国核心 CPI 没有定期抓取，美欧日英其余通胀和就业数据例行月检时取一次，官网可能已有新一期。美国 CPI、核心 CPI 按季调指数与上年同月求同比，缺同月不补。欧元区 HICP、日本和英国 CPI 取已发布的同比。美国、欧元区、日本、英国失业率均为百分数，英国按三个月中心月标记。美国非农就业另列季调人数和单月增减，单位为千人。 |
 | 中国财政、税收与地方债 | 一般公共预算与政府性基金分开。付息和税收占比以一般公共预算收入为分母，再融资占比用当月发行量。金额同比取上年同期原值，缺同期或分母非正时留空。住户贷款累计增减和贸易差额按原单位同比作差。预算收支差额未计结转及调入。 |
 | 美国财政 | 联邦债务占 GDP 比重按百分点比较，政府净贷出与联邦付息保留季度年率，比较相邻季度。 |
 | 实体经济对照 | 价格、生产与需求、就业、收入消费、地产和外贸。百分率与上一统计期比较，金额与上年同期比较。缺期不跳过。 |
@@ -47,9 +47,11 @@ T3 每周调用 [$long-term-investment](../skills/long-term-investment/SKILL.md)
 
 一年持平汇率等于中间价乘以（1 ＋ 人民币利率）再除以（1 ＋ 外币利率），代入小数。人民币假设当前同业拆借月均利率维持一年，外币分别用[美国财政部](https://fiscaldata.treasury.gov/datasets/treasury-securities-auctions-data/treasury-securities-auctions-data) 52 周国库券拍卖投资利率、香港金管局 364 日外汇基金票据年率。前者用已见结果的拍卖日加 1 天，超过 45 天过期，后者保留报价日，随月报按月末加 12 天估计。缺数不拿短端替代。未计换汇成本，不预测汇率。
 
-香港参照分开列示。[统计处网站](https://www.censtatd.gov.hk/api/get.php?id=510-60001&lang=en&full_series=1)表 510-60001 取月度综合 CPI 公布同比，换基时复查。[银行综合利率](https://apidocs.hkma.gov.hk/documentation/market-data-and-statistics/monthly-statistical-bulletin/er-ir/composite-ir/)只用 2019-06 起新口径，反映零售银行港元负债平均成本，含活期、同业和存单，不随银行事后更正调整。[定存月均报价](https://apidocs.hkma.gov.hk/documentation/market-data-and-statistics/monthly-statistical-bulletin/er-ir/hkd-ir-periodaverage/)取主要持牌行不足 10 万港元的 1、3 个月牌价，不含优惠。三类数据分别按月末加 21、25、12 个自然日估计可见日，均须已取得版本。原值与计算分列，注明权属，遵守[香港特区政府统计处条款](https://www.censtatd.gov.hk/en/page_31.html)和[香港金融管理局条款第 12–13 条](https://www.hkma.gov.hk/eng/other-information/terms-and-conditions-of-use/)。
+香港参照分开列示。[统计处网站](https://www.censtatd.gov.hk/api/get.php?id=510-60001&lang=en&full_series=1)表 510-60001 取月度综合 CPI 公布同比，采用总体口径，未剔除政府一次性措施，换基时复查。[银行综合利率](https://apidocs.hkma.gov.hk/documentation/market-data-and-statistics/monthly-statistical-bulletin/er-ir/composite-ir/)只用 2019-06 起新口径，反映零售银行港元负债平均成本，含活期、同业和存单，不随银行事后更正调整。[定存月均报价](https://apidocs.hkma.gov.hk/documentation/market-data-and-statistics/monthly-statistical-bulletin/er-ir/hkd-ir-periodaverage/)取主要持牌行不足 10 万港元的 1、3 个月牌价，不含优惠。三类数据分别按月末加 21、25、12 个自然日估计可见日，均须已取得版本。原值与计算分列，注明权属，遵守[香港特区政府统计处条款](https://www.censtatd.gov.hk/en/page_31.html)和[香港金融管理局条款第 12–13 条](https://www.hkma.gov.hk/eng/other-information/terms-and-conditions-of-use/)。
 
 “同币种现时利差”（`macro_watch.spreads`）逐项标注日期，取本币 10 年国债收益率减现金参照。人民币、美元、港元沿用上表短端，港元缺本地长债。欧元用德国国债和欧央行存款便利利率，日元用日本国债和隔夜拆借，英镑用英国国债即期和银行利率。假设半年付息的 10 年平价债一年后剩 9 年，以当前收益率估算修正久期，正利差（bp）除以久期即抹平一年利差所需的收益率升幅（bp）。假设现金利率不变、曲线平移，忽略骑乘、凸性和税费。缺数、过期、待更新或刷新失败不算。新增的香港、票据、海外通胀就业与长债读数只作对照，不投票、不报警。
+
+德国、日本 10 年国债和美国核心 CPI 只随位置图取数更新。缺数或过期时，摘要和利差表写明来源及可见的最后观察期。人民币拆借待新一期时，现金表仍可沿用未过期的月均值，利差表暂停计算人民币利差。
 
 日频以最新共同观察日为终点，回看 7、30、90 个自然日。基期只向前找，最多容许 10 天缺口。汇率变化用百分数，利率变化用 bp。公报超过采集日历的预计等待期仍无新值时，显示旧统计期及待更新期，不能据此断言官网延迟。
 

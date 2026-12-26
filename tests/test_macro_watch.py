@@ -482,6 +482,7 @@ def test_hk_context_requires_the_release_and_vintage_and_never_alerts(tmp_path):
     for value in ("1.65%", "0.07%", "0.08%", "2.2%"):
         assert value + "（2026-11）" in text
     assert "同业资金" in text and "不足 10 万港元" in text
+    assert "总体口径，未剔除政府一次性措施" in text
 
 
 def test_monthly_overseas_readings_keep_exact_bases_units_and_release_dates(tmp_path):
@@ -495,6 +496,7 @@ def test_monthly_overseas_readings_keep_exact_bases_units_and_release_dates(tmp_
     rows = result["rows"]
     assert rows["us_cpi"]["value"] == pytest.approx(4) and "change" not in rows["us_cpi"]
     assert rows["us_core_cpi"]["status"] == "missing"
+    assert "fred/CPILFESL/value，缺可比的上年同月基期，最近观察期 2026-11" in review.render(result)
     assert rows["us_payrolls"]["unit"] == "千人" and rows["us_payrolls"]["value"] == 149994
     assert review.comparison(rows["us_payrolls"]) == "较上月 -6.00 千人"
     assert review.comparison(rows["us_unemp"]) == "较上月 -0.10 百分点"
@@ -533,3 +535,36 @@ def test_current_spreads_separate_missing_inverted_and_failed_quotes(tmp_path):
     assert "2026-12-21" in table and "2026-12-22" in table
     failed = review.build(NOW, tmp_path, failed=["fred/DGS10"])
     assert "spread_bp" not in next(s for s in failed["spreads"] if s["currency"] == "美元")
+
+
+def test_unscheduled_inputs_name_the_gap_and_last_visible_period_in_compact_view(tmp_path):
+    def summary():
+        return review.render(review.build(NOW, tmp_path), compact=True).split("<details>")[0]
+
+    missing = summary()
+    for raw in (mi.DE_BUND10, mi.JP_JGB10, mi.US_CORE_CPI):
+        assert f"{raw.key}，缺数，无可见记录" in missing
+    market(tmp_path, mi.DE_BUND10, ["2026-12-01"], [2.1])
+    market(tmp_path, mi.JP_JGB10, ["2026-12-02"], [1.1])
+    market(tmp_path, mi.US_CORE_CPI, ["2025-09-01", "2026-09-01"], [100, 103])
+    # A future vintage must not change the reported last observation.
+    market(tmp_path, mi.DE_BUND10, ["2026-12-23"], [2.5], NOW + timedelta(seconds=1))
+    stale = summary()
+    assert "bundesbank/bund/y10，过期，最近观察期 2026-12-01" in stale
+    assert "mof/jgb/y10，过期，最近观察期 2026-12-02" in stale
+    assert "fred/CPILFESL/value，过期，最近观察期 2026-09" in stale
+    assert "没有定期抓取" in stale and "官网可能已有新一期" in stale
+
+
+def test_pending_yuan_rate_explains_why_only_the_cash_table_reuses_it(tmp_path):
+    cutoff = datetime.fromisoformat("2027-01-09T10:00:00+08:00")
+    bulletin(tmp_path, "pbc_money", {"2026-11": {"interbank_rate": 1.32}})
+    bulletin(tmp_path, "safe_fx", {"2027-01-08": {"usd_cny": 6.7, "hkd_cny": 0.85}}, cutoff)
+    market(tmp_path, mi.CGB10, ["2027-01-08"], [1.6], cutoff)
+    market(tmp_path, mi.US_BILL_52W, ["2026-12-22"], [4.741])
+    panel = review.build(cutoff, tmp_path)
+    assert panel["rows"]["cn:pbc_money.interbank_rate"]["waiting"] == "2026-12"
+    assert panel["yuan"]["home_period"] == "2026-11"
+    assert "break_even" in panel["yuan"]["rows"][0]
+    assert "spread_bp" not in next(s for s in panel["spreads"] if s["currency"] == "人民币")
+    assert "现金表沿用未过期值，利差表暂停计算人民币利差" in review.render(panel)

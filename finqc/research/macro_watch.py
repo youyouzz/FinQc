@@ -20,8 +20,8 @@ from finqc.features.basic_stats import percent_change
 from finqc.models.china_macro import fx_return, fx_stats, year_ago
 from finqc.research.archive import LOCAL
 
-#: @4: dated bill rates, domestic spreads and overseas monthly readings.
-VERSION = "macro-review@4"
+#: @5: identify gaps in unscheduled series and date the last available observation.
+VERSION = "macro-review@5"
 #: Fixing, currency, historical roll rate and term, and independent one-year quote.
 CASH = (
     ("usd_cny", "美元", mi.UST3M, 3, "us_bill_52w"),
@@ -335,7 +335,8 @@ def _hk_notes(rows: dict) -> list[str]:
             "反映零售银行港元负债平均成本，含活期、同业资金和存单。"
             f"不足 10 万港元的定存月均报价，1 个月 {reading('hk_deposit_1m')}、"
             f"3 个月 {reading('hk_deposit_3m')}，不含优惠。"
-            f"香港特区政府统计处网站的综合 CPI 同比 {reading('hk_cpi')}。"
+            f"香港特区政府统计处网站的综合 CPI 同比 {reading('hk_cpi')}，"
+            "采用总体口径，未剔除政府一次性措施。"
             "以上原值分别归香港金融管理局、香港特区政府所有，未用于现金折算。"
         ),
         "",
@@ -362,13 +363,25 @@ def _spreads(rows: dict) -> list[dict]:
     return result
 
 
+def _gap(key: str, row: dict) -> str:
+    """A missing input still needs a name and date outside the collapsed detail table."""
+    spec = indicators.MARKETS.get(key)
+    source = spec.first.key if spec else key
+    period = row.get("period")
+    last = f"最近观察期 {period}" if period else "无可见记录"
+    reason = _status(row)
+    if key == "us_core_cpi" and period and row["status"] == "missing":
+        reason = "缺可比的上年同月基期"
+    return f"—（{row['label']}，{source}，{reason}，{last}）"
+
+
 def _spread_table(rows: dict, spreads: list[dict]) -> list[str]:
     def quote(key: str | None) -> str:
         if key is None:
             return "—（无本地港元长债）"
         row = rows[key]
         if row["status"] != "ok" or row.get("waiting"):
-            return f"—（{row['label']}，{_status(row)}）"
+            return _gap(key, row)
         return f"{row['label']} {number(row)}（{row['period']}）"
 
     lines = [
@@ -388,6 +401,7 @@ def _spread_table(rows: dict, spreads: list[dict]) -> list[str]:
             "各取最近可用报价，日期可能不同。欧元和英镑用政策利率代理现金。"
             "假设现金利率不变，10 年平价债半年付息，一年后剩 9 年，按当前收益率估修正久期。"
             "升幅约为正利差除以久期，假设曲线平移，忽略骑乘、凸性和税费。仅为敏感度估算。"
+            "人民币拆借待新一期时，现金表沿用未过期值，利差表暂停计算人民币利差。"
         ),
         "",
     ]
@@ -539,6 +553,9 @@ def render(panel: dict, *, compact: bool = False, preview: bool = False) -> str:
         summary = []
         for key in HEADLINES[topic]:
             row = rows[key]
+            if key == "us_core_cpi" and row["status"] != "ok":
+                summary.append(_gap(key, row))
+                continue
             if row.get("value") is None:
                 continue
             context = comparison(row, True)
@@ -564,6 +581,9 @@ def render(panel: dict, *, compact: bool = False, preview: bool = False) -> str:
             status = f"{sum('value' in rows[k] for k in grouped[topic])}/{len(grouped[topic])}"
         lines.append(f"|{title}|{'<br>'.join(summary) or '缺数据'}|{status}|")
     lines.extend([
+        "",
+        "美国核心 CPI、德国和日本 10 年国债收益率没有定期抓取，仅随位置图取数更新。"
+        + "美欧日英其余通胀与就业数据例行月检时取一次，官网可能已有新一期。",
         "", *_yuan_table(panel["yuan"]), *_hk_notes(rows),
         *_spread_table(rows, panel["spreads"]),
     ])
