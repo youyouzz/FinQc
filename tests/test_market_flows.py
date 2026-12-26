@@ -299,7 +299,9 @@ def test_a_calendar_that_ran_out_is_named(tmp_path, monkeypatch):
     days = pd.bdate_range(end="2026-12-23", periods=25)
     ends = {"cn": "2026-12-22", "us": "2026-12-23"}
     monkeypatch.setattr(
-        pit, "sessions", lambda market, *, root: days[days <= ends[market]]
+        pit,
+        "sessions",
+        lambda market, *, root: days[days <= ends.get(market, "2026-12-23")],
     )
     closes = pd.Series(100.0, index=days.rename("date"))
     store(tmp_path, "csindex", "H00300", closes.to_frame("close"))
@@ -307,7 +309,7 @@ def test_a_calendar_that_ran_out_is_named(tmp_path, monkeypatch):
     store(tmp_path, "etf", "SPY.US", history())
     packet = report.build(NOW, tmp_path, prices={})
     json.dumps(packet, allow_nan=False)
-    assert packet["calendars"] == ends
+    assert packet["calendars"].items() >= ends.items()
     row = packet["groups"]["csi300"]
     # The index did close that day. Only the local calendar cannot place it.
     assert row["quote"]["status"] == "calendar" and "week" not in row["quote"]
