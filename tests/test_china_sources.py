@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gzip
 from datetime import date
+from http.client import RemoteDisconnected
 from types import SimpleNamespace
 from typing import Self
 from unittest.mock import Mock, patch
@@ -323,3 +324,37 @@ def test_client_retries_a_dropped_connection_once() -> None:
     build, _ = _opener(TimeoutError(), TimeoutError())
     with patch.object(web, "build_opener", build), pytest.raises(TimeoutError):
         web.Client()("https://www.pbc.gov.cn/z")
+
+
+class _Stalled(_Response):
+    """HTTP 200, then nothing: the text never arrives."""
+
+    def read(self, limit: int) -> bytes:
+        raise TimeoutError
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeoutError(),
+        RemoteDisconnected(""),
+        URLError(TimeoutError()),
+        URLError(ConnectionResetError()),
+        _Stalled(b""),
+    ],
+)
+@pytest.mark.parametrize("host", ["www.stats.gov.cn", "data.stats.gov.cn", "stats.gov.cn"])
+def test_client_never_asks_the_statistics_bureau_twice(failure, host) -> None:
+    build, seen = _opener(failure, _Response(b"never"))
+    client = web.Client()
+    with patch.object(web, "build_opener", build), pytest.raises(OSError):
+        client(f"https://{host}/a")
+    assert client.requests == len(seen) == 1
+
+
+def test_client_retries_a_site_whose_name_only_ends_alike() -> None:
+    build, _ = _opener(TimeoutError(), _Response(b"ok"))
+    client = web.Client()
+    with patch.object(web, "build_opener", build):
+        assert client("https://www.nbstats.gov.cn/a", encoding="bytes") == b"ok"
+    assert client.requests == 2

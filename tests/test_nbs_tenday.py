@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, date, datetime
+from http.client import RemoteDisconnected
 from types import SimpleNamespace
-from urllib.error import HTTPError
+from typing import Self
+from urllib.error import HTTPError, URLError
 
 import pandas as pd
 import pytest
@@ -34,6 +36,7 @@ ROWS = [
 
 
 FRAME = pd.DataFrame({"date": [date(2026, 12, 24)], "value": [1.0]})
+DOWNLOAD = web.Client._download  # the real one: the `site` below stands in for it
 
 
 def page(title: str, when: str, rows: list[list[str]] = ROWS, head=HEAD) -> str:
@@ -246,6 +249,73 @@ def test_an_error_is_not_retried_and_stops_the_bulletins_too(status, monkeypatch
     with pytest.raises(ValueError, match=f"HTTP {status}"):
         list(nbs_property.fetch("nbs_property", *span, calls.append))
     assert calls == [nbs_tenday.URL]
+
+
+class Answer:
+    """What the opener hands back: HTTP 200 and a page, or HTTP 200 and a text that never comes."""
+
+    status, headers = 200, {}
+
+    def __init__(self, text: str | None) -> None:
+        self.text = text
+
+    def read(self, limit: int) -> bytes:
+        if self.text is None:
+            raise TimeoutError
+        return self.text.encode()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+@pytest.fixture(
+    params=[
+        TimeoutError(),
+        RemoteDisconnected(""),
+        URLError(TimeoutError()),
+        URLError(ConnectionResetError()),
+        Answer(None),
+    ],
+    ids=["timeout", "dropped", "wrapped timeout", "wrapped reset", "text never comes"],
+)
+def dropped(request, site, monkeypatch) -> list[str]:
+    """The real client over a connection that fails once. Asked again, the site would answer."""
+    opened: list[str] = []
+
+    def answer(req, timeout) -> Answer:
+        opened.append(req.full_url)
+        if len(opened) > 1:
+            return Answer(site[req.full_url])
+        if isinstance(request.param, BaseException):
+            raise request.param
+        return request.param
+
+    monkeypatch.setattr(web.Client, "_download", DOWNLOAD)
+    monkeypatch.setattr(web, "build_opener", lambda handler: SimpleNamespace(open=answer))
+    return opened
+
+
+def test_a_dropped_connection_is_not_asked_again_and_stops_the_bulletins_too(dropped) -> None:
+    with pytest.raises(OSError):
+        nbs_tenday.fetch("prices")
+    assert dropped == [nbs_tenday.URL]
+    span = date(2026, 11, 30), date(2026, 11, 30)
+    with pytest.raises(web.Stopped, match="不再请求"):
+        list(nbs_property.fetch("nbs_property", *span, web.Client()))
+    assert dropped == [nbs_tenday.URL]
+
+
+def test_a_connection_the_bulletins_lost_stops_the_prices_too(dropped, pauses) -> None:
+    span = date(2026, 11, 30), date(2026, 11, 30)
+    with pytest.raises(OSError):
+        list(nbs_property.fetch("nbs_property", *span, web.Client()))
+    assert dropped == [nbs_property.URL]
+    with pytest.raises(web.Stopped, match="不再请求"):
+        nbs_tenday.fetch("prices")
+    assert dropped == [nbs_property.URL] and pauses == [nbs_property.PAUSE]
 
 
 def test_a_check_under_the_bureaus_name_stops_the_bulletins_too(monkeypatch) -> None:

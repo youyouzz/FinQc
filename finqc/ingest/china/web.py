@@ -17,6 +17,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 USER_AGENT = "Mozilla/5.0 (compatible)"
 TIMEOUT = 15
 MAX_BYTES = 16_000_000
+# The statistics bureau is never asked twice for one page: its reader ends the run at the first
+# request that fails in any way, a dropped connection included (`nbs_property.read`).
+ASKED_ONCE = "stats.gov.cn"
 
 
 class OffSite(ValueError):
@@ -63,6 +66,9 @@ class Client:
 
     def _read(self, url: str, data: bytes | None, encoding: str | None) -> Any:
         # Retry a dropped connection once, never a verification page or HTTP refusal.
+        host = urlsplit(url).hostname or ""
+        if host == ASKED_ONCE or host.endswith("." + ASKED_ONCE):
+            return self._download(url, data, encoding)
         try:
             return self._download(url, data, encoding)
         except (TimeoutError, RemoteDisconnected):
