@@ -9,7 +9,7 @@ from datetime import date
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from . import nbs, storage
+from . import nbs, nbs_property, storage
 from .storage import month_end
 
 URL = "https://www.stats.gov.cn/sj/zxfb/"
@@ -551,7 +551,7 @@ def _releases(feed: str, start: date, get: Callable[..., Any]):
             url = URL + (f"index_{number}.html" if number else "")
             # A refusal or verification page should stop all four scans in this run.
             directory[number] = None
-            directory[number] = _listing(get(url))
+            directory[number] = _listing(nbs_property.read(get, url))
         if directory[number] is None:
             raise ValueError("统计局数据发布目录本次访问受阻")
         oldest, entries = directory[number]
@@ -676,7 +676,7 @@ def fetch(
             continue
         if client and client.cooling(feed_id, last):
             continue
-        page = get(url)
+        page = nbs_property.read(get, url)
         title = re.search(
             r"""name=["']ArticleTitle["']\s+content=["']([^"']+)["']""",
             page,

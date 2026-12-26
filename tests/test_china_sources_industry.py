@@ -2,16 +2,26 @@
 
 from datetime import date, datetime, timedelta
 from unittest.mock import Mock
+from urllib.error import HTTPError
 
 import pytest
 
 from finqc.features import pit
-from finqc.ingest.china import FEEDS, select, storage
+from finqc.ingest.china import FEEDS, nbs_property, select, storage
 from finqc.ingest.china import nbs_industry as nbs
 
 NOV = date(2026, 11, 30)
 FEB = date(2026, 2, 28)
 OCT = date(2026, 10, 31)
+
+
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch):
+    """A run of its own: no earlier refusal of the shared release list, and no real waiting."""
+    waits = []
+    monkeypatch.setattr(nbs_property, "_refused", [])
+    monkeypatch.setattr(nbs_property.time, "sleep", waits.append)
+    return waits
 
 
 def table(caption, rows):
@@ -249,6 +259,7 @@ def test_mobile_conflict_and_directory_failures(caplog):
         ("ArticleTitle", "OtherTitle"),
         ("PubDate", "OtherDate"),
     ):
+        nbs_property._refused.clear()  # each case is a run of its own
         pages = {}
         url = article(
             pages, "2026年11月份规模以上工业增加值", date(2026, 12, 15), output()
@@ -258,7 +269,7 @@ def test_mobile_conflict_and_directory_failures(caplog):
         assert "标题" in caplog.text or "发布日期" in caplog.text
         caplog.clear()
         pages[url] = "验证码"
-        with pytest.raises(ValueError, match="受阻"):
+        with pytest.raises(ValueError, match="可能要求验证"):
             list(nbs.fetch("nbs_output", NOV, NOV, pages.__getitem__))
 
 
@@ -533,6 +544,41 @@ def test_combined_update_reuses_the_directory_after_http_cache_eviction(
         assert (
             result["requests"] == 70 and len(set(calls)) == 70 and not result["errors"]
         )
+
+
+def test_industry_pauses_and_stops_with_the_property_releases(
+    tmp_path, monkeypatch, pauses
+):
+    from finqc.ingest.china import web
+    from finqc.research import china_macro as cli
+
+    pages = {}
+    article(
+        pages, "2026年1—10月份全国规模以上工业企业利润", date(2026, 11, 27), profit()
+    )
+    calls = []
+
+    def saved(client, url, *args):
+        calls.append(url)
+        client.requests += 1
+        if refused:
+            raise HTTPError(url, 429, "Too Many Requests", None, None)
+        return pages[url]
+
+    monkeypatch.setattr(web.Client, "_download", saved)
+    now = datetime(2026, 11, 27, 12, tzinfo=storage.LOCAL)
+    feeds = {"nbs_profit": dict(FEEDS["nbs_profit"], history=1)}
+    refused = False
+    assert not cli.refresh(tmp_path / "open", feeds, now)["errors"]
+    # One list page and one article, with a pause after each.
+    assert len(calls) == 2 and pauses == [nbs_property.PAUSE] * 2
+
+    # The site turns the property scan away, so industry does not ask again in this run.
+    calls.clear()
+    refused = True
+    feeds = {"nbs_property": FEEDS["nbs_property"]} | feeds
+    result = cli.refresh(tmp_path / "refused", feeds, now)
+    assert result["errors"].keys() == feeds.keys() and len(calls) == 1
 
 
 def test_recheck_with_lost_fields_preserves_good_version_and_delays_retry(

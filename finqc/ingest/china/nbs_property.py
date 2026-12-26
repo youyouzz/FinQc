@@ -82,7 +82,7 @@ FEEDS: dict[str, dict[str, Any]] = {
 }
 
 
-# ---- the release list, shared with finqc.ingest.nbs_tenday ------------------------------
+# ---- the release list, shared with nbs_industry and finqc.ingest.nbs_tenday --------------
 
 
 #: Why the site turned this run away, if it did.
@@ -111,7 +111,7 @@ def read(get: Callable[[str], str], url: str) -> str:
     finally:
         if before is None or getattr(get, "requests", None) != before:
             time.sleep(PAUSE)
-    known = r"""name="PubDate"|href=["']\./\d{6}/t\d{8}_"""
+    known = r"""name=["'](?:PubDate|ArticleTitle)["']|href=["']\./\d{6}/t\d{8}_"""
     if not re.search(known, page, re.IGNORECASE):
         _refused.append("返回的不是目录或稿件")
         raise ValueError(f"统计局返回的不是目录或稿件，可能要求验证：{url}")
