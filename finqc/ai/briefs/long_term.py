@@ -92,6 +92,36 @@ def review(snapshot: dict, old: dict) -> list[str]:
     return notes or ["已有数据未触发复核阈值。事件与定性风险另查原始公告。"]
 
 
+def _states(rows: list[dict]) -> str:
+    """Alerts by name, extremes by number: a report can hold more than a dozen."""
+    alerts = [r["label"] for r in rows if r["id"].startswith("alert:")]
+    parts = [f"{len(alerts)} 条警报（{'、'.join(alerts)}）"] if alerts else []
+    if extremes := len(rows) - len(alerts):
+        parts.append(f"{extremes} 个极端读数")
+    return "和 ".join(parts)
+
+
+def continuity(public: dict) -> list[str]:
+    """Alerts and extremes confirmed earlier. An absent report never reads as an all-clear."""
+    lines = []
+    if rows := public.get("reobserved"):
+        lines.append(f"- 观察中断后再次看到 {_states(rows)}，不算新变化。")
+    if rows := public.get("closed"):
+        lines.append(f"- 已确认不再成立的有 {_states(rows)}。")
+    for covered, reason in (
+        (False, "没有有效期内的位置报告"),
+        (True, "报告中的读数缺失、过期或历史不足"),
+    ):
+        rows = [r for r in public.get("unobserved", []) if r["covered"] is covered]
+        if rows:
+            seen = max(r["seen"] or "" for r in rows) or "日期不详"
+            lines.append(
+                f"- 本期未观察到 {_states(rows)}，原因是{reason}。"
+                f"最近一次确认为 {seen}，不能当作已经解除。"
+            )
+    return lines
+
+
 def reminders(s: dict) -> list[str]:
     agenda = s["tracking"]
     lines = ["", "## 跨期研究", ""]
@@ -150,7 +180,7 @@ def reminders(s: dict) -> list[str]:
         lines.append(
             f"- {event_row['label']}（{event_row['period']}） · {event_row['ref']}"
         )
-    return lines
+    return lines + continuity(public)
 
 
 def companies(snapshot: dict) -> list[str]:

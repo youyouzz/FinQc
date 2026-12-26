@@ -175,7 +175,7 @@ def agenda(
                 >= datetime.fromisoformat(note["created_at"])
             )
         ):
-            # After the first review, the previous packet's active set handles re-entry.
+            # After the first review, the memory of confirmed events handles re-entry.
             cited.clear()
         triggers = [
             e

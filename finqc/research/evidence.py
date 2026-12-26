@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,8 @@ from finqc.features import subjects
 from finqc.research import report_index as index
 from finqc.research.archive import LOCAL
 
-VERSION = "research-events@2"
+#: @3: a gap in the reports is neither the end of an alert nor, afterwards, a new one.
+VERSION = "research-events@3"
 # Expiry of a saved interpretation, separate from freshness checks on its underlying inputs.
 MAX_DAYS = {index.POSITION: 7, index.CHINA: 35}
 
@@ -19,6 +21,17 @@ def current(row: dict, when: datetime) -> bool:
     """Shared admission rule for automated reviews and new citations."""
     age = (when.astimezone(LOCAL).date() - date.fromisoformat(row["as_of"])).days
     return not row["historical"] and 0 <= age <= MAX_DAYS[row["skill"]]
+
+
+def _usable(row: dict) -> bool:
+    """The reading can support an event, and so can its silence."""
+    return not (
+        row["missing"]
+        or row["value"] is None
+        or row["hindsight"]
+        or row["grade"] == "C"
+        or row["stale"]
+    )
 
 
 def position(data: dict) -> tuple[list[str], list[dict]]:
@@ -30,13 +43,7 @@ def position(data: dict) -> tuple[list[str], list[dict]]:
             active.setdefault(alert["factor"], []).append(alert)
     for key, row in data["readings"].items():
         fid = key.rsplit("@", 1)[0]
-        if (
-            row["missing"]
-            or row["value"] is None
-            or row["hindsight"]
-            or row["grade"] == "C"
-            or row["stale"]
-        ):
+        if not _usable(row):
             continue
         subject = subjects.factor_id(fid)
         ids.append(subject)
@@ -116,12 +123,77 @@ def china(
     return ids, events
 
 
+def _judged(root: Path, row: dict) -> dict[str, set[str]]:
+    """The events a position report could answer, raised or not, by factor.
+
+    An alert needs a usable reading and an extreme also needs enough history. The rest of
+    `coverage` was looked at without an answer. The index has checked the file's hash."""
+    try:
+        data = json.loads((root / row["path"]).with_name("report.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    alerts: dict[str, list[str]] = {}
+    for alert in data["alerts"]:
+        if alert.get("on") is not None:
+            alerts.setdefault(alert["factor"], []).append(alert["id"])
+    result = {}
+    for key, reading in data["readings"].items():
+        if not _usable(reading):
+            continue
+        fid = key.rsplit("@", 1)[0]
+        ids = {f"alert:{key}:{a}" for a in alerts.get(fid, [])}
+        if not reading["short"]:
+            ids |= {f"extreme:{key}:{side}" for side in (-1, 0, 1)}
+        result[subjects.factor_id(fid)] = ids
+    return result
+
+
+def _remembered(previous: dict) -> dict[str, dict]:
+    """Events confirmed in earlier packets. Up to @2 a packet kept only the active ids."""
+    if "memory" in previous:
+        return previous["memory"]
+    labels = {e["id"]: e["label"] for e in previous.get("events", [])}
+    days: dict[str, str] = {}
+    for row in previous.get("reports", []):
+        days[row["skill"]] = max(row["as_of"], days.get(row["skill"], ""))
+    return {
+        k: {
+            "label": labels.get(k, k),
+            "seen": days.get(index.CHINA if k.startswith("release:") else index.POSITION),
+        }
+        for k in previous.get("active", [])
+    }
+
+
+def _parts(event: str) -> tuple[str, str, str]:
+    """`alert` / `extreme`, factor key, rule or side; or `release`, feed, edition."""
+    kind, key, rest = event.split(":", 2)
+    return kind, key, rest
+
+
+def _editions(memory: dict[str, dict]) -> dict[str, int]:
+    """Latest edition seen of each China release. Editions only grow within a feed."""
+    latest: dict[str, int] = {}
+    for kind, feed, edition in map(_parts, memory):
+        if kind == "release":
+            latest[feed] = max(int(edition), latest.get(feed, 0))
+    return latest
+
+
 def context(root: Path, when: datetime, previous: dict) -> dict[str, Any]:
-    """Newest report per scope, most recent coverage per object. Suppress reruns across scopes."""
+    """What the current reports show, and what changed since the previous packet.
+
+    The newest report per scope counts, with the most recent coverage per object. `active` and
+    `events` rest on current reports alone. `memory` remembers what was confirmed before, so an
+    event is new only if it was never seen or a report has since found it over (`closed`). One
+    that no current report could judge is `unobserved`; when it shows up again it is
+    `reobserved`, not new."""
     seen = set()
     covered: set[str] = set()
     refs = []
     active: dict[str, dict] = {}
+    answered: set[str] = set()
+    confirmed: dict[str, dict] = {}
     for row in index.query(root, when):
         kind = row["skill"]
         if not current(row, when):
@@ -133,16 +205,58 @@ def context(root: Path, when: datetime, previous: dict) -> dict[str, Any]:
         refs.append(index.citation(row))
         for event in row["events"]:
             available = [s for s in event["subjects"] if s not in covered]
-            if available:
-                active.setdefault(
-                    event["id"], dict(event, subjects=available, ref=row["ref"])
-                )
+            if available and event["id"] not in active:
+                active[event["id"]] = dict(event, subjects=available, ref=row["ref"])
+                confirmed[event["id"]] = {"label": event["label"], "seen": row["as_of"]}
+        if kind == index.POSITION:
+            for subject, ids in _judged(root, row).items():
+                if subject not in covered:
+                    answered |= ids
         # A newer reading that is missing or stale must also suppress the older scope.
         covered.update(row["coverage"])
-    earlier = set(previous.get("active", []))
+
+    memory = _remembered(previous)
+    editions = _editions(memory)
+    before = set(previous.get("active", []))
+    catalog = subjects.catalog()
+    events, again, closed, unobserved, kept = [], [], [], [], {}
+    for k, event in active.items():
+        kind, key, rest = _parts(k)
+        if kind == "release":
+            if int(rest) > editions.get(key, 0):
+                events.append(event)
+        elif k not in memory:
+            events.append(event)
+        elif k not in before:
+            again.append(dict(event, seen=memory[k]["seen"]))
+    for k, old in memory.items():
+        kind, key, rest = _parts(k)
+        if k in active:
+            continue
+        if kind == "release":
+            kept[k] = old
+            continue
+        subject = subjects.factor_id(key.rsplit("@", 1)[0])
+        entry = {"id": k, "subjects": [subject], **old}
+        if k in answered:
+            closed.append(entry)
+        elif catalog.get(subject, {}).get("key") == key:
+            kept[k] = old
+            unobserved.append(dict(entry, covered=subject in covered))
+        # Otherwise the factor or this version of it is gone and nothing can answer any more.
+    kept |= confirmed
+    latest = _editions(kept)
     return {
         "version": VERSION,
         "reports": refs,
         "active": sorted(active),
-        "events": [e for k, e in active.items() if k not in earlier],
+        "events": events,
+        "reobserved": again,
+        "closed": closed,
+        "unobserved": unobserved,
+        "memory": {
+            k: v
+            for k, v in sorted(kept.items())
+            if not k.startswith("release:") or int(_parts(k)[2]) == latest[_parts(k)[1]]
+        },
     }
