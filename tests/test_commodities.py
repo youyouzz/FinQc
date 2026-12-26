@@ -140,6 +140,7 @@ def test_shfe_asof_contract_and_separate_inventory(tmp_path: Path) -> None:
     table = "\n".join(long_term.commodity_tables(public, old))
     assert "al2601" in table and "al2602" in table and "-7.00" in table
     assert "+415.00" not in table
+    assert "|44|+4|历史不足 4 周|" in table and "不等于全国保税库存" in table
     lines = "\n".join(commodities.readings(public["commodities"], public["macro"]))
     assert "沪铝 al2602 收盘 1,015.00 元/吨，-0.7%，al2601 减 al2602 结算价 +30.00" in lines
     assert "沪铝（2025-12-19）库存 95，周 -5；其中仓单 44，周 +4" in lines

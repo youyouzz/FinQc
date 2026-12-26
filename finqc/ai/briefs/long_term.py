@@ -356,16 +356,19 @@ def commodity_tables(s: dict, old: dict) -> list[str]:
         )
     lines += [
         "",
-        "上期所交割仓库周报，单位为吨。仓单已含在库存中。另列的厂库仓单和社会库存不计入。",
+        (
+            "上期所交割仓库周报，单位为吨。仓单已含在库存中。另列的厂库仓单和社会库存不计入。"
+            "国际铜只是上期能源指定的保税仓库，不等于全国保税库存。"
+        ),
         "",
-        "|品种|报告日|库存|周增减|其中仓单|仓单周增减|",
-        "|---|---|---:|---:|---:|---:|",
+        "|品种|报告日|库存|周增减|其中仓单|仓单周增减|库存近几周|",
+        "|---|---|---:|---:|---:|---:|---|",
     ]
     for row in panel["stocks"].values():
         lines.append(
             f"|{row['name']}|{source(row)}|{number(row.get('stock'), ',.0f')}|"
             f"{number(row.get('stock_change'), '+,.0f')}|{number(row.get('warrants'), ',.0f')}|"
-            f"{number(row.get('warrants_change'), '+,.0f')}|"
+            f"{number(row.get('warrants_change'), '+,.0f')}|{commodities.spans(row)}|"
         )
     spot = panel["tenday"]
     if meta := spot["report"]:
