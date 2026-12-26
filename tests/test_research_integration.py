@@ -14,7 +14,14 @@ from finqc.ai.briefs import long_term
 from finqc.features import macro_position as mp
 from finqc.features import pit
 from finqc.ingest.china import FEEDS, storage
-from finqc.research import archive, china_macro, evidence, macro_position, tracking
+from finqc.research import (
+    archive,
+    china_macro,
+    evidence,
+    macro_position,
+    macro_watch,
+    tracking,
+)
 from finqc.research import report_index as index
 
 ROOT = Path("data")
@@ -513,9 +520,95 @@ def test_a_backfill_tells_again_only_what_is_new(clock, steps, changes, told, ab
     china(clock.stamp)
     (event,) = index.query(ROOT, clock.stamp, skill=index.CHINA)[0]["events"]
     kept = {REVENUE, SPENDING} - {f"cn:mof_fiscal.{k}" for k in changes}
-    assert event["edition"] == 2 and event["since"] == dict.fromkeys(kept, 1)
+    assert event["edition"] == 2 and event["same"] == {key: [1] for key in kept}
     # Once, to the questions it is new to, and naming only what the reader has not been told.
     _, triggers = weekly()
     assert triggers == {subject: [(2, about)] for subject in told}
     _, triggers = weekly()
     assert triggers == {}
+
+
+INTEREST = "cn:mof_fiscal.interest"
+
+
+@pytest.mark.parametrize(
+    ("editions", "lost", "about"),
+    [
+        # Corrected and back again. The file in between is gone, or is there.
+        (
+            [
+                {0: {"fiscal_revenue": 100.0}},
+                {0: {"fiscal_revenue": 101.0}},
+                {0: {"fiscal_revenue": 100.0, "education": 7.0}},
+            ],
+            lost,
+            {REVENUE, EDUCATION},
+        )
+        for lost in ((), (1,))
+    ]
+    + [
+        # Two periods corrected together. The report told of the later one, so the correction of
+        # the earlier one was never told. Another field brings it up.
+        (
+            [
+                {-1: {"fiscal_revenue": 100.0, "interest": 8.0}, 0: {"fiscal_revenue": 120.0}},
+                {-1: {"fiscal_revenue": 100.0, "interest": 9.0}, 0: {"fiscal_revenue": 121.0}},
+                {-1: {"fiscal_revenue": 100.0, "interest": 9.0, "education": 15.0}},
+            ],
+            (),
+            {REVENUE, INTEREST, EDUCATION},
+        ),
+        # Nothing but a new field. Lost files before the report that was read do not matter.
+        (
+            [
+                {0: {"fiscal_revenue": 99.0}},
+                {0: {"fiscal_revenue": 100.0}},
+                {0: {"fiscal_revenue": 100.0, "education": 7.0}},
+            ],
+            (0,),
+            {EDUCATION},
+        ),
+    ],
+)
+@pytest.mark.parametrize("reader", ["packet", "table", "question"])
+def test_a_correction_is_told_whatever_the_history_lacks(clock, editions, lost, about, reader):
+    """The packet's memory, its table and a cited report ask the same question: was this very
+    figure of this very period told? Anything short of proof tells it again."""
+    now = clock.stamp
+    rows, files, news, number = {}, [], [], 0
+    last = now.date().replace(day=1) - timedelta(days=1)
+    months = {0: f"{last:%Y-%m}", -1: f"{last.replace(day=1) - timedelta(days=1):%Y-%m}"}
+    old: dict = {}
+    for edition in editions:
+        for back, values in sorted(edition.items()):
+            now, number = now + timedelta(seconds=1), number + 1
+            rows[months[back]] = {
+                "id": number, "period": months[back], "feed": "mof_fiscal",
+                "published": now.date().isoformat(), "seen": now.isoformat(),
+                "url": "https://www.mof.gov.cn/example", "values": values,
+            }
+        files.append(storage.write_vintage(ROOT, "mof_fiscal", FEEDS["mof_fiscal"], rows, now))
+        if len(files) == len(editions):
+            for i in lost:
+                files[i].rename(files[i].with_suffix(".lost"))
+        now += timedelta(seconds=1)
+        clock.stamp = now
+        china(now)
+        packet = {
+            "created_at": now.isoformat(),
+            "research": evidence.context(ROOT, now, old.get("research", {})),
+            "macro_watch": macro_watch.build(now, ROOT),
+        }
+        (event,) = index.query(ROOT, now, skill=index.CHINA)[0]["events"]
+        if reader == "packet":
+            news = [s for e in packet["research"]["events"] for s in e["subjects"]]
+        elif reader == "question":
+            read = evidence.editions([old["event"]] if old else [])
+            news = evidence.news(event, read)
+        else:
+            table = old.get("macro_watch", {})
+            news = [s for s in event["subjects"] if not macro_watch.already_seen(event, table, {s})]
+        old = packet | {"event": event["id"]}
+    # The table never shows education, and only the latest period, so it can prove less.
+    extra = {REVENUE} if reader == "table" and len(editions[1]) == 2 else set()
+    assert set(news) == about | extra

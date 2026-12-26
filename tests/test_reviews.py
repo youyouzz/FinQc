@@ -508,7 +508,7 @@ def test_a_cited_release_stays_read_when_it_is_stored_again_with_more_fields() -
     event = {
         "id": "release:mof_fiscal:9",
         "subjects": [old, new],
-        "since": {old: 4},
+        "same": {old: [4, 7]},
         "edition": 9,
         "period": "2026-01",
         "ref": "r",
@@ -521,8 +521,8 @@ def test_a_cited_release_stays_read_when_it_is_stored_again_with_more_fields() -
         (item,) = reviews.agenda(s, packet(), [note], NOW)["pending"]
         return [e["subjects"] for e in item["triggers"]]
 
-    assert subjects(3) == [[old, new]]
-    assert subjects(4) == subjects(9) == []
+    assert subjects(3) == subjects(5) == [[old, new]]
+    assert subjects(4) == subjects(7) == subjects(9) == []
     # The new field still reaches a question that follows it.
     s["instruments"]["shfe:al"]["related"] = [old, new]
     assert subjects(4) == [[new]]

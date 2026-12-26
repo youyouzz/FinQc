@@ -83,17 +83,18 @@ def position(data: dict) -> tuple[list[str], list[dict]]:
     return ids, events
 
 
-def _since(versions: Iterable[dict], edition: int) -> dict[str, int]:
-    """Fields of one period whose figure is older than its latest edition, and since which one.
+def _same(versions: Iterable[dict], update: dict) -> dict[str, list[int]]:
+    """The other editions of a period that had the same figure, by field.
 
     A period is stored again as a whole when the parser learns a field or one figure changes."""
-    since: dict[str, int] = {}
-    before: dict[str, float] = {}
+    same: dict[str, list[int]] = {}
     for row in versions:
-        values = row["values"]
-        since.update((k, row["id"]) for k, v in values.items() if before.get(k) != v)
-        before = values
-    return {k: first for k, first in since.items() if first < edition}
+        if row["id"] == update["id"]:
+            continue
+        for k, v in update["values"].items():
+            if row["values"].get(k) == v:
+                same.setdefault(k, []).append(row["id"])
+    return same
 
 
 def china(
@@ -105,8 +106,9 @@ def china(
 ) -> tuple[list[str], list[dict]]:
     """The period and edition distinguish restatements from a new reporting period.
 
-    `versions(feed, period)` gives the stored editions of one period, oldest first. `since` then
-    names the subjects whose figure an earlier edition had, for readers who know that one."""
+    `versions(feed, period)` gives the stored editions of one period. `same` then lists the other
+    editions of the period that had a subject's figure, for readers who know one of them. An
+    edition that is lost is simply not listed."""
     ids, events = [], []
     for feed in feeds:
         rows = data.get(feed, {})
@@ -148,23 +150,33 @@ def china(
             "published": update["published"],
             "url": update["url"],
         }
-        older = _since(versions(feed, changed), edition) if versions else {}
-        since = {subjects.china_id(feed, k): first for k, first in older.items()}
-        if since := {k: since[k] for k in affected if k in since}:
-            event["since"] = since
+        older = _same(versions(feed, changed), update) if versions else {}
+        same = {subjects.china_id(feed, k): ids for k, ids in older.items()}
+        if same := {k: same[k] for k in affected if k in same}:
+            event["same"] = same
         events.append(event)
     return ids, events
 
 
-def news(event: dict, editions: dict[str, int]) -> list[str]:
-    """Subjects of an event that are new to a reader who knows these editions of each release.
+def told(event: dict, subject: str, edition: int) -> bool:
+    """Whether a reader whose latest edition of the release is this one had the figure from it.
 
-    A figure the known edition already had is not news, whichever report shows it next."""
+    Only on proof: the edition of the event itself, or one of the same period with the same
+    figure. An edition of another period, or one that is lost, proves nothing, and the figure is
+    told once more rather than kept back."""
+    own = int(_parts(event["id"])[2])
+    return edition == own or edition in event.get("same", {}).get(subject, ())
+
+
+def news(event: dict, editions: dict[str, int]) -> list[str]:
+    """Subjects of an event that are new to a reader who knows these editions of each release."""
     kind, feed, edition = _parts(event["id"])
     if kind != "release":
         return event["subjects"]
-    known, since = editions.get(feed, 0), event.get("since", {})
-    return [s for s in event["subjects"] if since.get(s, int(edition)) > known]
+    known = editions.get(feed, 0)
+    if known > int(edition):  # an older report that surfaces again
+        return []
+    return [s for s in event["subjects"] if not told(event, s, known)]
 
 
 def _judged(root: Path, row: dict, when: datetime) -> dict[str, set[str]]:

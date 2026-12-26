@@ -1061,6 +1061,8 @@ def _warnings(coverage: dict, fields: dict):
         if c.get("latest") and c.get("missing_fields"):
             names = (fields[f][0] if f in fields else f for f in c["missing_fields"])
             yield f"{title}最新一期未列出 " + "、".join(names) + "。"
+        if c.get("history_lost"):
+            yield f"{title}有历史版本读不出，没有与旧版比对，已提示过的旧字段可能再提示一次。"
         refused = [*c.get("unread", ()), *c.get("mismatch", ())]
         reasons: dict[str, list[str]] = {}
         for f in refused:

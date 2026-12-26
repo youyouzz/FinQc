@@ -192,6 +192,27 @@ def test_report_counts_every_edition_since_the_last_one(
     assert (f"旧期补读新字段，旧值未变：{name} 1 期。" in text) == bool(filled)
 
 
+@pytest.mark.parametrize("scope", [(), ("--module", "prices")])
+def test_an_unreadable_older_version_does_not_stop_the_report(tmp_path, capsys, scope):
+    spec, seen = FEEDS["nbs_month"], NOW - timedelta(hours=2)
+    row = {"period": "2026-11", "published": "2026-12-15", "url": "https://www.stats.gov.cn/x"}
+    for i, values in enumerate(({"cpi_yoy": 0.6}, {"cpi_yoy": 0.6, "ppirm_yoy": 8.4}), 1):
+        when = seen + timedelta(hours=i - 1)
+        full = row | {"id": i, "feed": "nbs_month", "seen": when.isoformat(), "values": values}
+        path = storage.write_vintage(tmp_path, "nbs_month", spec, {"2026-11": full}, when)
+        if i == 1:
+            older = path
+    older.write_bytes(b"cut")
+    result = run(tmp_path, "analysis", "--no-forecast", *scope)
+    text = Path(result["report"]["path"]).read_text(encoding="utf-8")
+    name = china_report.TITLES["nbs_month"]
+    assert f"{name}有历史版本读不出，没有与旧版比对，已提示过的旧字段可能再提示一次。" in text
+    assert "不再比对 nbs_month 的历史版本" in capsys.readouterr().err
+    (manifest,) = tmp_path.glob("reports/china_macro/*/*.json")
+    (event,) = json.loads(manifest.read_text(encoding="utf-8"))["events"]
+    assert event["edition"] == 2 and "same" not in event
+
+
 def test_back_to_extends_a_forced_window_once(tmp_path, monkeypatch):
     january = datetime(2027, 1, 1, 12, tzinfo=storage.LOCAL)
     month, quarter = FEEDS["nbs_month"], FEEDS["nbs_quarter"]
