@@ -192,6 +192,13 @@ def test_client_decodes_caches_and_posts_forms() -> None:
     assert seen[0].get_header("Accept-encoding") == "gzip"
 
 
+def test_client_sends_a_generic_user_agent() -> None:
+    build, seen = _opener(_Response(b"ok"))
+    with patch.object(web, "build_opener", build):
+        web.Client()("https://www.stats.gov.cn/a")
+    assert seen[0].get_header("User-agent") == "Mozilla/5.0 (compatible)"
+
+
 def test_client_rejects_before_any_request() -> None:
     client = web.Client()
     with pytest.raises(ValueError):
