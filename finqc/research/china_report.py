@@ -27,7 +27,7 @@ from finqc.ingest.china import nbs_industry
 from finqc.models import china_macro, cohort_factors, demography
 from finqc.models.china_macro import baselines, forward, fx_stats, growth
 
-VERSION = "china_macro_report@3"
+VERSION = "china_macro_report@4"
 
 _INDUSTRY_TITLES = {
     "nbs_profit": "利润、回款与库存",
@@ -269,9 +269,10 @@ def insights(feed: str, rows: dict):
 
 
 # Each manufacturing division appears once. The other two sectors have published totals.
-PROFIT_GROUP_VERSION = "nbs_profit_groups@1"
+PROFIT_GROUP_VERSION = "nbs_profit_groups@2"
 PROFIT_GROUPS = {
-    "原材料制造": ("20", "25", "26", "29", "30", "31", "32"),
+    "原材料制造（不含燃料加工）": ("20", "26", "29", "30", "31", "32"),
+    "石油、煤炭及其他燃料加工业": ("25",),
     "电子": ("39",),
     "其余装备": ("33", "34", "35", "36", "37", "38", "40"),
     "消费品": (
@@ -341,17 +342,20 @@ def _profit_distribution(v):
             pull = f"{contribution:+.2f}"
             if codes != ("manufacturing",):
                 contributions.append(contribution)
-        yield f"|{name}|{amount:,.1f}|{100 * amount / total:.1f}%|{growth}|{pull}|"
+        if codes == ("25",) and prior == [None]:
+            yield f"|{name}|{amount:,.1f}|—|—|—|"
+        else:
+            yield f"|{name}|{amount:,.1f}|{100 * amount / total:.1f}%|{growth}|{pull}|"
     if len(amounts) == len(groups) - 1:
         error = round(total - sum(amounts), 1)
         residual = (
             f"{v['profit_ytd_yoy'] - sum(contributions):+.2f}" if denominator else "—"
         )
-        yield f"|未分配及舍入差|{error:+.1f}|—|—|{residual}|"
+        yield f"|缺基数的行业及舍入差|{error:+.1f}|—|—|{residual}|"
     yield (
-        f"\n分组 `{PROFIT_GROUP_VERSION}`。三大门类取原表，制造业下分五组，小计不重复相加。"
+        f"\n分组 `{PROFIT_GROUP_VERSION}`。三大门类取原表，制造业下分六组，小计不重复相加。"
         "用本期利润和公布同比反推上年可比基数，以各组可比增量除以上年全部工业可比利润估算拉动。"
-        "任一行业缺可比基数，整组拉动留空。末行金额为分组尾差，拉动含未分配部分和舍入差。"
+        "组内有行业缺基数时，该组拉动留空。末行金额为尾差，拉动包含无法拆分的组和舍入差。"
     )
     missing = [
         name
@@ -433,7 +437,19 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
     row = rows[p]
     if feed in _INDUSTRY_TITLES:
         source = f"统计期 **{p}**　[国家统计局]({row['url']}) · {row['published']} 发布"
-        return source + "\n\n" + "\n".join(_industry_readings(feed, p, row["values"]))
+        body = "\n".join(_industry_readings(feed, p, row["values"]))
+        if feed == "nbs_profit":
+            missing = [
+                period
+                for period, item in sorted(rows.items())
+                if not period.endswith("-02")
+                and not _number(item["values"].get("profit_yoy"))
+            ]
+            if missing:
+                body += (
+                    "\n\n" + "、".join(missing) + " 未取得可确认的当月利润同比，留空。"
+                )
+        return source + "\n\n" + body
     lines = [f"观察期 **{p}**　[原始发布]({row['url']}) · {row['published']}"]
     notes = list(insights(feed, rows))
     if feed == "safe_fx":

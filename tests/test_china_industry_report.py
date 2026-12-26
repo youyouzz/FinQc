@@ -78,9 +78,11 @@ def test_industry_chapter_uses_published_yoy_and_excludes_missing_bases():
     assert "营业收入利润率（累计）|6.3%|+0.17个百分点" in md
     assert "采矿业|73.0|17.4%|+5%" in md and "公用事业|35.0|8.3%|-2%" in md
     assert "电子|10.0|2.4%|+100%|+1.25|" in md
-    assert "原材料制造|70.0|16.7%|—|—|" in md and "石油、煤炭及其他燃料加工业" in md
+    assert "原材料制造（不含燃料加工）|60.0|14.3%|—|+0.00|" in md
+    assert "石油、煤炭及其他燃料加工业|10.0|—|—|—|" in md
+    assert "2025-10 未取得可确认的当月利润同比" in md
     assert "其他制造（含修理、废弃资源）|30.0" in md
-    assert "未分配及舍入差|+2.0|" in md
+    assert "缺基数的行业及舍入差|+2.0|" in md
     assert "粗钢（万吨）|32|0%|320|+1.9%" in md and "23/41" in md and "350/620" in md
     assert "未季调" in md and "工业|70%|-2.5" in md
     assert (
@@ -97,6 +99,8 @@ def test_profit_groups_are_disjoint_and_invalidate_only_profit_cache(monkeypatch
     assert sorted(
         code for group in report.PROFIT_GROUPS.values() for code in group
     ) == [str(i) for i in range(13, 44)]
+    assert report.PROFIT_GROUP_VERSION == "nbs_profit_groups@2"
+    assert report.PROFIT_GROUPS["石油、煤炭及其他燃料加工业"] == ("25",)
     assert len(report.PROFIT_GROUPS["消费品"]) == 13
     assert report.PROFIT_GROUPS["电子"] == ("39",)
     assert len(report.PROFIT_GROUPS["其余装备"]) == 7
@@ -105,7 +109,7 @@ def test_profit_groups_are_disjoint_and_invalidate_only_profit_cache(monkeypatch
         return cli._fingerprints(select("industry"), {}, "2026-12-26")
 
     before = versions()
-    monkeypatch.setattr(report, "PROFIT_GROUP_VERSION", "nbs_profit_groups@2")
+    monkeypatch.setattr(report, "PROFIT_GROUP_VERSION", "nbs_profit_groups@3")
     after = versions()
     assert [k for k in before if before[k] != after[k]] == ["nbs_profit"]
 
@@ -115,7 +119,7 @@ def test_unusable_base_and_missing_amount_stay_blank():
     v["profit_39_ytd_yoy"] = -100
     del v["profit_41_ytd"]
     text = "\n".join(report._profit_distribution(v))
-    assert "电子|10.0|2.4%|-100%|—|" in text and "未分配及舍入差|" not in text
+    assert "电子|10.0|2.4%|-100%|—|" in text and "缺基数的行业及舍入差|" not in text
     assert "其他制造（含修理、废弃资源）|—|—|—|—|" in text
 
 

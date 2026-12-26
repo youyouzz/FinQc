@@ -144,7 +144,7 @@ def _coverage(data):
 
 
 def test_version_and_titles() -> None:
-    assert cr.VERSION == "china_macro_report@3"
+    assert cr.VERSION == "china_macro_report@4"
     assert next(iter(cr.TITLES)) == "safe_fx" and cr.TITLES["nbs_year"] == "人口"
 
 
