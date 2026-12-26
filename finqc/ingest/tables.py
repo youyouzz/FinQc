@@ -44,6 +44,12 @@ def _files(root: Path, pattern: str) -> list[str]:
     return files
 
 
+def last_indexone_update(root: Path) -> dict:
+    path = root / "updates.jsonl"
+    lines = path.read_text().splitlines() if path.exists() else []
+    return json.loads(lines[-1]) if lines else {}
+
+
 def indexone_window(root: Path) -> dict[str, str]:
     """The IndexOne market root's data window: `run.json` pins the full download, and every
     daily update that finished without failures (`updates.jsonl`) extends `end` to its `through`.
@@ -145,6 +151,13 @@ def load_indexone(con: duckdb.DuckDBPyConnection, root: Path) -> dict[str, str]:
                 "first": 'VARCHAR', "last": 'VARCHAR', "at": 'VARCHAR'}})
         ) WHERE rn = 1
     """)
+    # Both QC and cleaning use the same admitted fund set. Keep raw evidence intact.
+    excluded = last_indexone_update(root).get("hk_fund_excluded_ids", [])
+    if excluded:
+        for table in ("status", "eod"):
+            con.execute(
+                f"DELETE FROM {table} WHERE id IN (SELECT unnest(?))", [excluded]
+            )
     return config
 
 

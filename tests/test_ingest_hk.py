@@ -1,10 +1,11 @@
 """Only public, unambiguous HKD fund lines are eligible for new EOD requests."""
 
+import json
 from unittest.mock import Mock
 
 import pyarrow as pa
 
-from finqc.features import instruments
+from finqc.features import instruments, pit
 from finqc.ingest import hk
 
 
@@ -47,7 +48,7 @@ def test_funds_require_explicit_opt_in_and_the_public_hkd_counter(monkeypatch):
 
 
 def test_registry_controls_new_ids_and_reused_tickers_are_skipped(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ):
     folder = tmp_path / "features"
     folder.mkdir()
@@ -69,3 +70,12 @@ def test_registry_controls_new_ids_and_reused_tickers_are_skipped(
         ]
     )
     assert [r["id"] for r in hk.universe(source)] == ["A", "E"]
+    messages = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert messages == [
+        {"step": "hk_fund_unmatched", "symbol": symbol}
+        for symbol in ("2001.HK", "2002.HK")
+    ]
+
+
+def test_market_aggregate_keeps_the_downloaders_stock_types():
+    assert pit._HK_STOCK_TYPES == hk.SECURITY_TYPES

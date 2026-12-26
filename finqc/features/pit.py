@@ -521,6 +521,7 @@ _CN_PARTITIONS.update(
 )
 _CN_EXCLUSIONS = (*_CN_ROOT, "clean", "exclusions.parquet")
 _HK_CLEAN = ("market", "hk", "clean", "daily.parquet")
+_HK_STOCK_TYPES = ("Common Stock", "REIT", "Equity")
 _CN_DROP_RULES = (
     "not_in_stock_basic",
     "bj_pre_bse",
@@ -610,6 +611,26 @@ def cn_market_daily(*, root: Path = DATA) -> pd.DataFrame:
     return out.sort_index()[["breadth200", "turnover", "circ_mv", "n_traded"]]
 
 
+def hk_fund_errors(when: datetime, *, root: Path = DATA) -> dict[str, str]:
+    """Latest completed HK update as of the report, including an empty switch-off."""
+    cutoff = _utc(when)
+    path = root / "market/hk/updates.jsonl"
+    if not path.exists():
+        return {}
+    for line in reversed(path.read_text().splitlines()):
+        try:
+            run = json.loads(line)
+            if _utc(datetime.fromisoformat(run["finished_at"])) <= cutoff:
+                return {
+                    symbol: item["status"]
+                    for symbol, item in run.get("hk_funds", {}).items()
+                    if item["status"] != "ok"
+                }
+        except (KeyError, TypeError, ValueError):  # incomplete append
+            continue
+    return {}
+
+
 def _hk_stock_source(con: duckdb.DuckDBPyConnection, daily: Path, manifest: bytes) -> str:
     """Validate the clean pair before selecting the historical stock universe."""
     names = daily.with_name("instruments.parquet")
@@ -627,9 +648,9 @@ def _hk_stock_source(con: duckdb.DuckDBPyConnection, daily: Path, manifest: byte
     try:
         con.execute(
             """CREATE TEMP TABLE hk_types AS
-               SELECT instrument_id, nullif(trim(security_type), '') IN
-                   ('Common Stock', 'REIT', 'Equity') AS is_stock FROM read_parquet(?)""",
-            [str(names)],
+               SELECT instrument_id, nullif(trim(security_type), '') = ANY(?) AS is_stock
+               FROM read_parquet(?)""",
+            [list(_HK_STOCK_TYPES), str(names)],
         )
     except duckdb.BinderException as error:
         raise FileNotFoundError("invalid HK instrument metadata") from error
