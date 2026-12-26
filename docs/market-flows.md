@@ -31,6 +31,6 @@
 ## 数据与边界
 
 - [上交所](https://www.sse.com.cn/market/funddata/volumn/etfvolumn/)和[深交所](https://www.szse.cn/market/fund/volume/etf/index.html)的万份换算为份。用已有 Tushare 客户端匹配 [fund_nav](https://tushare.pro/document/2?doc_id=119) 公告日与净值日，缺凭据时仍可更新份额。发行人[历史表](https://www.ssga.com/library-content/products/fund-data/etfs/us/navhist-us-en-spy.xlsx)覆盖部分美元基金。VOO、IVV、QQQ 等未核验到可靠日份额时仅展示报价，禁止由市值反推。
-- 港股基金行情随[港股增量](data-quality.md)按需接入。`market_flows@3` 用本地 Tushare `hk_tradecal` 核对报价日及 5 日、20 日窗口起点。日历缺失或未覆盖报价日时保留行情日并报缺，停牌或低精度行造成起点错位时撤下相应窗口。距高点要求截至报价日最近 252 个开市日都有合格复权收盘，缺一天就留空。
+- 港股基金行情随[港股增量](data-quality.md)按需接入。`market_flows@3` 用本地 Tushare `hk_tradecal` 核对报价日及 5 日、20 日窗口起点。日历缺失或未覆盖报价日时保留行情日并报缺，停牌或低精度行造成起点错位时撤下相应窗口。距高点要求截至报价日最近 252 个开市日都有合格复权收盘，缺一天就留空。资金表和周报按截止时刻前最后一次完成的港股增量，逐只标明清单未匹配、供应商权限或请求错误、空表、响应异常或缺最新交易日。只有客户端明确返回 HTTP 状态码时才列该码。失败组在 `quote` 中记 `refresh_failed` 和 `error`，不以旧报价冒充更新成功。
 - 南向单位及日历见[历史核对](macro-modules.md)，北向日成交没有净方向。美国财政部 [TIC](https://home.treasury.gov/data/treasury-international-capital-tic-system-home-page) 按买入方向分别列美国和海外长期证券。短债持有变化含存量影响。银行存款、[OFR 货基](https://www.financialresearch.gov/money-market-funds/)和券商应收不等同申购金额。
 - [英格兰银行黄金](https://www.bankofengland.co.uk/gold)仅指该行托管量。GLD 份额与托管黄金吨数不可相加。[CFTC 分类期货](https://www.cftc.gov/PressRoom/PressReleases/9336-26)使用两次实报日期，不假定间隔为一周，何时可见以取得时刻为准。具体列、时点和使用限制见[采集定义](../finqc/ingest/flow_sources.py)。
