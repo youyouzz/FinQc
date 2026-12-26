@@ -581,8 +581,8 @@ BARE = "<html><title>{}</title><p>{}</p></html>"
         ('<meta name="ArticleTitle" content="安全验证">请完成验证', "可能要求验证", True),
         ('<meta content="安全校验" name="ArticleTitle">请稍等', "可能要求验证", True),
         (
-            '<meta name="ArticleTitle" content="国家统计局"><meta name="PubDate" content="2026/11/16">'
-            "<div>拖动滑块继续</div>",
+            '<meta name="ArticleTitle" content="国家统计局">'
+            + '<meta name="PubDate" content="2026/11/16"><div>拖动滑块继续</div>',
             "可能要求验证",
             True,
         ),

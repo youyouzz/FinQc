@@ -283,7 +283,7 @@ def context(root: Path, when: datetime, previous: dict) -> dict[str, Any]:
     catalog = subjects.catalog()
     events, again, closed, unobserved, kept = [], [], [], [], {}
     for k, event in active.items():
-        kind, key, rest = _parts(k)
+        kind, _, _ = _parts(k)
         if kind == "release":
             if fresh := news(event, known):
                 events.append(dict(event, subjects=fresh))
