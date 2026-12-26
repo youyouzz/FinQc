@@ -163,12 +163,27 @@ def _rrp_daily(ctx: Context) -> Obs:
     return Obs(values, pd.Series(values.index, index=values.index), "D")  # release lag is 0 days
 
 
-def net_liquidity(ctx: Context, months_back: int = 0) -> Known:
-    """Fed balance sheet minus Treasury General Account minus reverse repos, $bn."""
-    walcl = ctx.known("walcl", months_back)
-    tga = ctx.known("tga", months_back)
-    rrp = ctx.known(_rrp_daily(ctx), months_back)
-    return (walcl - tga) / 1000.0 - rrp
+def net_liquidity(ctx: Context) -> Obs:
+    """Fed balance sheet minus Treasury General Account minus reverse repos on each Wednesday, $bn.
+
+    Dated by the Wednesday, so a change always compares two Wednesdays. Reading each leg as of a
+    calendar day a year apart pairs the wrong weeks whenever the newest H.4.1 is not in yet, and
+    on every Thursday."""
+    walcl, tga, rrp = ctx.obs("walcl"), ctx.obs("tga"), _rrp_daily(ctx)
+    weeks = walcl.values.index.intersection(tga.values.index)
+    # A Wednesday without an operation is a holiday: the last balance is still out, which is only
+    # known once a later day has been published.
+    balance = rrp.values.reindex(weeks, method="ffill")
+    values = (walcl.values[weeks] - tga.values[weeks]) / 1000.0 - balance
+    pub = pd.concat([walcl.pub[weeks], tga.pub[weeks], rrp.pub.reindex(weeks, method="bfill")],
+                    axis=1).max(axis=1, skipna=False)
+    known = values.notna() & pub.notna()
+    return Obs(values[known], pub[known], "W")
+
+
+def _over_52_weeks(v: pd.Series) -> pd.Series:
+    """Percent change on the same weekday 52 weeks earlier."""
+    return (v / v.reindex(v.index - pd.Timedelta(weeks=52)).to_numpy() - 1.0) * 100.0
 
 
 def _log_returns(obs: Obs) -> pd.Series:
@@ -313,8 +328,8 @@ FACTORS: tuple[Factor, ...] = (
       decimals=3, anchor=Anchor(0.10, ">10bp = 资金紧"), note="2021-07 起"),
     F("mp_liq_netliq_yoy", "liq", "净流动性同比（资产负债表−TGA−RRP）", "%",
       ("walcl", "tga", "rrp"),
-      lambda c: kchange(net_liquidity(c), net_liquidity(c, 12), lambda a, b: (a / b - 1.0) * 100.0),
-      version="3", direction=-1, note="资产负债表与 TGA 同取周三值"),
+      lambda c: c.known(net_liquidity(c).map(_over_52_weeks)),
+      version="4", direction=-1, note="资产负债表、TGA、逆回购同取周三值，和 52 周前的周三比"),
     # -- commodities and gold (checklist; high = hotter / dearer)
     F("mp_cmd_real_gold", "cmd", "实际金价（金价 ÷ CPI）", "$/指数", ("wb_gold", "cpi"),
       lambda c: c.known(_ratio(c.obs("wb_gold"), c.obs("cpi"))), version="2", decimals=2, relative=True),

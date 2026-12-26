@@ -463,6 +463,55 @@ def test_reverse_repos_keep_their_balance_over_a_holiday() -> None:
     assert us._rrp_daily(ctx).values["2013-09-19"] == 0.0  # no operation in the early years
 
 
+def _fed(cut: str | None = None) -> dict[str, object]:
+    """Wednesday balances rising by 1 a week since 2015, and repos that differ by weekday."""
+    weeks = pd.date_range("2015-01-07", "2026-12-23", freq="W-WED")
+    days = pd.bdate_range("2015-01-01", "2026-12-28").difference([pd.Timestamp("2024-12-25")])
+    assets = pd.Series(np.arange(len(weeks)) * 1000.0 + 1_000_000.0, index=weeks)
+    repos = pd.Series(np.where(days.day_of_week == 2, 0.0, 500.0), index=days)
+    repos["2024-12-24"] = 7.0
+
+    def lagged(series: pd.Series, lag: int):
+        def load(asof: pd.Timestamp) -> mp.Obs:
+            pub = pd.Series(series.index + pd.Timedelta(days=lag), index=series.index)
+            known = (pub <= asof) & (series.index <= pd.Timestamp(cut or "2100-01-01"))
+            return mp.Obs(series[known], pub[known], "D")
+        return load
+
+    return {"walcl": lagged(assets, 1), "tga": lagged(assets * 0.0, 1), "rrp": lagged(repos, 0)}
+
+
+NETLIQ = next(f for f in us.FACTORS if f.id == "mp_liq_netliq_yoy")
+
+
+def test_net_liquidity_compares_the_same_wednesday() -> None:
+    def reading(asof: str, cut: str | None = None) -> mp.Reading:
+        return mp.read_factor(NETLIQ, mp.Context((), asof, loaders=_fed(cut)))
+
+    level = {d: 1000.0 + i for i, d in enumerate(pd.date_range("2015-01-07", "2026-12-23", freq="W-WED"))}
+    expected = (level[pd.Timestamp("2026-12-16")] / level[pd.Timestamp("2025-12-17")] - 1) * 100
+    # Friday the 25th: the balance sheet of the 23rd was due but is not stored yet, while a year
+    # earlier the one of the 24th was known. The base stays 52 weeks before the newest Wednesday.
+    late = reading("2026-12-25", cut="2026-12-22")
+    assert late.data_date == "2026-12-16" and late.value == pytest.approx(expected)
+    # On a Thursday the calendar day a year earlier knew one Wednesday less.
+    assert reading("2026-12-17").value == pytest.approx(expected)
+    assert NETLIQ.key == "mp_liq_netliq_yoy@4"
+
+
+def test_net_liquidity_on_a_holiday_waits_for_the_next_operation() -> None:
+    ctx = mp.Context((), "2026-12-28", loaders=_fed())
+    net = us.net_liquidity(ctx)
+    day = pd.Timestamp("2024-12-25")  # no operation: the balance of the 24th is still out
+    assert net.values[day] == pytest.approx(1000.0 + 520 - 7.0)
+    assert net.pub[day] == pd.Timestamp("2024-12-26")
+    # History read later equals what a run on that day said.
+    later = NETLIQ.compute(ctx).v
+    for asof in ("2020-04-30", "2024-12-31", "2025-07-31"):
+        then = NETLIQ.compute(mp.Context((), asof, loaders=_fed())).v.iloc[-1]
+        assert later[pd.Timestamp(asof)] == pytest.approx(then)
+
+
 def test_us_factor_set_is_consistent() -> None:
     fs = report.region("us")
     ids = [f.id for f in fs.factors]
