@@ -23,6 +23,10 @@ FAKE_PYTHON = f"""#!/bin/bash
 if [ "$1" = -c ]; then exec {sys.executable} "$@"; fi
 echo "$*" >> "$CALLS"
 case "$*" in
+  *finqc.ai.briefs.long_term*) echo "${{FINQC_MARKET_UPDATE-unset}}" > "$CALLS.market" ;;
+esac
+[ -n "${{FAKE_FAIL:-}}" ] && [ "$*" = "$FAKE_FAIL" ] && exit 1
+case "$*" in
   *finqc.research.china_macro*)
     echo '{BIG}'
     [ -n "${{FAKE_CHINA_FAIL:-}}" ] && {{ echo "宏观分析未完成，lock" >&2; exit 2; }}
@@ -139,6 +143,42 @@ def test_long_term_without_daily_lets_brief_fill_china_gaps(repo, args, brief):
     assert not any("china_macro" in c or "finqc.ingest" in c for c in calls)
     assert calls.count(brief) == 1
     assert any("finqc.research.household --due-only" in c for c in calls)
+    expected = "skipped TUSHARE_TOKEN INDEXONE_API_KEY" if "--sync" in args else "none"
+    assert market_state(repo) == expected
+
+
+def market_state(repo) -> str:
+    """What the fake brief found in FINQC_MARKET_UPDATE."""
+    return (repo / "calls.log.market").read_text().strip()
+
+
+def test_brief_learns_which_market_step_failed_and_never_a_key(repo):
+    keys = {"TUSHARE_TOKEN": "s3cret-a", "INDEXONE_API_KEY": "s3cret-b"}
+    failing = "-m finqc.ingest.quality hk"
+    result, calls = run(repo, "long_term.sh", "--sync", FAKE_FAIL=failing, **keys)
+    assert result.returncode == 0, result.stderr
+    assert "-m finqc.ingest.clean hk" not in calls  # the earlier clean data stays
+    state = market_state(repo)
+    assert state.startswith(
+        "ran;us update=ok;us quality=ok;us clean=ok;hk update=ok;hk quality=failed;"
+        "cn update=ok;cn quality=ok;cn clean=ok;macro update=ok"
+    )
+    assert "s3cret" not in state + result.stdout + result.stderr
+    assert not list((repo / "data/runs").glob(".steps*"))
+
+    # One missing variable is named alone, and an old value is never passed on.
+    old = {"FINQC_MARKET_UPDATE": "ran;us clean=ok"}
+    result, calls = run(repo, "long_term.sh", "--sync", TUSHARE_TOKEN="s3cret-a", **old)
+    assert market_state(repo) == "skipped INDEXONE_API_KEY"
+    assert "INDEXONE_API_KEY" in result.stderr and "TUSHARE_TOKEN" not in result.stderr
+    run(repo, "long_term.sh", "--refresh", **old)
+    assert market_state(repo) == "none"
+
+
+def test_daily_alone_needs_no_step_file(repo):
+    result, _ = run(repo, "daily.sh", "--skip-download", FAKE_FAIL="-m finqc.ingest.clean us")
+    assert result.returncode == 1 and not result.stderr
+    assert "failed: us clean" in daily_log(repo)
 
 
 def test_long_term_rejects_internal_flag_and_preview_stays_read_only(repo):

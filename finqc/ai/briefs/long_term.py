@@ -9,6 +9,7 @@ from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
+from finqc.ai.briefs import updates
 from finqc.ai.forecasts import credit
 from finqc.features import china_macro as official
 from finqc.features import (
@@ -48,20 +49,26 @@ def periods(when: datetime) -> dict[str, str]:
     }
 
 
-def refresh(specs: tuple[monitor.Series, ...]) -> list[str]:
-    """Use the existing validation and immutable vintages. Do not log credentials or exceptions."""
+def refresh(specs: tuple[monitor.Series, ...]) -> dict[str, str]:
+    """Why each ``source/series`` kept its old version, as a kind of `updates.FAULTS`.
+
+    ``lost`` marks a series that was stored with a weaker optional column. Uses the existing
+    validation and immutable vintages, and keeps credentials and exception texts out."""
     requests = [(spec.source, spec.code) for spec in specs]
     requests.extend((raw.source, raw.series) for raw in watch_inputs.INPUTS)
     requests.extend(market_flows.inputs())
     requests.append(("shfe", "weekly"))
     requests.extend(("shfe_stock", code) for code in STOCKS)
     planned, missing = macro.plan(requests)
-    missing.extend(etf.update_cn(macro.ROOT, instruments.fund_symbols()))
-    return missing + [
-        f"{row['source']}/{row['series']}"
-        for row in macro.run_plan(macro.ROOT, planned)
-        if not row["ok"]
-    ]
+    errors = dict.fromkeys(missing, "no registered source")
+    errors |= etf.update_cn(macro.ROOT, instruments.fund_symbols())
+    kinds = {key: updates.fault(detail) for key, detail in errors.items()}
+    for row in macro.run_plan(macro.ROOT, planned):
+        if not row["ok"]:
+            kinds[f"{row['source']}/{row['series']}"] = updates.fault(row["error"])
+        elif row.get("lost"):
+            kinds[f"{row['source']}/{row['series']}"] = "lost"
+    return kinds
 
 
 def number(x: float | None, fmt: str = ",.2f") -> str:
@@ -402,6 +409,17 @@ def render(s: dict, old: dict, when: datetime) -> str:
             "行情、宏观、估值均为研究输入。市场一致预期未接入。"
         ),
         "",
+    ]
+    if states := s.get("market_update"):
+        lines.extend(updates.market_lines(states))
+    if s.get("market_flows"):
+        lines.extend("- " + note for note in market_flows.calendar_notes(s["market_flows"]))
+    if weeks := updates.skipped_weeks(old, when.astimezone(LOCAL).date()):
+        lines.append(
+            f"- 上次存档后有 {weeks} 周没有出报告。五日涨跌和同合约周变化只覆盖最近一周，中间几周须另查。"
+        )
+    lines += [
+        "",
         "## 变化与复核",
         "",
     ]
@@ -421,8 +439,7 @@ def render(s: dict, old: dict, when: datetime) -> str:
         )
     if missing:
         lines.append("- 无有效行情的标的包括" + "、".join(missing) + "。")
-    if s["fetch_failed"]:
-        lines.append("- 刷新失败，保留旧版本或空值。" + "、".join(s["fetch_failed"]))
+    lines.extend(updates.fault_lines(s["fetch_errors"], s["fetch_lost"], old))
     lines += reminders(s)
     if s.get("market_flows"):
         lines.extend(["", market_flows.render(s["market_flows"], compact=True)])
@@ -533,15 +550,19 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
     monthly = full or old.get("periods", {}).get("month") != keys["month"]
     quarterly = full or old.get("periods", {}).get("quarter") != keys["quarter"]
     specs = monitor.WEEKLY + (monitor.MONTHLY if monthly else ())
-    failed = refresh(specs) if fetch else []
+    faults: dict[str, str] = {}
     if fetch:
-        failed.extend(china_macro.refresh_due(pit.DATA))
+        faults = dict(refresh(specs))
+        faults |= updates.bulletin_faults(china_macro.refresh_due(pit.DATA), pit.DATA)
+    lost = [key for key, kind in faults.items() if kind == "lost"]
+    faults = {key: kind for key, kind in faults.items() if kind != "lost"}
     when = datetime.now(LOCAL)
     panel = monitor.macro_panel(specs, when, pit.DATA)
     prices = monitor.prices_panel(
         instruments.groups_for_prices(registry), when, pit.DATA
     )
     history = monitor.weekly_valuations(prices, old.get("pe_history", {}))
+    states = updates.markets(prices, when, pit.DATA, os.environ.get(updates.ENV, ""))
     s: dict = {
         "versions": [
             monitor.VERSION,
@@ -562,20 +583,23 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
         "periods": keys,
         "monthly": monthly,
         "quarterly": quarterly,
-        "fetch_failed": failed,
+        "market_update": states,
+        "fetch_failed": [*updates.unfinished(states), *faults],
+        "fetch_errors": faults,
+        "fetch_lost": lost,
         "prices": prices,
         "commodities": commodities.weekly(when, pit.DATA),
         "pe_history": history,
         "macro": panel,
         "macro_watch": macro_watch.build(
-            when, pit.DATA, old.get("macro_watch"), tuple(failed)
+            when, pit.DATA, old.get("macro_watch"), tuple(faults)
         ),
         "market_flows": market_flows.build(
             when,
             pit.DATA,
             prices=prices,
             previous=old.get("market_flows"),
-            failed=tuple(failed),
+            failed={key: updates.FAULTS[kind] for key, kind in faults.items()},
         ),
         "last_macro": old.get("last_macro", {}) | panel,
         "instruments": registry,
