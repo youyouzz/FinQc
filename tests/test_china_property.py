@@ -1,13 +1,15 @@
-"""Synthetic NBS property releases only: parsing and the release list."""
+"""Synthetic NBS property releases only: parsing, the release list and the report sections."""
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime
 
 import pytest
 
-from finqc.ingest.china import FEEDS
+from finqc.features import pit
+from finqc.ingest.china import FEEDS, storage
 from finqc.ingest.china import nbs_property as prop
+from finqc.research import china_report as report
 
 FUNDS = [
     ["房地产开发投资（亿元）", "500", "-9.0"],
@@ -256,3 +258,65 @@ def test_release_list_must_be_readable_ordered_and_unique(site) -> None:
             date(2026, 10, 31),
             date(2026, 11, 30),
         )
+
+
+def test_report_sections_through_storage_and_pit(site, tmp_path) -> None:
+    now = datetime(2026, 12, 26, 4, tzinfo=UTC)
+    data = {}
+    for feed, start in (
+        ("nbs_property", date(2025, 12, 31)),
+        ("nbs_home_prices", date(2026, 11, 30)),
+    ):
+        rows = {
+            r["period"]: dict(r, feed=feed, id=i, seen=now.isoformat())
+            for i, r in enumerate(fetch(feed, site, start, date(2026, 11, 30)), 1)
+        }
+        storage.write_vintage(tmp_path, feed, FEEDS[feed], rows, now)
+        assert (
+            pit.china_releases(
+                [feed], datetime(2026, 12, 25, tzinfo=UTC), root=tmp_path
+            )
+            == {}
+        )
+        data |= pit.china_releases([feed], now, root=tmp_path)
+
+    funds = report.section(
+        "nbs_property", FEEDS["nbs_property"], data["nbs_property"], "2026-12-26"
+    )
+    assert (
+        "|到位资金|2026-11（亿元）|公布同比|2026-10 公布同比|2025-11 公布同比|" in funds
+    )
+    assert "|定金及预收款|300|+3.0%|+3.0%|—|" in funds
+    assert "现有 2 期" in funds and "|2026-11|800|+6.5%|" in funds
+    assert "|指标|本期|上年同期|变动|" not in funds  # no growth from two printed levels
+
+    homes = report.section(
+        "nbs_home_prices",
+        FEEDS["nbs_home_prices"],
+        data["nbs_home_prices"],
+        "2026-12-26",
+    )
+    assert (
+        "|2026-11|10 / 5 / 55|-0.20%|10 / 5 / 55|-2.90%|2 / 0 / 68|-0.45%|0 / 0 / 70|-5.00%|"
+        in homes
+    )
+
+    # February has no earlier release in its year.
+    early = {k: v for k, v in data["nbs_property"].items() if k <= "2026-02"}
+    text = report.section("nbs_property", FEEDS["nbs_property"], early, "2026-03-20")
+    assert "|上期公布同比|2025-02 公布同比|" in text and "网签" not in text
+
+
+def test_contracts_and_receipts_side_by_side(site) -> None:
+    (row,) = fetch("nbs_property", site, date(2026, 11, 30), date(2026, 11, 30))
+    sales = {"home_sales": 900.0, "home_sales_yoy": -4.0}
+    data = {
+        "nbs_property": {"2026-11": row},
+        "nbs_month": {"2026-11": {"values": sales}},
+    }
+    (line,) = report.synthesis(data)
+    assert "新建商品房销售额 900 亿元，同比 -4.0%" in line
+    assert "定金及预收款 300 亿元，同比 +3.0%" in line
+    assert "个人按揭贷款 120 亿元，同比 -11.0%" in line
+    data["nbs_month"]["2026-11"]["values"] = {"home_sales": 900.0}
+    assert list(report.synthesis(data)) == []
