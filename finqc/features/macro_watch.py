@@ -150,6 +150,11 @@ _SPENDING = {
     "budget_spending_month": ("一般公共预算支出单月同比", "fiscal_spending"),
     "fund_spending_month": ("政府性基金支出单月同比", "fund_spending"),
 }
+# Year-to-date credit flows and the year-on-year difference the bulletin prints for each.
+_ANNOUNCED = {
+    "gov_bond_net_ytd": "gov_bond_net_yoy_diff",
+    "real_rmb_loans_ytd": "real_rmb_loans_yoy_diff",
+}
 # Later rows, for reading only. The China report has each release in full.
 _REFERENCE = _SPENDING.keys() | {
     "cn:pbc_money.gov_bond_net_ytd",
@@ -301,6 +306,8 @@ def _markets(when: datetime, root: Path, rows: dict) -> None:
             "status": "missing",
         }
         rows[key] = row
+        if key in _LOCAL and spec.op == "yoy":
+            row["digits"] = 2
         if spec.op in ("level", "headcount") and spec.first.release.period in ("M", "Q"):
             row["unit"] = spec.first.unit
         legs = []
@@ -475,10 +482,10 @@ def _spent(records: dict, amount: str, last: str, before: str) -> tuple[float | 
         total, announced = values.get(amount), values.get(amount + "_yoy")
         base = records.get(_year_ago(p), {}).get("values", {}).get(amount)
         if None in (total, announced, base):
-            return None, "尚未取得"
+            return None, "尚未取得" if p == last else f"{p} 尚未取得"
         growth = percent_change(total, base)
         if growth is None or abs(growth - announced) > 0.1 + 1e-9:
-            return None, "基数与公报同比对不上"
+            return None, f"{p} 基数与公报同比对不上"
         pairs.append((total, base))
     (total, base), (total_before, base_before) = pairs
     return percent_change(total - total_before, base - base_before), "基数非正"
@@ -493,26 +500,31 @@ def _spending(records: dict, common: dict, rows: dict) -> None:
             topic=FISCAL,
             label=label,
             unit="%",
+            digits=1,
             comparison="近两月合计同比（%）",
             subjects=[f"cn:mof_fiscal.{amount}"],
         )
         rows[code] = row
-        value, note = None, "尚未取得"
+        # Either figure can be known without the other: a month missing in between stops the
+        # single month, not the two together.
+        value, note, two, why = None, "尚未取得", None, ""
         if month > 2:
             before = _previous(period, "M")
             value, note = _spent(records, amount, period, before)
             if month > 3:
                 two, why = _spent(records, amount, period, _previous(before, "M"))
             else:
-                two, why = None, "2 月未单独公布"
-            row.update({"change": two} if two is not None else {"note": why})
+                why = "2 月未单独公布"
         elif month:
             note = "1 至 2 月合并公布，不拆"
-        if value is None:
-            row.pop("change", None)
-            row.update(status="missing", note=note)
-        else:
+        if two is not None:
+            row["change"] = two
+        if value is not None:
             row["value"] = value
+            if two is None:
+                row["note"] = why
+        else:
+            row.update(status="missing", note=note)
 
 
 def _official(data: dict, when: datetime, rows: dict) -> None:
@@ -537,8 +549,6 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
             rows[key] = row
             if field not in latest:
                 row["status"] = "missing"
-                if key in _REFERENCE:
-                    row["note"] = "尚未取得"
                 continue
             value = latest[field]
             row["value"] = value
@@ -569,13 +579,13 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
                 if field in prior:
                     row["change"] = value - prior[field]
                     _base(row, records[previous], prior[field])
-            elif field == "gov_bond_net_ytd":
+            elif field in _ANNOUNCED:
+                # Never the difference of two rounded totals: the row stays without a change.
                 row["comparison"] = "公报同比增减（亿元）"
-                if (announced := latest.get("gov_bond_net_yoy_diff")) is not None:
+                if (announced := latest.get(_ANNOUNCED[field])) is not None:
                     row["change"] = announced
             elif field in (
                 "household_loans_ytd",
-                "real_rmb_loans_ytd",
                 "trade_balance",
                 "trade_balance_ytd",
             ):
@@ -584,7 +594,9 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
                     row["change"] = value - year[field]
                     _base(row, records[annual], year[field])
             else:
-                row["comparison"] = "原值同比（%）"
+                # The bureau announces real growth of these three. The amounts give nominal.
+                nominal = feed == "nbs_quarter"
+                row["comparison"] = "名义同比（%）" if nominal else "原值同比（%）"
                 if field in year:
                     row["change"] = percent_change(value, year[field])
                     _base(row, records[annual], year[field])

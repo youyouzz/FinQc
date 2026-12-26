@@ -19,6 +19,7 @@ from finqc.features import pit
 from finqc.features.basic_stats import percent_change
 from finqc.models.china_macro import fx_return, fx_stats, year_ago
 from finqc.research.archive import LOCAL
+from finqc.research.china_report import credit_change
 
 #: @5: identify gaps in unscheduled series and date the last available observation.
 VERSION = "macro-review@5"
@@ -39,7 +40,7 @@ SPREADS = (
 FX_MOVE = 1.0
 RATE_MOVE = 25.0
 STATE = {
-    "missing": "缺数",
+    "missing": "尚未取得",
     "stale": "过期",
     "failed": "刷新失败",
     "older": "期次倒退",
@@ -274,6 +275,9 @@ def yuan_account(
         row["interest"], row["now"] = _interest(rate, start, end, months), rate(today)
         if row["now"] is not None:
             row["now_period"] = series.index[-1].date().isoformat()
+            # How far the short end went since the one-year quote, which lags it by weeks.
+            if "annual" in row and (then := rate(date.fromisoformat(row["annual_period"]))) is not None:
+                row["since_annual"] = 100 * (row["now"] - then)
         if f"{raw.source}/{raw.series}" in failed and (
             row["now"] is not None or row["interest"] is not None
         ):
@@ -301,7 +305,19 @@ def _yuan_table(account: dict[str, Any]) -> list[str]:
         return f"|{label}|" + "|".join(cells) + "|"
 
     kept = "、".join(f"{k}（截至 {v}）" for k, v in account["kept"].items())
-    home_quote = f"{now:.2f}%（{account['home_period']}）" if now is not None else "缺数"
+    home_quote = f"{now:.2f}%（{account['home_period']}）" if now is not None else STATE["missing"]
+
+    def break_even(r: dict) -> str:
+        text = (
+            f"{r['break_even']:.4f}（较现价 {100 * (r['break_even'] / r['rate'] - 1):+.1f}%，"
+            f"一年期报价截至 {r['annual_period']}"
+        )
+        moved = r.get("since_annual", 0)
+        if abs(moved) >= RATE_MOVE:
+            text += f"，未反映其后短端{'上行' if moved > 0 else '下行'} {abs(moved):.0f} bp"
+        return text + "）"
+
+    without = [r["name"] for r in rows if "annual" not in r]
     return [
         *title,
         *([f"本次刷新失败，沿用旧值的有{kept}。", ""] if kept else []),
@@ -317,8 +333,7 @@ def _yuan_table(account: dict[str, Any]) -> list[str]:
              lambda r: f"{r['gap']:+.1f} 个百分点（{r['now']:.2f}%，{r['now_period']}）"),
         line("一年期参考利率", "annual",
              lambda r: f"{r['annual']:.3f}%（{r['annual_period']}）"),
-        line("一年盈亏平衡汇率", "break_even", lambda r: (
-            f"{r['break_even']:.4f}（较现价 {100 * (r['break_even'] / r['rate'] - 1):+.1f}%）")),
+        line("一年盈亏平衡汇率", "break_even", break_even),
         "",
         (
             "过去一年按 3 个月美债、1 个月 HIBOR、人民币同业拆借月均利率滚动，各取滚动日已公布值。"
@@ -328,8 +343,17 @@ def _yuan_table(account: dict[str, Any]) -> list[str]:
         (
             "持平点按美国财政部 52 周国库券拍卖投资利率和香港金管局 364 日外汇基金票据年率估算，"
             "人民币端假设当前拆借月均利率维持一年。缺一年期报价时留空。未计换汇成本，不预测汇率。"
+            "364 日票据由金管局按月成批公布，可能比短端晚几周。"
         ),
         "",
+        *([
+            (
+                f"{'、'.join(without)}还没有可用的一年期报价，持平点空着。补法是联网运行 "
+                "`.venv/bin/python -m finqc.ingest.macro --source hkma fiscaldata "
+                "--series efb_364d bill_52w`。"
+            ),
+            "",
+        ] if without else []),
     ]
 
 
@@ -389,7 +413,7 @@ def _gap(key: str, row: dict) -> str:
 def _spread_table(rows: dict, spreads: list[dict]) -> list[str]:
     def quote(key: str | None) -> str:
         if key is None:
-            return "—（无本地港元长债）"
+            return "—（本库未接港元长债收益率）"
         row = rows[key]
         if row["status"] != "ok" or row.get("waiting"):
             return _gap(key, row)
@@ -470,6 +494,7 @@ def number(row: dict) -> str:
         if row["unit"] in ("%", "个百分点")
         else 2
     )
+    digits = row.get("digits", digits)
     return f"{row['value']:,.{digits}f}".rstrip("0").rstrip(".") + row["unit"]
 
 
@@ -488,6 +513,18 @@ def _single_month(row: dict) -> str:
     return text + (f"，{month - 1} 月 {reading('prior')}" if "prior" in single else "")
 
 
+def _no_change(row: dict) -> str:
+    """Which reading is missing. The value beside it stands, so never call that one in doubt."""
+    against = row.get("comparison", "")
+    if "note" in row:
+        return row["note"]
+    if against.startswith("公报"):
+        return "缺公布的同比增减"
+    if "同比" in against or "上年" in against:
+        return "缺上年同期，不列同比"
+    return f"缺上{'季' if 'Q' in row['period'] else '月'}读数，不列变化"
+
+
 def comparison(row: dict, brief: bool = False) -> str:
     if row.get("comparison") == "仅列报价":
         return "仅列报价"
@@ -501,12 +538,15 @@ def comparison(row: dict, brief: bool = False) -> str:
         return "，".join(parts) or "无可比报价"
     value = row.get("change")
     if value is None:
-        text = row.get("note", "缺可比基期")
-    elif row["comparison"] == "原值同比（%）":
-        text = f"同比 {value:+.2f}%"
+        text = _no_change(row)
+    elif row["comparison"] in ("原值同比（%）", "名义同比（%）"):
+        text = f"{'名义' * row['comparison'].startswith('名义')}同比 {value:+.2f}%"
+    elif row["comparison"] == "公报同比增减（亿元）":
+        text = "公报同比增减 " + credit_change(value)
     else:
         label, _, unit = row["comparison"].partition("（")
-        text = f"{label} {value:+,.2f} {unit.removesuffix('）')}"
+        gap = "" if unit == "%）" else " "
+        text = f"{label} {value:+,.{row.get('digits', 2)}f}{gap}{unit.removesuffix('）')}"
     return text + _single_month(row)
 
 
@@ -553,7 +593,7 @@ def render(panel: dict, *, compact: bool = False, preview: bool = False) -> str:
                 f"{indicators.TOPICS[topic]}（{'、'.join(problems)}）"
             )
     if indicators_by_topic:
-        lines.extend(["待发布或缺数：" + "、".join(indicators_by_topic) + "。", ""])
+        lines.extend(["待发布或尚未取得：" + "、".join(indicators_by_topic) + "。", ""])
     lines.extend(
         [
             "|专题|本期重点与对照|跟踪项数|"
@@ -569,10 +609,12 @@ def render(panel: dict, *, compact: bool = False, preview: bool = False) -> str:
             if key == "us_core_cpi" and row["status"] != "ok":
                 summary.append(_gap(key, row))
                 continue
-            if row.get("value") is None:
+            if row.get("value") is None and row.get("change") is None:
                 continue
             context = comparison(row, True)
-            if row["status"] != "ok" or row.get("waiting"):
+            if row.get("value") is None:
+                context = f"{_status(row)}；{context}"
+            elif row["status"] != "ok" or row.get("waiting"):
                 context = _status(row)
             summary.append(
                 f"{row['label']} {number(row)}（{row['period']}，{context}）"
@@ -592,7 +634,7 @@ def render(panel: dict, *, compact: bool = False, preview: bool = False) -> str:
             )
         if preview:
             status = f"{sum('value' in rows[k] for k in grouped[topic])}/{len(grouped[topic])}"
-        empty = rows[HEADLINES[topic][0]].get("note", "缺数据")
+        empty = rows[HEADLINES[topic][0]].get("note", STATE["missing"])
         lines.append(f"|{title}|{'<br>'.join(summary) or empty}|{status}|")
     lines.extend([
         "",
@@ -638,7 +680,7 @@ def render(panel: dict, *, compact: bool = False, preview: bool = False) -> str:
             if "prior_value" in row:
                 state += f"（前值 {number(dict(row, value=row['prior_value']))}）"
             lines.append(
-                f"|{row['label']}|{row.get('period', '—')}|{number(row)}|{comparison(row) if 'value' in row else '—'}|{state}|{source}|"
+                f"|{row['label']}|{row.get('period', '—')}|{number(row)}|{comparison(row) if 'value' in row or 'change' in row else '—'}|{state}|{source}|"
             )
         lines.append("")
     if compact:

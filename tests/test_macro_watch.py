@@ -549,7 +549,7 @@ def test_current_spreads_separate_missing_inverted_and_failed_quotes(tmp_path):
     for currency in ("人民币", "港元", "日元", "英镑"):
         assert "spread_bp" not in spreads[currency]
     table = review.render(result, compact=True).split("### 同币种现时利差")[1].split("<details>")[0]
-    assert "无本地港元长债" in table and "无正利差" in table and "半年付息" in table
+    assert "本库未接港元长债收益率" in table and "无正利差" in table and "半年付息" in table
     assert "2026-12-21" in table and "2026-12-22" in table
     failed = review.build(NOW, tmp_path, failed=["fred/DGS10"])
     assert "spread_bp" not in next(s for s in failed["spreads"] if s["currency"] == "美元")
@@ -561,7 +561,7 @@ def test_unscheduled_inputs_name_the_gap_and_last_visible_period_in_compact_view
 
     missing = summary()
     for raw in (mi.DE_BUND10, mi.JP_JGB10, mi.US_CORE_CPI):
-        assert f"{raw.key}，缺数，无可见记录" in missing
+        assert f"{raw.key}，尚未取得，无可见记录" in missing
     market(tmp_path, mi.DE_BUND10, ["2026-12-01"], [2.1])
     market(tmp_path, mi.JP_JGB10, ["2026-12-02"], [1.1])
     market(tmp_path, mi.US_CORE_CPI, ["2025-09-01", "2026-09-01"], [100, 103])
@@ -608,7 +608,7 @@ def test_spending_months_stand_side_by_side_and_skip_unusable_bases(tmp_path):
     for key in ("budget_spending_month", "fund_spending_month"):
         row = packet["rows"][key]
         assert row["value"] == pytest.approx(-8) and row["change"] == pytest.approx(6)
-        assert review.comparison(row) == "近两月合计同比 +6.00 %"
+        assert review.comparison(row) == "近两月合计同比 +6.0%"
     text = review.render(packet, preview=True)
     first, second = "一般公共预算支出单月同比 -8%", "政府性基金支出单月同比 -8%"
     assert text.index(first) < text.index(second)
@@ -617,7 +617,38 @@ def test_spending_months_stand_side_by_side_and_skip_unusable_bases(tmp_path):
     records["2026-10"] = _fiscal(1120, 3.0)
     bulletin(tmp_path, "mof_fiscal", records, NOW)
     row = review.build(NOW, tmp_path)["rows"]["fund_spending_month"]
-    assert "value" not in row and row["note"] == "基数与公报同比对不上"
+    assert "value" not in row and row["note"] == "2026-10 基数与公报同比对不上"
+    assert row["change"] == pytest.approx(6)  # the two months never touch October's base
+
+
+def test_a_missing_month_stops_only_the_single_month(tmp_path):
+    records = {
+        "2025-09": _fiscal(1000, None),
+        "2025-10": _fiscal(1100, None),
+        "2025-11": _fiscal(1200, None),
+        "2026-09": _fiscal(1000, 0.0),
+        "2026-11": _fiscal(1212, 1.0),
+    }
+    bulletin(tmp_path, "mof_fiscal", records)
+    packet = review.build(NOW, tmp_path)
+    for key in ("budget_spending_month", "fund_spending_month"):
+        row = packet["rows"][key]
+        assert (row["status"], row["note"]) == ("missing", "2026-10 尚未取得")
+        assert "value" not in row and row["change"] == pytest.approx(6)
+        # The later step of 212 against 200 stands on its own two totals.
+        assert f"{row['label']} —（2026-11，2026-10 尚未取得；近两月合计同比 +6.0%）" in (
+            review.render(packet)
+        )
+    # Without the start of the two months, only the single month is left.
+    del records["2026-09"]
+    records["2026-10"] = _fiscal(1120, 1.8)
+    folder = tmp_path / "macro" / "cn_official" / "mof_fiscal"
+    for path in folder.iterdir():
+        path.unlink()
+    bulletin(tmp_path, "mof_fiscal", records)
+    row = review.build(NOW, tmp_path)["rows"]["fund_spending_month"]
+    assert row["value"] == pytest.approx(-8) and "change" not in row
+    assert review.comparison(row) == "2026-09 尚未取得"
 
 
 @pytest.mark.parametrize(
@@ -641,16 +672,15 @@ def test_reference_rows_inform_without_reminders(tmp_path):
     added = watch._REFERENCE
     assert len(added) == 10
     empty = review.build(NOW, tmp_path)
-    assert {empty["rows"][k]["note"] for k in added} == {"尚未取得"}
-    # Rows that were here before keep their wording.
-    assert not [k for k, row in empty["rows"].items() if "note" in row and k not in added]
+    assert {empty["rows"][k]["status"] for k in added} == {"missing"}
+    # One word for a reading that is not here, whichever row it belongs to.
     text = review.render(empty)
-    assert "|工业企业|尚未取得|—|" in text and "房地产（尚未取得、缺数）" in text
+    assert "|工业企业|尚未取得|—|" in text and "房地产（尚未取得）" in text and "缺数" not in text
 
     year = {"gov_bond_net_ytd": 12.0, "real_rmb_loans_ytd": 15.0}
     feeds = {
         "pbc_money": ({"gov_bond_net_ytd": 11.6, "gov_bond_net_yoy_diff": -3692.0,
-                       "real_rmb_loans_ytd": 14.2}, year),
+                       "real_rmb_loans_ytd": 14.2, "real_rmb_loans_yoy_diff": -8100.0}, year),
         "pbc_household": ({"hh_ml_consumer": 98.0}, {"hh_ml_consumer": 100.0}),
         "nbs_month": ({"new_starts_yoy": -24.8, "unsold_area_yoy": -1.0}, {}),
         "nbs_property": ({"property_deposits_yoy": -17.0}, {}),
@@ -662,7 +692,9 @@ def test_reference_rows_inform_without_reminders(tmp_path):
     prior = review.build(EARLIER, tmp_path)
     rows = prior["rows"]
     assert rows["cn:pbc_money.gov_bond_net_ytd"]["change"] == -3692
-    assert rows["cn:pbc_money.real_rmb_loans_ytd"]["change"] == pytest.approx(-0.8)
+    # The announced figure, not 14.2 less 15.0.
+    loans = rows["cn:pbc_money.real_rmb_loans_ytd"]
+    assert loans["change"] == -8100 and review.comparison(loans) == "公报同比增减 -8,100 亿元"
     household = rows["cn:pbc_household.hh_ml_consumer"]
     assert household["change"] == pytest.approx(-2) and household["topic"] == watch.MONEY
     for feed, (latest, _) in feeds.items():
@@ -670,3 +702,68 @@ def test_reference_rows_inform_without_reminders(tmp_path):
     current = review.build(NOW, tmp_path, prior)
     changed = {k for k, row in current["rows"].items() if row["state"] == "revision"}
     assert changed and changed <= added and not current["alerts"]
+
+
+@pytest.mark.parametrize("base", [{"real_rmb_loans_ytd": 15.0, "gov_bond_net_ytd": 12.0}, {}])
+def test_credit_growth_is_never_taken_from_rounded_totals(tmp_path, base):
+    totals = {"real_rmb_loans_ytd": 14.2, "gov_bond_net_ytd": 11.6}
+    bulletin(tmp_path, "pbc_money", {"2025-10": base, "2026-10": totals} if base else {"2026-10": totals})
+    rows = review.build(NOW, tmp_path)["rows"]
+    for field in totals:
+        row = rows[f"cn:pbc_money.{field}"]
+        assert "change" not in row and review.comparison(row) == "缺公布的同比增减"
+    # Published after a year without a record: the announced difference needs no base.
+    announced = {"real_rmb_loans_yoy_diff": -39500.0, "gov_bond_net_yoy_diff": -3692.0}
+    bulletin(tmp_path, "pbc_money", {"2026-10": totals | announced}, NOW)
+    rows = review.build(NOW, tmp_path)["rows"]
+    texts = [review.comparison(rows[f"cn:pbc_money.{field}"]) for field in totals]
+    assert texts == ["公报同比增减 -3.95 万亿元", "公报同比增减 -3,692 亿元"]
+
+
+def test_a_missing_base_names_what_is_missing(tmp_path):
+    bulletin(tmp_path, "nbs_month", {"2026-11": {"cpi_yoy": 0.7}})
+    quarters = {"2025-Q3": {"income": 32000.0}, "2026-Q3": {"income": 33000.0}}
+    bulletin(tmp_path, "nbs_quarter", quarters)
+    bulletin(tmp_path, "mof_fiscal", {"2026-11": {"fiscal_revenue": 200.0}})
+    rows = review.build(NOW, tmp_path)["rows"]
+    texts = {k: review.comparison(row) for k, row in rows.items() if "value" in row}
+    assert texts["cn:nbs_month.cpi_yoy"] == "缺上月读数，不列变化"
+    assert texts["cn:mof_fiscal.fiscal_revenue"] == "缺上年同期，不列同比"
+    assert not [t for t in texts.values() if "基期" in t]
+    assert texts["cn:nbs_quarter.income"] == "名义同比 +3.12%"
+
+
+def test_break_even_dates_its_quote_and_says_how_far_the_short_end_moved(tmp_path):
+    yuan_inputs(tmp_path)
+    market(tmp_path, mi.US_BILL_52W, ["2026-12-22"], [4.741])
+    market(tmp_path, mi.HK_BILL_364D, ["2026-11-30"], [3.36])
+    market(tmp_path, mi.HIBOR_1M, ["2026-11-30", "2026-12-23"], [2.94, 3.9])
+    panel = review.build(NOW, tmp_path)
+    text = review.render(panel)
+    line = next(x for x in text.splitlines() if x.startswith("|一年盈亏平衡汇率|"))
+    assert "一年期报价截至 2026-11-30，未反映其后短端上行 96 bp" in line
+    assert "一年期报价截至 2026-12-22）" in line  # the dollar quote is as fresh as its short end
+    assert "补法是" not in text
+    empty = review.render(review.build(NOW, tmp_path / "none"))
+    assert "补法是" not in empty  # no account at all, so no line about its cells
+    for path in (tmp_path / "macro/hkma/efb_364d").iterdir():
+        path.unlink()
+    text = review.render(review.build(NOW, tmp_path))
+    assert "港元还没有可用的一年期报价" in text and "--series efb_364d bill_52w" in text
+
+
+def test_a_question_written_overnight_already_had_the_quote(tmp_path):
+    """A daily quote can be used from midnight in Shanghai, not from midnight UTC."""
+    market(tmp_path, mi.USD_BROAD, ["2026-12-04", "2026-12-11"], [120, 120])
+    first = review.build(NOW, tmp_path)
+    market(tmp_path, mi.USD_BROAD, ["2026-12-18"], [123], NOW)
+    second = review.build(NOW + timedelta(days=1), tmp_path, first)
+    (subject,) = second["rows"]["broad_usd"]["subjects"]
+    midnight = datetime.fromisoformat("2026-12-25T00:00:00+08:00")
+    assert datetime.fromisoformat(second["rows"]["broad_usd"]["available_at"]) == midnight
+    # Questions of 23:00, 00:00, 04:00 and 08:00. Only the first was written without it.
+    heard = [
+        review.matching(second, {subject}, [], (midnight + timedelta(hours=h)).isoformat())
+        for h in (-1, 0, 4, 8)
+    ]
+    assert heard == [["broad_usd"], [], [], []]
