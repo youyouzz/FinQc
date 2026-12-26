@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -85,10 +86,22 @@ def answer(status: int, body: bytes | None = b"") -> requests.Response:
     return r
 
 
-def missing() -> requests.HTTPError:
-    r = requests.Response()
-    r.status_code = 404
-    return requests.HTTPError(response=r)
+def site(monkeypatch: pytest.MonkeyPatch, respond: Callable) -> dict[date, tuple]:
+    """Stand in for the exchange below the retry logic. Returns the waits before each day's
+    requests, filled in as they are made."""
+    waited: list[float] = []
+    asked: dict[date, tuple] = {}
+
+    def request(_method: str, url: str, **_: object) -> requests.Response:
+        day = datetime.strptime(url.split("weeklystock_")[1][:8], "%Y%m%d").date()
+        asked[day] = asked.get(day, ()) + tuple(waited)
+        waited.clear()
+        return respond(day)
+
+    monkeypatch.setattr(shfe, "datetime", Clock)
+    monkeypatch.setattr(macro_common.requests, "request", request)
+    monkeypatch.setattr(macro_common.time, "sleep", waited.append)
+    return asked
 
 
 def test_shfe_asof_contract_and_separate_inventory(tmp_path: Path) -> None:
@@ -170,7 +183,7 @@ def test_short_week_and_no_daily_job_change(monkeypatch: pytest.MonkeyPatch) -> 
     def get(url: str) -> requests.Response:
         fetched.append(url)
         if len(fetched) == 1:
-            raise missing()
+            raise requests.HTTPError(response=answer(404))
         r = requests.Response()
         r._content = stock().replace(b"2025-12-19", b"2025-12-18")
         return r
@@ -389,50 +402,77 @@ def test_backfill_asks_only_for_missing_weeks_and_keeps_weekly_files(
         short: page(short, 80, 7),
         DAY - timedelta(weeks=5): page(DAY - timedelta(weeks=5), 73),
     }
-    asked: list[date] = []
-    pauses: list[float] = []
-
-    def get(url: str) -> requests.Response:
-        day = datetime.strptime(url.split("weeklystock_")[1][:8], "%Y%m%d").date()
-        asked.append(day)
-        if day not in pages:
-            raise missing()
-        r = requests.Response()
-        r._content = pages[day]
-        return r
-
-    monkeypatch.setattr(shfe, "datetime", Clock)
-    monkeypatch.setattr(shfe, "http_get", get)
-    monkeypatch.setattr(shfe.time, "sleep", pauses.append)
+    pauses = site(monkeypatch, lambda day: answer(200, pages[day]) if day in pages else answer(404))
+    monkeypatch.setattr(Clock, "at", NOW + timedelta(milliseconds=1900))
     (result,) = shfe.backfill(root, ("sn",), 12)
-    assert DAY not in asked and DAY - timedelta(weeks=1) not in asked
-    assert pauses == [shfe.PAUSE] * len(asked)
+    assert DAY not in pauses and DAY - timedelta(weeks=1) not in pauses
+    assert set(pauses.values()) == {(shfe.PAUSE,)}
     # Week 4 has no page. Weeks 6 and 7 have none either, so nothing older is requested.
     assert result["added"] == 3 and result["rows"] == 3 and not result["failed"]
     assert result["no_report"] == [
         (DAY - timedelta(weeks=n)).isoformat() for n in (4, 6, 7)
     ]
-    assert min(asked) == DAY - timedelta(weeks=7, days=4)
+    assert min(pauses) == DAY - timedelta(weeks=7, days=4)
     assert all(p.read_bytes() == b for p, b in kept.items())
     assert len(list((root / "shfe_stock").rglob("*.parquet"))) == len(kept)
-    row = commodities.weekly(NOW + timedelta(seconds=1), tmp_path)["stocks"]["sn"]
+    # Obtained at 1.9 seconds, so not visible at 1.1 and stored under second 2.
+    row = commodities.weekly(NOW + timedelta(milliseconds=1100), tmp_path)["stocks"]["sn"]
+    assert row["history_weeks"] == 2
+    row = commodities.weekly(NOW + timedelta(seconds=2), tmp_path)["stocks"]["sn"]
     assert (row["stock"], row["stock_4w"]) == (90, 17) and "stock_13w" not in row
 
     # A second run adds to the same series. A refused request ends the run and keeps the rest.
-    pages[DAY - timedelta(weeks=4)] = page(DAY - timedelta(weeks=4), 73)
-    asked.clear()
+    fourth, refused = DAY - timedelta(weeks=4), DAY - timedelta(weeks=6)
+    pages[fourth] = page(fourth, 73)
     monkeypatch.setattr(Clock, "at", NOW + timedelta(minutes=1))
-
-    def refuse(url: str) -> requests.Response:
-        if "20251107" in url:
-            raise requests.HTTPError("403")
-        return get(url)
-
-    monkeypatch.setattr(shfe, "http_get", refuse)
+    pauses = site(monkeypatch, lambda day: answer(403 if day == refused else 200, pages.get(day)))
     results = shfe.backfill(root, ("sn", "zn"), 12)
     assert len(results) == 1 and results[0]["added"] == 1 and results[0]["rows"] == 4
-    assert results[0]["failed"] == {"2025-11-07": "403"}
-    assert asked == [DAY - timedelta(weeks=4)]
+    assert list(results[0]["failed"]) == [refused.isoformat()]
+    assert list(pauses) == [fourth, refused]
+
+
+def test_backfill_never_asks_faster_than_its_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def timeout(_: date) -> requests.Response:
+        raise requests.Timeout("slow")
+
+    friday = DAY - timedelta(weeks=1)
+    for respond, waits in (
+        (lambda _: answer(429), (5,)),  # a rate limit is not tried again
+        (lambda _: answer(503), (5, 5, 10)),
+        (timeout, (5, 5, 10)),
+    ):
+        pauses = site(monkeypatch, respond)
+        results = shfe.backfill(tmp_path / "macro", ("sn", "zn"), 3)
+        assert [list(r["failed"]) for r in results] == [[friday.isoformat()]]
+        assert pauses == {friday: waits}
+
+
+def test_backfill_names_damaged_files_and_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "macro"
+    past = DAY - timedelta(weeks=1)
+    macro.store(root, "shfe_stock", "sn", "sample", week(DAY, 90, -5), NOW)
+    weekly = root / "shfe_stock/sn/20251213T020000Z.parquet"
+    weekly.write_bytes(b"broken")
+    history = root / shfe.STOCK_HISTORY / "zn" / weekly.name
+    history.parent.mkdir(parents=True)
+    history.write_bytes(b"broken")
+    site(monkeypatch, lambda day: answer(200, page(day, 95)))
+    tin, zinc, nickel = shfe.backfill(root, ("sn", "zn", "ni"), 1)
+    # The week of a damaged weekly file is fetched again. The file stays as it is.
+    assert list(tin["failed"]) == [f"shfe_stock/sn/{weekly.name}"] and tin["added"] == 1
+    assert tin["last"] == past.isoformat() and weekly.read_bytes() == b"broken"
+    # A damaged backfill is not replaced by a shorter one.
+    assert list(zinc["failed"]) == [f"shfe_stock_history/zn/{history.name}"]
+    assert zinc["added"] == 0 and list(history.parent.glob("*.parquet")) == [history]
+    # This page is tin, so nickel gets nothing.
+    assert nickel["added"] == 0 and "锡" in nickel["failed"][past.isoformat()]
+    monkeypatch.setattr(shfe, "backfill", lambda *_: [tin])
+    assert shfe.main(["--weeks", "1", "--series", "sn", "--root", str(root)]) == 1
 
 
 def test_pink_sheet_keeps_missing_months_and_publication_lag(

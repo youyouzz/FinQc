@@ -27,6 +27,7 @@ from finqc.ingest.macro_common import (
     MacroError,
     Source,
     http_get,
+    http_request,
     read_vintage,
     vintages,
 )
@@ -213,13 +214,16 @@ def _friday() -> date:
 
 
 def _week(series: str, friday: date, pause: float = 0) -> Fetched | None:
-    """The report of the week that ends on `friday`. A short holiday week may end earlier."""
+    """The report of the week that ends on `friday`. A short holiday week may end earlier.
+
+    With a `pause`, no two requests are closer than that: a transient failure is tried again
+    after at least as long, and a rate limit (429) is not tried again."""
     for offset in range(5):
         day = friday - timedelta(days=offset)
         path = url(series, day)
         time.sleep(pause)
         try:
-            response = http_get(path)
+            response = http_request(path, backoff=pause, retry=()) if pause else http_get(path)
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 404:
                 continue
@@ -237,6 +241,17 @@ def fetch(series: str) -> Fetched:
     return found
 
 
+def _frames(paths: Sequence[Path], failed: dict[str, str]) -> list[pd.DataFrame]:
+    """The readable vintages. A damaged one is named in `failed`."""
+    frames = []
+    for path in paths:
+        try:
+            frames.append(read_vintage(path))
+        except Exception as error:  # noqa: BLE001 -- pyarrow raises many kinds
+            failed["/".join(path.parts[-3:])] = f"unreadable: {error}"
+    return frames
+
+
 def backfill(
     root: Path, codes: Sequence[str], weeks: int, pause: float = PAUSE
 ) -> list[dict[str, Any]]:
@@ -244,8 +259,9 @@ def backfill(
 
     Weeks already stored are not requested again. A refused or failed request ends the run; the
     weeks read so far are kept. Two weeks in a row without a usable page end the product: the
-    site goes no further back, or answers with something else. The rows carry today's fetch
-    time, so no earlier decision time ever sees them."""
+    site goes no further back, or answers with something else. A damaged weekly file is named
+    and its week fetched again; a damaged backfill is named and left alone. The rows carry
+    today's fetch time, so no earlier decision time ever sees them."""
     from finqc.ingest import macro, macro_batch  # `macro` registers this module
 
     latest = _friday()
@@ -256,8 +272,10 @@ def backfill(
         stop = False
         with macro_batch.series_lock(root, STOCK_HISTORY, code):
             stored = vintages(root / STOCK_HISTORY / code)
-            old = [read_vintage(stored[-1])] if stored else []
-            weekly = [read_vintage(p) for p in vintages(root / "shfe_stock" / code)]
+            old = _frames(stored[-1:], result["failed"])
+            if stored and not old:
+                continue
+            weekly = _frames(vintages(root / "shfe_stock" / code), result["failed"])
             have = {d.isocalendar()[:2] for f in old + weekly for d in f["date"]}
             new: list[Fetched] = []
             misses = 0
@@ -286,13 +304,15 @@ def backfill(
                 new.append(found)
             if new:
                 frame = pd.concat([*old, *(f for _, f in new)]).sort_values("date")
+                # File names carry whole seconds. Rounded up, no reading shows before it arrived.
+                now = datetime.now(UTC) + timedelta(microseconds=999_999)
                 record = macro.store(
                     root,
                     STOCK_HISTORY,
                     code,
                     new[0][0],
                     frame.reset_index(drop=True),
-                    datetime.now(UTC),
+                    now.replace(microsecond=0),
                     columns=STOCK_COLUMNS,
                 )
                 result |= record | {"added": len(new)}
