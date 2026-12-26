@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -12,7 +14,7 @@ from finqc.features import macro_inputs as mi
 from finqc.features import macro_position_cnhk as cnhk
 from finqc.features import macro_position_intl as intl
 from finqc.features import macro_position_us as us
-from finqc.features.macro_position import Input
+from finqc.features.macro_position import Context, Input, read_factor
 
 CATALOG = {name: raw for name, raw in vars(mi).items() if isinstance(raw, mi.Raw)}
 MONITOR = tuple(dict.fromkeys((*monitor.WEEKLY, *monitor.MONTHLY, *monitor.PINK_SHEET)))
@@ -43,7 +45,11 @@ def test_columns_defined_twice_come_from_the_catalog_with_one_release() -> None:
         if len(users) < 2:
             continue
         assert key in by_key, f"{key} defined by {users} outside macro_inputs"
-        assert {r for _, r in users} == {by_key[key].release}, (key, users)
+        for who, rule in users:
+            # Unlike the strict monitor, the map reconstructs days before the first vintage.
+            replay_pmi = key == mi.CN_PMI.key and who == "map:cn_pmi"
+            expected = mi.PMI_LOOKBACK if replay_pmi else by_key[key].release
+            assert rule == expected, (key, who)
 
 
 def test_every_catalog_entry_is_shared() -> None:
@@ -81,18 +87,41 @@ def test_map_inputs_take_the_revision_rule_from_the_catalog() -> None:
         "SOUTHBOUND", "CN_MARGIN", "HIBOR_1M", "ECB_DFR", "JP_CALL", "UK_BANK_RATE",
         "HK_COMPOSITE", "DE_BUND10", "JP_JGB10", "UK_GILT10",
     }
-    assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@7"
+    assert mi.USD_BROAD.revised and mi.VERSION == "macro_inputs@8"
 
 
-def test_pmi_is_not_visible_before_the_delayed_february_release() -> None:
-    rule = mi.CN_PMI.release
-    periods = pd.DatetimeIndex(["2026-01-01", "2026-02-01"])
+def test_early_month_review_uses_the_pmi_already_fetched(tmp_path: Path) -> None:
+    spec = next(s for s in monitor.MONTHLY if s.key == mi.CN_PMI.key)
+    folder = tmp_path / "macro" / spec.source / spec.code
+    folder.mkdir(parents=True)
+    pd.DataFrame({
+        "date": ["2026-11-01", "2026-12-01", "2027-01-01"], "value": [49.4, 50.1, 99.0]
+    }).to_parquet(folder / "20270102T020000Z.parquet")
+    fetched = datetime.fromisoformat("2027-01-02T10:00:00+08:00")
+    before = monitor.macro_panel([spec], fetched - timedelta(seconds=1), tmp_path)
+    assert "value" not in before[spec.key]
+    row = monitor.macro_panel([spec], fetched, tmp_path)[spec.key]
+    assert (row["day"], row["value"]) == ("2026-12-01", 50.1)
+    assert mi.max_age(spec.release) == 45
+
+
+def test_pmi_is_not_visible_before_the_delayed_february_release(tmp_path: Path) -> None:
+    item = next(i for i in cnhk.INPUTS if i.key == "cn_pmi")
+    factor = next(f for f in cnhk.FACTORS if f.id == "mp_cn_macro_pmi")
+    assert factor.key == "mp_cn_macro_pmi@2"
+    folder = tmp_path / "macro" / item.source / item.series
+    folder.mkdir(parents=True)
+    pd.DataFrame({"date": ["2026-01-01", "2026-02-01"], "value": [49.3, 49.0]}).to_parquet(
+        folder / "20260304T013000Z.parquet"
+    )
+    # The map can see this later file in hindsight. The date guard must still apply.
     days = pd.date_range("2026-03-01", "2026-03-04")
-    values = pd.Series([49.3, 49.0], index=periods)
-    assert pit.known_at(values, pit.published(periods, rule), days).tolist() == [
-        49.3, 49.3, 49.3, 49.0
-    ]
-    assert mi.max_age(rule) == 49
+    values = [read_factor(factor, Context([item], day, root=tmp_path)).value for day in days]
+    assert values == [49.3, 49.3, 49.3, 49.0]
+    spec = next(s for s in monitor.MONTHLY if s.key == mi.CN_PMI.key)
+    fetched = datetime.fromisoformat("2026-03-04T09:30:00+08:00")
+    assert "value" not in monitor.macro_panel([spec], fetched - timedelta(seconds=1), tmp_path)[spec.key]
+    assert monitor.macro_panel([spec], fetched, tmp_path)[spec.key]["value"] == 49.0
 
 
 def test_pink_sheet_columns_share_one_release() -> None:

@@ -1,10 +1,11 @@
-"""Raw macro series shared by several panels (macro_inputs@7).
+"""Raw macro series shared by several panels (macro_inputs@8).
 
 One definition per stored column: `data/macro/<source>/<series>/` column `column`, its
 publication rule, the unit of the stored value and whether the source revises published values.
 The long-term monitor (`monitor`), the macro position map (`macro_position_*`) and the
 official-vs-vendor checks (`china_macro`) build their own specs from these, so a changed lag,
-column or revision rule reaches all of them at once.
+column or revision rule reaches all of them at once. PMI has a separate look-back lag:
+the position map can use a later vintage to reconstruct dates before the first fetch.
 
 `revised` is a property of the source, not of a reading: False only for values that are never
 changed once published (market fixings, policy targets). The map's look-back reads
@@ -29,7 +30,7 @@ from dataclasses import dataclass
 
 from finqc.features import pit
 
-VERSION = "macro_inputs@7"
+VERSION = "macro_inputs@8"
 R = pit.Release
 D0 = R("D", 0)
 D1 = R("D", 1)  # daily market series posted the next morning
@@ -110,7 +111,9 @@ US_CAPE = Raw("shiller", "ie_data", R("M", 5), "cape", "倍")
 # --- China (Tushare copies of NBS / PBoC releases; SAFE fixing)
 CN_CPI = tushare("cpi_yoy", R("M", 15))
 CN_PPI = tushare("ppi_yoy", R("M", 15))
-CN_PMI = tushare("pmi_mfg", R("M", 4), "点")  # estimate: 2026-02 was released on March 4
+# A strict monthly read already requires a published print in a vintage fetched by the cutoff.
+CN_PMI = tushare("pmi_mfg", R("M", 0), "点")
+PMI_LOOKBACK = R("M", 4)  # estimate for reconstructed history: 2026-02 came out on March 4
 CN_M1 = tushare("m1_yoy", R("M", 20))
 CN_M2 = tushare("m2_yoy", R("M", 20))
 CN_TSF_STOCK = tushare("tsf_stock", R("M", 20), "万亿元")

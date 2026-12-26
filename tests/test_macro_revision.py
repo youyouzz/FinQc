@@ -1,4 +1,4 @@
-"""Panels sharing a stored column replay a past day from the same vintage (macro_inputs@7)."""
+"""Panels sharing a stored column replay a past day from the same vintage (macro_inputs@8)."""
 
 from __future__ import annotations
 

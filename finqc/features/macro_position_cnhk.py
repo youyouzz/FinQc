@@ -9,7 +9,7 @@ FR007 real rates, the CSI 300 valuation over its 200-day deviation, HK breadth o
 200-day deviation.
 
 Publication rules (calendar days after the period ends; conservative where the schedule
-varies): official PMI on the month's last day (1); CPI / PPI around the 9th–10th, later around
+varies): official PMI estimated at month-end + 4 for look-backs; CPI / PPI around the 9th–10th, later around
 the Spring Festival (15); M1 / M2 / TSF between the 10th and 15th, not on a fixed day (20);
 Tushare index valuation, margin balances and Eastmoney yields the next day (1); HKMA HIBOR
 fixings, aggregate balance and closing rates, SAFE's central parity the same day and southbound
@@ -24,6 +24,7 @@ lending rates and RRR history. Northbound flows stopped being published in 2024-
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -62,7 +63,8 @@ INPUTS: tuple[Input, ...] = (
     # China macro (Tushare); yoy rates are published values, not revised in practice
     Input.of("cn_cpi", mi.CN_CPI, "B", "NBS CPI y/y via Tushare cn_cpi"),
     Input.of("cn_ppi", mi.CN_PPI, "B", "NBS PPI y/y via Tushare cn_ppi"),
-    Input.of("cn_pmi", mi.CN_PMI, "B", "NBS manufacturing PMI, not revised"),
+    Input.of("cn_pmi", replace(mi.CN_PMI, release=mi.PMI_LOOKBACK), "B",
+             "NBS manufacturing PMI, estimated release lag for look-backs"),
     Input.of("cn_m1", mi.CN_M1, "B", "M1 definition widened from 2025-01"),
     Input.of("cn_m2", mi.CN_M2, "B"),
     Input.of("cn_tsf_stock", mi.CN_TSF_STOCK, "B",
@@ -305,9 +307,9 @@ FACTORS: tuple[Factor, ...] = (
       ("hk_turnover",), _mean20_pct("hk_turnover"), decimals=3,
       note="分母是本地市值，H 股按 A+H 总股本计，约为港交所口径的 1.3–1.65 倍，水平不可外比；2010 年起"),
     # --- cn_macro: China macro and policy (checklist; + = hotter or tighter)
-    F("mp_cn_macro_pmi", "1", "cn_macro", "官方制造业 PMI", "",
+    F("mp_cn_macro_pmi", "2", "cn_macro", "官方制造业 PMI", "",
       ("cn_pmi",), _level("cn_pmi"), anchor=Anchor(50.0, "荣枯线"), decimals=1,
-      note="国家统计局，2005 年起"),
+      note="国家统计局，2005 年起，回看按月末加 4 天估计可见日"),
     F("mp_cn_macro_ppi", "1", "cn_macro", "PPI 同比", "%",
       ("cn_ppi",), _level("cn_ppi"), anchor=Anchor(0.0, "零"), decimals=1,
       note="国家统计局，1990-12 起；上游价格权重大，油价会带动，要和 CPI、信用一起看"),
