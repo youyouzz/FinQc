@@ -386,9 +386,9 @@ def test_long_term_refresh_fills_all_china_feeds_but_shows_monthly_panel(
     monkeypatch.setattr(long_term, "previous", lambda *args: old)
     reader = Mock(return_value={"errors": {"mof_debt": "unavailable"}})
     monkeypatch.setattr(cli, "refresh", reader)
-    # The report keeps the 8 monthly groups and 27 indicators; refresh covers all 10 feeds.
+    # The report keeps the 8 monthly groups and 33 indicators; refresh covers all 10 feeds.
     assert len(panel.MONTHLY) == 8
-    assert sum(map(len, panel.MONTHLY.values())) == 27
+    assert sum(map(len, panel.MONTHLY.values())) == 33
     assert set(FEEDS) == set(panel.MONTHLY) | {"safe_fx", "nbs_year"}
 
     # The month's first packet is offline: no request, but the panel is shown.

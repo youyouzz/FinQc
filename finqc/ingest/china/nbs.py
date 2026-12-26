@@ -1,7 +1,8 @@
 """国家统计局经济运行发布会。取初次发布值，按统计期末筛选。
 
 人口自 2021 年、月季自 2024 年起。12 月、四季度和人口取次年 1 月的全年稿。综合稿无单独
-1 月（含价格），2 月工业和社零仅录 1—2 月累计，不把累计当作当月。
+1 月（含价格），2 月工业、服务业和社零仅录 1—2 月累计，不把累计当作当月。核心 CPI 只在正文里，
+正文只给累计值的月份缺省。
 
 Migrated from PersonalAgent `sources/macro/nbs.py`.
 """
@@ -38,24 +39,96 @@ FEEDS: dict[str, dict[str, Any]] = {
     "nbs_quarter": {
         "lag": 10,
         "freq": "Q",
+        # The full-year release prints annual migrant-worker figures instead.
+        "optional": {
+            "Q4": (
+                "migrant_workers",
+                "migrant_workers_yoy",
+                "migrant_wage",
+                "migrant_wage_yoy",
+            )
+        },
         "fields": {
             "gdp": ("国内生产总值（现价累计）", "亿元", "economy"),
             "gdp_yoy": ("国内生产总值（实际累计同比）", "%", "economy"),
             "income": ("全国居民人均可支配收入（累计）", "元", "income"),
+            "income_yoy": ("全国居民人均可支配收入（实际累计同比）", "%", "income"),
             "income_median": ("全国居民人均可支配收入中位数（累计）", "元", "income"),
+            "income_median_yoy": (
+                "全国居民人均可支配收入中位数（名义累计同比）",
+                "%",
+                "income",
+            ),
             "consumption": ("全国居民人均消费支出（累计）", "元", "income"),
+            "consumption_yoy": ("全国居民人均消费支出（实际累计同比）", "%", "income"),
+            "wage_income": ("人均工资性收入（累计）", "元", "income"),
+            "wage_income_yoy": ("人均工资性收入（名义累计同比）", "%", "income"),
+            "business_income": ("人均经营净收入（累计）", "元", "income"),
+            "business_income_yoy": ("人均经营净收入（名义累计同比）", "%", "income"),
+            "property_income": ("人均财产净收入（累计）", "元", "income"),
+            "property_income_yoy": ("人均财产净收入（名义累计同比）", "%", "income"),
+            "transfer_income": ("人均转移净收入（累计）", "元", "income"),
+            "transfer_income_yoy": ("人均转移净收入（名义累计同比）", "%", "income"),
+            "migrant_workers": ("外出务工农村劳动力（季末）", "万人", "employment"),
+            "migrant_workers_yoy": ("外出务工农村劳动力同比", "%", "employment"),
+            "migrant_wage": ("外出务工农村劳动力月均收入（当季）", "元", "employment"),
+            "migrant_wage_yoy": (
+                "外出务工农村劳动力月均收入同比",
+                "%",
+                "employment",
+            ),
         },
     },
     "nbs_month": {
         "lag": 10,
         "freq": "M",
         "skip_months": (1,),
-        "optional": {"02": ("industrial_yoy", "retail", "retail_yoy")},
+        "optional": {
+            "02": (
+                "industrial_yoy",
+                "retail",
+                "retail_yoy",
+                "services_yoy",
+                "sales_rate",
+                "sales_rate_change",
+                "export_delivery",
+                "export_delivery_yoy",
+                "core_cpi_yoy",
+            ),
+            # Quarter-end releases may give only the cumulative core rate; December does.
+            "03": ("core_cpi_yoy",),
+            "06": ("core_cpi_yoy",),
+            "12": ("core_cpi_yoy",),
+        },
         "fields": {
             "cpi_yoy": ("居民消费价格当月同比", "%", "prices"),
+            "core_cpi_yoy": ("核心居民消费价格当月同比", "%", "prices"),
             "ppi_yoy": ("工业生产者出厂价格当月同比", "%", "prices"),
+            "ppi_mining_yoy": ("采掘工业出厂价格当月同比", "%", "prices"),
+            "ppi_raw_yoy": ("原材料工业出厂价格当月同比", "%", "prices"),
+            "ppi_processing_yoy": ("加工工业出厂价格当月同比", "%", "prices"),
+            "ppi_consumer_yoy": ("生活资料出厂价格当月同比", "%", "prices"),
+            "ppirm_yoy": ("工业生产者购进价格当月同比", "%", "prices"),
             "industrial_yoy": ("规模以上工业增加值当月同比", "%", "economy"),
             "industrial_ytd_yoy": ("规模以上工业增加值累计同比", "%", "economy"),
+            "sales_rate": ("工业产品销售率（当月）", "%", "economy"),
+            "sales_rate_change": (
+                "工业产品销售率较上年同期（当月）",
+                "个百分点",
+                "economy",
+            ),
+            "sales_rate_ytd": ("工业产品销售率（累计）", "%", "economy"),
+            "sales_rate_ytd_change": (
+                "工业产品销售率较上年同期（累计）",
+                "个百分点",
+                "economy",
+            ),
+            "export_delivery": ("工业出口交货值（当月）", "亿元", "economy"),
+            "export_delivery_yoy": ("工业出口交货值当月同比", "%", "economy"),
+            "export_delivery_ytd": ("工业出口交货值（累计）", "亿元", "economy"),
+            "export_delivery_ytd_yoy": ("工业出口交货值累计同比", "%", "economy"),
+            "services_yoy": ("服务业生产指数当月同比", "%", "economy"),
+            "services_ytd_yoy": ("服务业生产指数累计同比", "%", "economy"),
             "retail": ("社会消费品零售总额（当月）", "亿元", "economy"),
             "retail_yoy": ("社会消费品零售总额当月同比", "%", "economy"),
             "retail_ytd": ("社会消费品零售总额（累计）", "亿元", "economy"),
@@ -64,12 +137,83 @@ FEEDS: dict[str, dict[str, Any]] = {
             "investment_yoy": ("固定资产投资（不含农户）累计同比", "%", "economy"),
             "property_investment": ("房地产开发投资（累计）", "亿元", "property"),
             "property_investment_yoy": ("房地产开发投资累计同比", "%", "property"),
+            "construction_area": ("房屋施工面积（累计）", "万平方米", "property"),
+            "construction_area_yoy": ("房屋施工面积累计同比", "%", "property"),
+            "new_starts": ("房屋新开工面积（累计）", "万平方米", "property"),
+            "new_starts_yoy": ("房屋新开工面积累计同比", "%", "property"),
+            "completions": ("房屋竣工面积（累计）", "万平方米", "property"),
+            "completions_yoy": ("房屋竣工面积累计同比", "%", "property"),
+            "unsold_area": ("商品房待售面积（期末）", "万平方米", "property"),
+            "unsold_area_yoy": ("商品房待售面积同比", "%", "property"),
             "home_sales_area": ("新建商品房销售面积（累计）", "万平方米", "property"),
             "home_sales_area_yoy": ("新建商品房销售面积累计同比", "%", "property"),
             "home_sales": ("新建商品房销售额（累计）", "亿元", "property"),
             "home_sales_yoy": ("新建商品房销售额累计同比", "%", "property"),
             "unemployment": ("全国城镇调查失业率（当月）", "%", "employment"),
         },
+    },
+}
+
+# Rows read alongside the required ones, as a pattern for the full row name (`section/name`
+# where two sections share names) and one field per column: month, its growth, year to date,
+# its growth. Housing stock and migrant workers are period-end figures and the migrant wage is
+# a quarter's average, although all three sit in the year-to-date columns.
+_PPI = "工业生产者出厂价格/"
+_ROWS: dict[str, dict[str, tuple[str | None, ...]]] = {
+    "M": {
+        "产品销售率（%）": (
+            "sales_rate",
+            "sales_rate_change",
+            "sales_rate_ytd",
+            "sales_rate_ytd_change",
+        ),
+        "出口交货值（亿元）": (
+            "export_delivery",
+            "export_delivery_yoy",
+            "export_delivery_ytd",
+            "export_delivery_ytd_yoy",
+        ),
+        "服务业生产指数": (None, "services_yoy", None, "services_ytd_yoy"),
+        "房屋施工面积（万平方米）": (
+            None,
+            None,
+            "construction_area",
+            "construction_area_yoy",
+        ),
+        "房屋新开工面积（万平方米）": (None, None, "new_starts", "new_starts_yoy"),
+        "房屋竣工面积（万平方米）": (None, None, "completions", "completions_yoy"),
+        "商品房待售面积（万平方米）": (None, None, "unsold_area", "unsold_area_yoy"),
+        _PPI + "采掘": (None, "ppi_mining_yoy", None, None),
+        _PPI + "原材料": (None, "ppi_raw_yoy", None, None),
+        _PPI + "加工": (None, "ppi_processing_yoy", None, None),
+        _PPI + "生活资料": (None, "ppi_consumer_yoy", None, None),
+        "工业生产者购进价格": (None, "ppirm_yoy", None, None),
+    },
+    "Q": {
+        "全国居民人均可支配收入(（元）)?": (None, None, None, "income_yoy"),
+        "全国居民人均可支配收入中位数(（元）)?": (
+            None,
+            None,
+            None,
+            "income_median_yoy",
+        ),
+        "全国居民人均消费支出(（元）)?": (None, None, None, "consumption_yoy"),
+        "工资性收入(（元）)?": (None, None, "wage_income", "wage_income_yoy"),
+        "经营净收入(（元）)?": (None, None, "business_income", "business_income_yoy"),
+        "财产净收入(（元）)?": (None, None, "property_income", "property_income_yoy"),
+        "转移净收入(（元）)?": (None, None, "transfer_income", "transfer_income_yoy"),
+        "外出务工农村劳动力（万人，.+）": (
+            None,
+            None,
+            "migrant_workers",
+            "migrant_workers_yoy",
+        ),
+        "外出务工农村劳动力月均收入（元/人，.+）": (
+            None,
+            None,
+            "migrant_wage",
+            "migrant_wage_yoy",
+        ),
     },
 }
 
@@ -156,6 +300,44 @@ def _annual(page: str) -> dict[str, float]:
     return values
 
 
+def _printed(freq: str, data: dict[str, list[str]]) -> dict[str, float]:
+    """The rows of `_ROWS`. A dropped row or an ellipsis leaves the field out, so one retired
+    indicator cannot block a release. Any other unreadable cell still stops it."""
+    values = {}
+    for pattern, keys in _ROWS[freq].items():
+        found = [cells for name, cells in data.items() if re.fullmatch(pattern, name)]
+        if len(found) > 1:
+            raise ValueError(f"统计局附表指标重复：{pattern}")
+        for key, cell in zip(keys, found[0] if found else (), strict=False):
+            if key is None or not cell.strip("…"):
+                continue
+            unit = r"[（(]百分点[）)]" if key.endswith("_change") else ""
+            match = re.fullmatch(r"(-?\d+(?:\.\d+)?)" + unit, cell)
+            if not match:
+                raise ValueError(f"统计局附表指标、单位或数值异常：{pattern}")
+            values[key] = float(match[1])
+    return values
+
+
+def _core_cpi(page: str, month: int) -> dict[str, float]:
+    """Core CPI for the month alone, printed only in the text.
+
+    Quarter-end, February and December texts lead with the cumulative rate. A figure counts
+    only if its own words, or else the CPI sentence that opens the paragraph, name the month."""
+    body = _text(page)
+    found = set()
+    for match in re.finditer(
+        r"(?:扣除食品和能源价格后的)?核心CPI(?:同比)?(?:(上涨|下降)(\d+(?:\.\d+)?)%|持平)",
+        body,
+    ):
+        head = body[: match.start()]
+        if head.endswith("。"):
+            head = head[: head.rfind("居民消费价格")].removesuffix("全国")
+        if re.search(rf"(?<![\d-]){month}月份，?$", head):
+            found.add(float(match[2] or 0) * (-1 if match[1] == "下降" else 1))
+    return {"core_cpi_yoy": found.pop()} if len(found) == 1 else {}
+
+
 def _values(freq: str, page: str, last: date) -> dict[str, float]:
     if freq == "Y":
         if not re.search(rf"<title>\s*{last.year}年", page, re.IGNORECASE):
@@ -179,6 +361,7 @@ def _values(freq: str, page: str, last: date) -> dict[str, float]:
             "income": number("全国居民人均可支配收入" + unit, 2),
             "income_median": number("全国居民人均可支配收入中位数" + unit, 2),
             "consumption": number("全国居民人均消费支出" + unit, 2),
+            **_printed(freq, data),
         }
 
     industry, retail = "规模以上工业增加值", "社会消费品零售总额（亿元）"
@@ -204,7 +387,7 @@ def _values(freq: str, page: str, last: date) -> dict[str, float]:
     ):
         values[key] = number(label, 2)
         values[key + "_yoy"] = number(label, 3)
-    return values
+    return values | _printed(freq, data) | _core_cpi(page, last.month)
 
 
 def fetch(
