@@ -279,6 +279,41 @@ def test_retry_says_that_it_does_not_resume_a_forced_check(tmp_path):
     assert not storage.check_state(tmp_path)["failures"]
 
 
+def test_the_command_line_says_what_a_retry_did(tmp_path, monkeypatch, capsys):
+    both = [release("2026-11", 3), release("2026-10", 1)]
+    spec = dict(SPEC, fetch=Mock(return_value=both))
+    clock = [NOW]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    monkeypatch.setattr(cli, "select", lambda module: {FEED: spec})
+
+    def main(*flags):
+        clock[0] += timedelta(minutes=5)
+        code = cli.main(["update", "--module", "fiscal", "--data-dir", str(tmp_path), *flags])
+        result = json.loads(capsys.readouterr().out)
+        return code, result["errors"], result["coverage"][FEED]["error"]
+
+    assert main() == (0, {}, None)
+    spec["fetch"] = Mock(side_effect=ValueError("bad older page"))
+    cause = "ValueError bad older page"
+    assert main("--force") == (1, {FEED: cause}, cause)
+    # Nothing is due, so the retry asks for nothing, and says so. The cause stays on record.
+    spec["fetch"] = Mock(return_value=both)
+    code, errors, recorded = main("--retry")
+    spec["fetch"].assert_not_called()
+    assert code == 1 and errors.keys() == {FEED} and recorded == cause
+    assert errors[FEED].startswith(cause) and "这次没有发请求" in errors[FEED]
+    assert "重跑原来带 --force 的命令" in errors[FEED]
+    # Without --retry the pause of an hour holds, with the plain cause.
+    assert main() == (1, {FEED: cause}, cause)
+    assert main("--force") == (0, {}, None)
+
+
 @pytest.mark.parametrize("cut", [EOFError, zlib.error])
 def test_a_page_cut_in_transit_costs_only_its_own_group(tmp_path, cut):
     def broken(*_args):

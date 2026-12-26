@@ -389,8 +389,8 @@ def update(
                 if retry:
                     # A forced check that broke off leaves stored periods, and those are not due.
                     result["errors"][feed] += (
-                        "。这是上次的记录，这次没有发请求。--retry 只补还没取得的期次。"
-                        "上次若是用 --force 重查旧期时中断，请对这一组重跑原来带 --force 的命令"
+                        "。这是上次的记录，这次没有发请求。--retry 只跳过冷却，这一组没有到期的期次。"
+                        "上次若是用 --force 重查旧期时中断，请用包含这一组的 --module 重跑原来带 --force 的命令"
                     )
             result["skipped"].append(feed)
             continue
