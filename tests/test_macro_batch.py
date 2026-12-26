@@ -13,7 +13,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from finqc.ingest import macro, macro_batch
+from finqc.ingest import macro, macro_batch, macro_common
 from finqc.research import macro_position
 
 REPO = Path(__file__).resolve().parents[1]
@@ -231,7 +231,9 @@ def test_position_refresh_keeps_a_large_file_for_days(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("tail", [b"\xff", b'{"source": "bea", "ser'])
-def test_a_damaged_log_only_costs_a_new_download(tmp_path, monkeypatch, capsys, tail):
+def test_a_damaged_log_does_not_download_the_large_file_every_time(
+    tmp_path, monkeypatch, capsys, tail
+):
     """The large file is looked up before anything is fetched: nothing there may stop the rest."""
     reads = []
 
@@ -256,10 +258,30 @@ def test_a_damaged_log_only_costs_a_new_download(tmp_path, monkeypatch, capsys, 
 
     assert refresh() == ["bea", "fred"] and refresh() == ["fred"]
     log_path = tmp_path / "macro/bea/fixed_investment/fetch.jsonl"
-    log_path.write_bytes(log_path.read_bytes() + tail)
-    capsys.readouterr()
-    assert refresh() == ["bea", "fred"]
-    assert "unreadable last line in the fetch log of bea/fixed_investment" in capsys.readouterr().err
-    # The new line stands by itself, so the next run can use it.
+    said = "unreadable last line in the fetch log of bea/fixed_investment"
+    # The line before still says when the stored file was read, however often the end is damaged.
+    for _ in range(3):
+        log_path.write_bytes(log_path.read_bytes() + tail + b"\n")
+        capsys.readouterr()
+        assert refresh() == ["fred"] and said in capsys.readouterr().err
+    # With no readable line left the file is read once, and its new line stands by itself.
+    log_path.write_bytes(tail)
+    assert refresh() == ["bea", "fred"] and said in capsys.readouterr().err
     assert refresh() == ["fred"]
     assert json.loads(log_path.read_bytes().splitlines()[-1])["series"] == "fixed_investment"
+    # A fetch hidden by the damage is noticed when it changed the content.
+    log_path.write_bytes(log_path.read_bytes() + tail)
+    now = datetime.now(UTC)
+
+    def kept() -> dict | None:
+        columns = fake["bea"].columns
+        since = now - timedelta(days=6)
+        return macro_batch.recent(
+            tmp_path / "macro", "bea", "fixed_investment", columns, since, now, past_damage=True
+        )
+
+    assert kept()
+    newest = max(log_path.parent.glob("*.parquet"))
+    frame = macro_common.read_vintage(newest)
+    macro_common.write_vintage(newest.with_name("29990101T000000Z.parquet"), frame.assign(gdp=2.0))
+    assert not kept()

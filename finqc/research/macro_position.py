@@ -897,6 +897,7 @@ def latest(
 
 #: Files of tens of megabytes, read again only after this long. The BEA replaces its 35 MB file
 #: about once a month, and the reading is dated, so a revision shows up some days late at worst.
+#: A damaged log line does not bring the download forward while an earlier line still vouches.
 #: `finqc.ingest.macro --source bea` reads it at once.
 LARGE = {("bea", "fixed_investment"): timedelta(days=6)}
 
@@ -917,7 +918,7 @@ def fetch(regions: Sequence[str], root: Path = pit.DATA, *, flows: bool = False)
         columns = macro.SOURCES[source].columns
         if (source, series) in pairs and (
             record := macro_batch.recent(
-                root / "macro", source, series, columns, now - age, now
+                root / "macro", source, series, columns, now - age, now, past_damage=True
             )
         ):
             kept.append({"ok": True, "reused": True} | record | {"written": False})

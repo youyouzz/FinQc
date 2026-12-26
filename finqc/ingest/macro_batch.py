@@ -71,23 +71,33 @@ def current(now: datetime, environ: Mapping[str, str] = os.environ) -> Batch | N
     return Batch(value, started)
 
 
-def last_record(directory: Path) -> dict[str, Any] | None:
+def last_record(directory: Path, *, past_damage: bool = False) -> dict[str, Any] | None:
     """The last fetch log line of a series, or None if missing or unreadable.
 
-    A damaged line, in its text or its encoding, only means that the series is fetched again."""
+    A damaged line, in its text or its encoding, only means that the series is fetched again.
+    With `past_damage` the last readable line counts instead, for files too large for that."""
     try:
         lines = (directory / "fetch.jsonl").read_bytes().splitlines()
     except OSError:
         return None
-    if not lines:
-        return None
-    try:
-        record = json.loads(lines[-1].decode())  # UnicodeDecodeError is a ValueError too
-    except ValueError as error:
-        name = f"{directory.parent.name}/{directory.name}"
-        print(f"macro: unreadable last line in the fetch log of {name}: {error}", file=sys.stderr)
-        return None
-    return record if isinstance(record, dict) else None
+    name = f"{directory.parent.name}/{directory.name}"
+    for back, line in enumerate(reversed(lines)):
+        try:
+            record = json.loads(line.decode())  # UnicodeDecodeError is a ValueError too
+        except ValueError as error:
+            if not back:
+                print(
+                    f"macro: unreadable last line in the fetch log of {name}: {error}",
+                    file=sys.stderr,
+                )
+            if past_damage:
+                continue
+            return None
+        if isinstance(record, dict):
+            return record
+        if not past_damage:
+            return None
+    return None
 
 
 def reusable(
@@ -99,11 +109,21 @@ def reusable(
 
 
 def recent(
-    root: Path, source: str, series: str, columns: tuple[str, ...], since: datetime, until: datetime
+    root: Path,
+    source: str,
+    series: str,
+    columns: tuple[str, ...],
+    since: datetime,
+    until: datetime,
+    *,
+    past_damage: bool = False,
 ) -> dict[str, Any] | None:
-    """The last logged fetch of this series if made between two instants and still valid."""
+    """The last logged fetch of this series if made between two instants and still valid.
+
+    With `past_damage` damaged lines at the end of the log are passed over. A fetch they hid
+    is noticed when it changed the content: the latest vintage no longer matches the record."""
     directory = root / source / series
-    record = last_record(directory)
+    record = last_record(directory, past_damage=past_damage)
     if not record:
         return None
     if (record.get("source"), record.get("series")) != (source, series):
