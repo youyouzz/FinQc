@@ -40,8 +40,9 @@ def test_combined_report_uses_observation_end_and_published_yoy() -> None:
                 本外币存款余额360万亿元。月末人民币存款余额350万亿元，同比增长6%。
                 月末人民币贷款余额260万亿元，同比增长4%。
                 初步统计，2026年一季度社会融资规模增量累计为9万亿元，同比多200亿元。
-                其中，对实体经济发放的人民币贷款增加3万亿元；企业债券净融资－25亿元；
-                政府债券净融资2万亿元，同比少0.15万亿元；非金融企业境内股票融资310亿元。
+                其中，对实体经济发放的人民币贷款增加3万亿元，同比少增0.42万亿元；
+                企业债券净融资－25亿元，同比少30亿元；
+                政府债券净融资2万亿元，同比少0.15万亿元；非金融企业境内股票融资310亿元，同比多12亿元。
                 一季度人民币存款增加9万亿元。其中，住户存款增加2万亿元，非银行业金融机构存款减少500亿元。
                 一季度人民币贷款增加5万亿元。分部门看，住户贷款减少2500亿元，
                 其中，短期贷款减少3000亿元，中长期贷款增加500亿元；
@@ -88,6 +89,10 @@ def test_combined_report_uses_observation_end_and_published_yoy() -> None:
                 "gov_bond_net_ytd": 2,
                 "gov_bond_net_yoy_diff": -1500,
                 "equity_ytd": 0.031,
+                "tsf_flow_yoy_diff": 200,
+                "real_rmb_loans_yoy_diff": -4200,
+                "corp_bond_net_yoy_diff": -30,
+                "equity_yoy_diff": 12,
                 "fx_reserves": 3.1,
                 "interbank_rate": 1.3,
                 "repo_rate": 1.45,
@@ -192,6 +197,30 @@ def test_only_january_accepts_monthly_flows_as_ytd() -> None:
     }
     assert pbc._values(page, date(2026, 2, 28)) == {"m2": 100, "hh_deposits_ytd": 0.018}
     assert pbc._values(page, date(2026, 11, 30)) == {"m2": 100}
+
+
+@pytest.mark.parametrize(
+    ("loans", "diff"),
+    [
+        ("增加10.99万亿元,同比少增3.95万亿元", -39500),
+        ("增加4.9万亿元,同比多增3178亿元", 3178),
+        ("减少200亿元,同比多减1.2万亿元", -12000),
+        ("减少200亿元,同比少减90亿元", 90),
+        ("增加10.99万亿元", None),
+    ],
+)
+def test_loan_changes_keep_the_announced_sign_and_unit(loans, diff) -> None:
+    page = pbc._Page(
+        "(M2)余额100万亿元。2026年前十一个月社会融资规模增量累计为30.21万亿元,"
+        "比上年同期少3.18万亿元。其中,对实体经济发放的人民币贷款" + loans +
+        ";对实体经济发放的外币贷款折合人民币增加2589亿元,同比多增3957亿元;"
+        "企业债券净融资3.07万亿元,同比多8286亿元。"
+    )
+    values = pbc._values(page, date(2026, 11, 30))
+    # The next item's change must not fill in for a missing one.
+    assert values.get("real_rmb_loans_yoy_diff") == diff
+    assert values["tsf_flow_yoy_diff"] == -31800
+    assert values["corp_bond_net_yoy_diff"] == 8286
 
 
 def _credit_table() -> str:

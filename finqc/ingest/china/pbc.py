@@ -59,6 +59,18 @@ FEEDS: dict[str, dict[str, Any]] = {
             ),
             "corp_bond_net_ytd": ("企业债券累计净融资", "万亿元", "debt"),
             "equity_ytd": ("非金融企业境内股票融资（累计）", "万亿元", "debt"),
+            "tsf_flow_yoy_diff": ("社会融资规模增量同比增减（公报）", "亿元", "debt"),
+            "real_rmb_loans_yoy_diff": (
+                "对实体经济发放的人民币贷款同比增减（公报）",
+                "亿元",
+                "debt",
+            ),
+            "corp_bond_net_yoy_diff": (
+                "企业债券累计净融资同比增减（公报）",
+                "亿元",
+                "debt",
+            ),
+            "equity_yoy_diff": ("非金融企业境内股票融资同比增减（公报）", "亿元", "debt"),
             "tsf": ("社会融资规模存量", "万亿元", "debt"),
             "tsf_yoy": ("社会融资规模存量同比", "%", "debt"),
             "gov_bonds": ("社融中政府债券余额", "万亿元", "debt"),
@@ -89,6 +101,8 @@ FEEDS: dict[str, dict[str, Any]] = {
 
 _MONTHS = {"一季度": 3, "第一季度": 3, "上半年": 6, "前三季度": 9, "全年": 12, "": 12}
 _NUMBER = r"(\d+(?:\.\d+)?)"
+#: Wordings of a decrease, or of less than a year before: a smaller rise or a larger fall.
+_LOWER = frozenset({"减少", "-", "−", "少", "少增", "多减"})
 
 
 def _report(title: str) -> date | None:
@@ -166,7 +180,7 @@ def _flows(text: str, when: date) -> dict[str, float]:
             value = float(match[2])
             if match[3] != unit:
                 value = value / 10000 if unit == "万亿元" else round(value * 10000, 6)
-            values[key] = -value if match[1] in ("减少", "-", "−", "少") else value
+            values[key] = -value if match[1] in _LOWER else value
 
     cumulative = "(?:累计)?" if when.month == 1 else "累计"
     flow = re.search(
@@ -188,13 +202,15 @@ def _flows(text: str, when: date) -> dict[str, float]:
         ):
             read(key, body, label + "为?", "([-−+]?)")
         # Use the announced difference: subtracting rounded totals loses precision.
-        read(
-            "gov_bond_net_yoy_diff",
-            body,
-            r"政府债券净融资[^,;]*,同比",
-            "(多|少)",
-            "亿元",
-        )
+        change = "(多增|少增|多减|少减|多|少)"
+        for key, label in (
+            ("tsf_flow_yoy_diff", "^[^,;。]*,(?:同比|比上年(?:同期)?)"),
+            ("real_rmb_loans_yoy_diff", "对实体经济发放的人民币贷款[^,;]*,同比"),
+            ("corp_bond_net_yoy_diff", "企业债券净融资[^,;]*,同比"),
+            ("gov_bond_net_yoy_diff", "政府债券净融资[^,;]*,同比"),
+            ("equity_yoy_diff", "非金融企业境内股票融资[^,;]*,同比"),
+        ):
+            read(key, body, label, change, "亿元")
 
     # A department paragraph may omit the year, but must not describe last year.
     span = rf"(?<!\d)(?<!\d{{4}}年)(?:{when.year}年)?" + span
