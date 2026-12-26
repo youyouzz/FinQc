@@ -195,13 +195,13 @@ def _failures(packet: dict) -> str:
     return "未更新：" + "；".join(parts) + "。" if parts else ""
 
 
-def calendar_notes(packet: dict) -> list[str]:
-    """Trading calendars that ended before the cutoff, so later days have no window.
+def calendar_notes(packet: dict) -> dict[str, str]:
+    """By market, a trading calendar that ended before the cutoff, so later days have no window.
 
     The mainland one is stored to the end of a year. The US one comes with the market update and
     can end just before a holiday, so it counts only when a product is waiting for it."""
     when = datetime.fromisoformat(packet["as_of"])
-    notes = []
+    notes = {}
     for market, currency, name, remedy in (
         ("cn", "CNY", "A 股", "需更新日历"),
         ("us", "USD", "美股", "随美股行情一起更新"),
@@ -221,7 +221,7 @@ def calendar_notes(packet: dict) -> list[str]:
         )
         if market == "cn" or waiting:
             until = f"只到 {last}" if last else "缺失"
-            notes.append(
+            notes[market] = (
                 f"{name}交易日历{until}，此后的报价和份额无法核对窗口，{remedy}。"
             )
     return notes
@@ -383,7 +383,7 @@ def render(packet: dict, *, compact: bool = False) -> str:
     if failures := _failures(packet):
         lines += [failures, ""]
     if notes := calendar_notes(packet):
-        lines += ["".join(notes), ""]
+        lines += ["".join(notes.values()), ""]
     ici = packet["ici"]
     if ici["status"] == "ok":
         lines += [

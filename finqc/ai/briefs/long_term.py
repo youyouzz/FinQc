@@ -412,8 +412,11 @@ def render(s: dict, old: dict, when: datetime) -> str:
     ]
     if states := s.get("market_update"):
         lines.extend(updates.market_lines(states))
-    if s.get("market_flows"):
-        lines.extend("- " + note for note in market_flows.calendar_notes(s["market_flows"]))
+    # The US calendar arrives with the quotes, so the lines above already cover it.
+    if (flows := s.get("market_flows")) and (
+        note := market_flows.calendar_notes(flows).get("cn")
+    ):
+        lines.append("- " + note)
     if weeks := updates.skipped_weeks(old, when.astimezone(LOCAL).date()):
         lines.append(
             f"- 上次存档后有 {weeks} 周没有出报告。五日涨跌和同合约周变化只覆盖最近一周，中间几周须另查。"

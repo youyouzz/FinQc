@@ -216,6 +216,7 @@ def test_brief_opens_with_the_state_of_the_run(tmp_path, monkeypatch):
     head = text.partition("## 变化与复核")[0]
     assert "- 美股没有更新，环境变量 TUSHARE_TOKEN 不存在或为空" in head
     assert "没有出报告" not in head
+    assert "- A 股交易日历缺失" in head and "- 美股交易日历" not in head
     markets = ["market/cn", "market/hk", "market/us"]
     assert first["fetch_failed"] == [*markets, "csindex/H00300"]
     assert first["fetch_errors"] == {"csindex/H00300": "retry"}

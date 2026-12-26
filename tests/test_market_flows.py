@@ -315,14 +315,14 @@ def test_a_calendar_that_ran_out_is_named(tmp_path, monkeypatch):
     text = report.render(packet, compact=True)
     note = "A 股交易日历只到 2026-12-22，此后的报价和份额无法核对窗口，需更新日历。"
     assert note in text and "缺交易日历" in text
-    assert report.calendar_notes(packet) == [note]  # the US one covers its last session
+    assert report.calendar_notes(packet) == {"cn": note}  # the US one covers its last session
     # The US calendar ending before a holiday matters only once a product waits for it.
     ends["us"] = "2026-12-22"
-    _, us = report.calendar_notes(report.build(NOW, tmp_path, prices={}))
+    us = report.calendar_notes(report.build(NOW, tmp_path, prices={}))["us"]
     assert us.startswith("美股交易日历只到 2026-12-22") and "随美股行情一起更新" in us
     monkeypatch.setattr(pit, "sessions", Mock(side_effect=FileNotFoundError))
-    missing, _ = report.calendar_notes(report.build(NOW, tmp_path, prices={}))
-    assert missing.startswith("A 股交易日历缺失")
+    missing = report.calendar_notes(report.build(NOW, tmp_path, prices={}))
+    assert missing["cn"].startswith("A 股交易日历缺失")
     assert not report.calendar_notes({"as_of": NOW.isoformat(), "groups": {}})  # older
 
 
