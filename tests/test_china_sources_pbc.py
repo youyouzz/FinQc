@@ -5,12 +5,12 @@ Migrated from PersonalAgent `tests/test_macro_pbc.py`.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from urllib.parse import urljoin
 
 import pytest
 
-from finqc.ingest.china import pbc
+from finqc.ingest.china import pbc, storage
 
 
 def _fetch(pages: dict[str, str], start: date, end: date) -> list:
@@ -219,6 +219,14 @@ def _credit_table() -> str:
     ):
         rows.append(row(label, 2 * int(value), *([""] * 8), value, "", ""))
     return "<table>" + "".join(rows) + "</table>"
+
+
+def test_household_first_check_waits_until_day_twelve() -> None:
+    spec = dict(pbc.FEEDS["pbc_household"], history=1)
+    assert not storage.due_ranges({}, spec, {}, datetime(2026, 12, 11))
+    assert storage.due_ranges({}, spec, {}, datetime(2026, 12, 12)) == [
+        {"2026-11": date(2026, 11, 30)}
+    ]
 
 
 def test_household_directory_scopes_year_table_and_month() -> None:

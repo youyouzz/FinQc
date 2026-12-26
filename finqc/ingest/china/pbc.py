@@ -69,7 +69,7 @@ FEEDS: dict[str, dict[str, Any]] = {
         },
     },
     "pbc_household": {
-        "lag": 8,
+        "lag": 12,
         "freq": "M",
         "history": 13,
         "fields": {
