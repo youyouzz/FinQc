@@ -45,7 +45,7 @@ def _values(freq: str, page: str, last: date) -> dict[str, float]:
         "出口额": "exports",
         "进口额": "imports",
     }
-    if labels.keys() - data.keys():
+    if not all(data.get(label) for label in labels):
         raise ValueError("进出口栏目或单位缺失")
     month = last.month
     values: dict[str, float] = {}

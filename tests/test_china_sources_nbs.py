@@ -28,7 +28,7 @@ def release(when: date, rows: list[list[str]], body: str = "") -> dict[str, str]
     )
     page = (
         f'<title>{last.year}年经济运行</title><meta name="PubDate" '
-        f'content="{when:%Y/%m/%d} 10:00">{body}'
+        f'content="{when:%Y/%m/%d} 10:00"><p>{body}</p>'
         f"<p>附表 {last.year}年1—{last.month}月份主要指标数据</p><table>{table}</table>"
     )
     return {nbs.URL: item, nbs.URL + link: page}
@@ -203,9 +203,61 @@ def test_row_names_stay_whole_and_repeats_need_their_section() -> None:
     assert data["规模以上工业增加值/计算机、通信和其他电子设备制造业"][1] == "9.0"
     assert data["居民消费价格/衣着"][1] == "1.1"
     assert data["工业生产者出厂价格/衣着"][1] == "-1.3"
-    # A bare name that could mean two rows answers for neither.
-    assert "衣着" not in data
-    assert not any("城镇居民" in name for name in data)
+    # A name that could mean two rows answers for neither. The repeat by itself stops nothing.
+    assert data["衣着"] == data["居民收入和支出（元/人）/城镇居民"] == []
+
+
+@pytest.mark.parametrize("name", ["房屋新开工面积（万平方米）", "采掘", "居民消费价格"])
+def test_repeated_row_that_is_read_stops_the_release(name: str) -> None:
+    rows = month_rows()
+    at = next(i for i, r in enumerate(rows) if r[0].split("、")[-1] == name)
+    rows.insert(at + 1, [name, "…", "9.9", "12345", "9.9"])
+    with pytest.raises(ValueError, match=name):
+        fetch("month", release(date(2026, 12, 15), rows), date(2026, 11, 30))
+
+
+@pytest.mark.parametrize(
+    ("workers", "wage"),
+    [
+        ("二季度末", "二季度"),
+        ("前三季度末", "前三季度"),
+        ("全年", "全年"),
+        ("三季度", "三季度末"),
+    ],
+)
+def test_migrant_rows_must_name_the_quarter_of_the_release(
+    workers: str, wage: str
+) -> None:
+    def quarter(workers: str, wage: str) -> dict[str, float]:
+        rows = [
+            ["一、国内生产总值（亿元）", "…", "…", "540", "4.1"],
+            ["十四、居民收入和支出（元/人）", "", "", "", ""],
+            ["全国居民人均可支配收入", "…", "…", "50000", "3.7"],
+            ["全国居民人均可支配收入中位数", "…", "…", "42000", "4.5"],
+            ["全国居民人均消费支出", "…", "…", "30000", "2.0"],
+            [f"外出务工农村劳动力（万人，{workers}）", "…", "…", "19270", "0.4"],
+            [
+                f"外出务工农村劳动力月均收入（元/人，{wage}）",
+                "…",
+                "…",
+                "5155",
+                "2.9",
+            ],
+        ]
+        pages = release(date(2026, 10, 20), rows)
+        return fetch("quarter", pages, date(2026, 9, 30))[0]["values"]
+
+    migrant = {
+        "migrant_workers": 19270,
+        "migrant_workers_yoy": 0.4,
+        "migrant_wage": 5155,
+        "migrant_wage_yoy": 2.9,
+    }
+    right, wrong = quarter("三季度末", "三季度"), quarter(workers, wage)
+    # Another span is another figure: the rest of the release stands and the gap is listed.
+    assert right == wrong | migrant and not wrong.keys() & migrant.keys()
+    spec = nbs.FEEDS["nbs_quarter"]
+    assert migrant.keys() <= set(missing_fields(spec, "2026-Q3", wrong))
 
 
 @pytest.mark.parametrize(
@@ -232,6 +284,60 @@ def test_row_names_stay_whole_and_repeats_need_their_section() -> None:
         ),
         (f"1—11月份，全国居民消费价格同比上涨0.9%。{CORE}上涨0.8%。", None),
         ("核心CPI温和回升。", None),
+        # Wording of 2024-11, 2025-10 and 2026-09, with month-on-month and last month's rate.
+        (
+            (
+                "11月份，全国居民消费价格（CPI）同比上涨0.2%，上月为下降0.3%；环比下降0.6%。"
+                f"分类别看，衣着价格上涨1.1%。{CORE}上涨0.3%，涨幅比上月扩大0.1个百分点。"
+                "1—11月份，全国居民消费价格同比上涨0.3%。"
+            ),
+            0.3,
+        ),
+        (
+            (
+                "<p>前三季度，全国居民消费价格（CPI）同比上涨0.9%。</p>"
+                "<p>11月份，全国居民消费价格同比上涨0.9%，环比上涨0.2%。"
+                f"前三季度，{CORE}上涨1.1%，涨幅比上年同期扩大0.5个百分点。"
+                "其中，11月份核心CPI同比上涨1.0%，比上月扩大0.1个百分点。</p>"
+            ),
+            1,
+        ),
+        # Every other way of writing a span is cumulative too.
+        (f"1至11月份，全国居民消费价格同比上涨0.9%。{CORE}上涨0.6%。", None),
+        (f"1–11月份{CORE}上涨0.6%。", None),
+        (f"前11个月，全国居民消费价格同比上涨0.9%。{CORE}上涨0.6%。", None),
+        # The month does not carry over to the next paragraph, nor past a change of span.
+        (
+            (
+                "<p>11月份，全国居民消费价格同比上涨0.9%。</p>"
+                f"<p>前三季度，物价总体平稳。{CORE}上涨0.6%。</p>"
+            ),
+            None,
+        ),
+        (
+            f"<p>11月份，全国居民消费价格同比上涨0.9%。</p><p>{CORE}上涨0.6%。</p>",
+            None,
+        ),
+        (
+            f"11月份，全国居民消费价格同比上涨0.9%。全年物价平稳。{CORE}上涨0.6%。",
+            None,
+        ),
+        # Month-on-month, with and without saying so in the same clause.
+        ("从环比看，11月份核心CPI上涨0.2%。", None),
+        ("11月份核心CPI环比上涨0.2%。", None),
+        (
+            (
+                "11月份，全国居民消费价格同比上涨0.9%。从环比看，物价上涨0.2%。"
+                "核心CPI上涨0.2%。"
+            ),
+            None,
+        ),
+        # Another year.
+        ("上年11月份核心CPI同比上涨0.6%。", None),
+        ("2025年11月份核心CPI同比上涨0.6%。", None),
+        (f"上年前三季度{CORE}上涨0.5%。其中，11月份核心CPI同比上涨0.6%。", None),
+        # Two different answers are no answer.
+        ("11月份核心CPI同比上涨1.0%。11月份核心CPI同比上涨0.9%。", None),
     ],
 )
 def test_core_cpi_is_the_month_alone(body: str, expected: float | None) -> None:

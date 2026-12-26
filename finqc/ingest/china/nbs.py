@@ -157,7 +157,8 @@ FEEDS: dict[str, dict[str, Any]] = {
 # Rows read alongside the required ones, as a pattern for the full row name (`section/name`
 # where two sections share names) and one field per column: month, its growth, year to date,
 # its growth. Housing stock and migrant workers are period-end figures and the migrant wage is
-# a quarter's average, although all three sit in the year-to-date columns.
+# a quarter's average, although all three sit in the year-to-date columns. 本季度 stands for the
+# quarter of the release: the same row for another span is another figure.
 _PPI = "工业生产者出厂价格/"
 _ROWS: dict[str, dict[str, tuple[str | None, ...]]] = {
     "M": {
@@ -202,13 +203,13 @@ _ROWS: dict[str, dict[str, tuple[str | None, ...]]] = {
         "经营净收入(（元）)?": (None, None, "business_income", "business_income_yoy"),
         "财产净收入(（元）)?": (None, None, "property_income", "property_income_yoy"),
         "转移净收入(（元）)?": (None, None, "transfer_income", "transfer_income_yoy"),
-        "外出务工农村劳动力（万人，.+）": (
+        "外出务工农村劳动力（万人，本季度末）": (
             None,
             None,
             "migrant_workers",
             "migrant_workers_yoy",
         ),
-        "外出务工农村劳动力月均收入（元/人，.+）": (
+        "外出务工农村劳动力月均收入（元/人，本季度）": (
             None,
             None,
             "migrant_wage",
@@ -243,7 +244,7 @@ def _named(rows: list[list[str]]) -> dict[str, list[str]]:
             if key in result:
                 repeated.add(key)
             result[key] = cells
-    return {k: v for k, v in result.items() if k not in repeated}
+    return {k: [] if k in repeated else v for k, v in result.items()}
 
 
 def table_rows(page: str, last: date) -> dict[str, list[str]]:
@@ -251,8 +252,9 @@ def table_rows(page: str, last: date) -> dict[str, list[str]]:
 
     Keys are the full printed row name without its leading section number, so a name with 、
     inside stays whole. A row below a numbered heading also has the key `heading/name`. A name
-    printed more than once (衣着 under both CPI and PPI) has no bare key, only that longer one,
-    so a caller can never pick up the wrong row."""
+    printed more than once (衣着 under both CPI and PPI) keeps its bare key without any cells,
+    so reading it fails and a caller has to use the longer one. That one is empty too if the
+    heading itself has the name twice."""
     # 前面可能另有环比表，移动版也会重复整张表。
     for table in re.finditer(r"<table\b.*?</table>", page, re.DOTALL | re.IGNORECASE):
         rows = [
@@ -300,13 +302,15 @@ def _annual(page: str) -> dict[str, float]:
     return values
 
 
-def _printed(freq: str, data: dict[str, list[str]]) -> dict[str, float]:
+def _printed(freq: str, data: dict[str, list[str]], last: date) -> dict[str, float]:
     """The rows of `_ROWS`. A dropped row or an ellipsis leaves the field out, so one retired
-    indicator cannot block a release. Any other unreadable cell still stops it."""
+    indicator cannot block a release. A repeated row or any other unreadable cell stops it."""
     values = {}
+    quarter = "一二三四"[(last.month - 1) // 3] + "季度"
     for pattern, keys in _ROWS[freq].items():
+        pattern = pattern.replace("本季度", quarter)
         found = [cells for name, cells in data.items() if re.fullmatch(pattern, name)]
-        if len(found) > 1:
+        if len(found) > 1 or [] in found:
             raise ValueError(f"统计局附表指标重复：{pattern}")
         for key, cell in zip(keys, found[0] if found else (), strict=False):
             if key is None or not cell.strip("…"):
@@ -322,19 +326,27 @@ def _printed(freq: str, data: dict[str, list[str]]) -> dict[str, float]:
 def _core_cpi(page: str, month: int) -> dict[str, float]:
     """Core CPI for the month alone, printed only in the text.
 
-    Quarter-end, February and December texts lead with the cumulative rate. A figure counts
-    only if its own words, or else the CPI sentence that opens the paragraph, name the month."""
-    body = _text(page)
+    Quarter-end, February and December texts lead with the cumulative rate. A figure counts only
+    if it says 同比 and is introduced by this very month, either directly or through the total CPI
+    earlier in the same paragraph with no other span or month-on-month sentence in between.
+    Anything else is a gap."""
+    other = r"年|季度|\d个?月|累计|以来|。[^。]*环比"
+    lead = re.compile(
+        rf"(?:^|[。；]|，其中，?)(?:其中，?)?{month}月份，?"
+        rf"(?:(?:全国)?居民消费价格(?:（CPI）)?同比(?:(?!{other}).)*[。；，])?$"
+    )
+    # A sentence about another year hands that year on to the ones after it.
+    another_year = re.compile(r"(?:^|。)[^。，]*(?<![与比较])(?:上年|去年|\d{4}年)")
     found = set()
-    for match in re.finditer(
-        r"(?:扣除食品和能源价格后的)?核心CPI(?:同比)?(?:(上涨|下降)(\d+(?:\.\d+)?)%|持平)",
-        body,
-    ):
-        head = body[: match.start()]
-        if head.endswith("。"):
-            head = head[: head.rfind("居民消费价格")].removesuffix("全国")
-        if re.search(rf"(?<![\d-]){month}月份，?$", head):
-            found.add(float(match[2] or 0) * (-1 if match[1] == "下降" else 1))
+    for block in re.split(r"(?i)</?(?:p|div|br|h\d|li|td|tr)\b[^>]*>", page):
+        text = _text(block)
+        for match in re.finditer(
+            r"(?:扣除食品和能源价格后?的)?核心CPI同比(?:(上涨|下降)(\d+(?:\.\d+)?)%|持平)",
+            text,
+        ):
+            head = text[: match.start()]
+            if lead.search(head) and not another_year.search(head):
+                found.add(float(match[2] or 0) * (-1 if match[1] == "下降" else 1))
     return {"core_cpi_yoy": found.pop()} if len(found) == 1 else {}
 
 
@@ -361,7 +373,7 @@ def _values(freq: str, page: str, last: date) -> dict[str, float]:
             "income": number("全国居民人均可支配收入" + unit, 2),
             "income_median": number("全国居民人均可支配收入中位数" + unit, 2),
             "consumption": number("全国居民人均消费支出" + unit, 2),
-            **_printed(freq, data),
+            **_printed(freq, data, last),
         }
 
     industry, retail = "规模以上工业增加值", "社会消费品零售总额（亿元）"
@@ -387,7 +399,7 @@ def _values(freq: str, page: str, last: date) -> dict[str, float]:
     ):
         values[key] = number(label, 2)
         values[key + "_yoy"] = number(label, 3)
-    return values | _printed(freq, data) | _core_cpi(page, last.month)
+    return values | _printed(freq, data, last) | _core_cpi(page, last.month)
 
 
 def fetch(
