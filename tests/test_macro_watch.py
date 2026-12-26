@@ -652,6 +652,44 @@ def test_a_missing_month_stops_only_the_single_month(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("drop", "change", "note"),
+    [
+        ([("2025-10", "")], 6, "2025-10 金额尚未取得"),
+        ([("2026-10", "_yoy")], 6, "2026-10 缺公布的同比"),
+        ([("2026-10", "_yoy"), ("2025-10", "")], 6, "2026-10 缺公布的同比、2025-10 金额尚未取得"),
+        ([("2026-10", None)], 6, "2026-10 尚未取得"),
+        ([("2025-11", "")], None, "2025-11 金额尚未取得"),
+        (
+            [("2025-10", ""), ("2026-09", "_yoy")],
+            None,
+            "单月 2025-10 金额尚未取得，近两月 2026-09 缺公布的同比",
+        ),
+    ],
+)
+def test_a_missing_spending_month_names_the_year_and_the_figure(tmp_path, drop, change, note):
+    records = {
+        "2025-09": _fiscal(1000, None),
+        "2025-10": _fiscal(1100, None),
+        "2025-11": _fiscal(1200, None),
+        "2026-09": _fiscal(1000, 0.0),
+        "2026-10": _fiscal(1120, 1.8),
+        "2026-11": _fiscal(1212, 1.0),
+    }
+    for period, field in drop:
+        if field is None:
+            del records[period]
+            continue
+        for key in ("fiscal_spending", "fund_spending"):
+            del records[period][key + field]
+        records[period]["interest"] = 1.0  # the release itself is there
+    bulletin(tmp_path, "mof_fiscal", records)
+    rows = review.build(NOW, tmp_path)["rows"]
+    for key in ("budget_spending_month", "fund_spending_month"):
+        assert "value" not in rows[key] and rows[key]["note"] == note
+        assert rows[key].get("change") == (change and pytest.approx(change))
+
+
+@pytest.mark.parametrize(
     ("last", "value", "note"),
     [("2026-02", None, "1 至 2 月合并公布，不拆"), ("2026-03", 20.0, "2 月未单独公布")],
 )

@@ -477,17 +477,27 @@ def _spent(records: dict, amount: str, last: str, before: str) -> tuple[float | 
 
     Same rule as the China report: each year-to-date total must reproduce the announced growth,
     since the ministry restates last year's base without printing it."""
-    pairs = []
+    pairs, gaps = [], []
     for p in (last, before):
-        values = records.get(p, {}).get("values", {})
+        record, year = records.get(p, {}), _year_ago(p)
+        values = record.get("values", {})
         total, announced = values.get(amount), values.get(amount + "_yoy")
-        base = records.get(_year_ago(p), {}).get("values", {}).get(amount)
+        base = records.get(year, {}).get("values", {}).get(amount)
+        if total is None:
+            gaps.append(f"{p} {'金额' if record else ''}尚未取得")
+        elif announced is None:
+            unread = amount + "_yoy" in record.get("unread", ())
+            gaps.append(f"{p} {UNREAD if unread else '缺公布的同比'}")
+        if base is None:
+            gaps.append(f"{year} 金额尚未取得")
         if None in (total, announced, base):
-            return None, "尚未取得" if p == last else f"{p} 尚未取得"
+            continue
         growth = percent_change(total, base)
         if growth is None or abs(growth - announced) > 0.1 + 1e-9:
-            return None, f"{p} 基数与公报同比对不上"
+            gaps.append(f"{p} 基数与公报同比对不上")
         pairs.append((total, base))
+    if gaps:
+        return None, "、".join(gaps)
     (total, base), (total_before, base_before) = pairs
     return percent_change(total - total_before, base - base_before), "基数非正"
 
@@ -525,6 +535,8 @@ def _spending(records: dict, common: dict, rows: dict) -> None:
             if two is None:
                 row["note"] = why
         else:
+            if two is None and why not in ("", note):
+                note = f"单月 {note}，近两月 {why}"
             row.update(status="missing", note=note)
 
 
