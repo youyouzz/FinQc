@@ -308,14 +308,44 @@ def test_change_distinguishes_revision_sample_turn_and_unstable_direction():
         "end": "2026-12-20",
         "members": ["a"],
         "flips": False,
+        "excluding_largest": 0.5,
     }
-    new = dict(old, net=-2, intensity=-0.02, end="2026-12-21")
+    new = dict(old, net=-2, intensity=-0.02, end="2026-12-21", excluding_largest=-1)
     assert not report._change(old, old)
     assert "转负" in report._change(old, new)
     assert not report._change(old, dict(new, flips=True))
     assert "修订" in report._change(old, dict(new, end=old["end"]))
     assert "暂停" in report._change(old, {})
     assert "强度" in report._change(old, dict(new, net=4, intensity=0.04))
+
+
+def test_change_repeats_the_one_day_warning_of_the_table():
+    old = {
+        "net": 10.0,
+        "intensity": 0.01,
+        "end": "2026-12-20",
+        "members": ["a"],
+        "flips": False,
+        "excluding_largest": 5.0,
+    }
+    # One day supplied 80% of the net amount, exactly where the table puts its star.
+    single = dict(
+        old, net=-10.0, intensity=-0.03, end="2026-12-21", excluding_largest=-2.0
+    )
+    warning = "，但集中于一日，不作方向判断"
+    assert report._change(old, single) == "20 日净额转负" + warning
+    spread = dict(single, excluding_largest=-2.1)
+    assert report._change(old, spread) == "20 日净额转负"
+    # The earlier window counts as well: its direction is what the turn is measured from.
+    assert report._change(dict(single, end="2026-12-19"), old).endswith(warning)
+    stronger = dict(single, net=10.0, intensity=0.04, excluding_largest=1.0)
+    assert (
+        report._change(old, stronger)
+        == "20 日净创设强度变化 +3.00 个百分点" + warning
+    )
+    # Neither a revision nor a different sample claims a direction.
+    assert warning not in report._change(old, dict(single, end=old["end"]))
+    assert warning not in report._change(old, dict(single, members=["b"]))
 
 
 def test_ici_is_not_available_before_its_vintage_or_publication(tmp_path):
