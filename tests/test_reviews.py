@@ -283,3 +283,100 @@ def test_preview_legacy_packet_never_invents_cadence(
         and item["quarterly"] is None
     )
     assert list(report.parent.iterdir()) == before
+
+
+def question(sid: str, *watch: str, **changes) -> dict:
+    """An open question written before any of the packet's data arrived."""
+    note = {"id": sid, "current": True, "status": "open"}
+    note |= {"instrument_id": sid, "watch": list(watch), "next_review": None}
+    note |= {"thesis": "判断", "created_at": "2026-02-20T00:00:00+00:00"} | changes
+    return note | {"thread": note["id"]}
+
+
+def heard(s: dict, *notes: dict, **options) -> list[list[str]]:
+    old = dict(packet(), macro={}, commodities={}, market_flows={"groups": {}})
+    pending = reviews.agenda(s, old, list(notes), NOW, **options)["pending"]
+    return [[a["subject"] for a in n["alerts"]] for n in pending]
+
+
+def with_fund() -> dict:
+    s = packet()
+    fund = {"symbol": "FUND.US", "name": "基金", "tags": ["t"]}
+    s["instruments"] = instruments.resolve({"instruments": [fund]})
+    s["instruments"]["sec:FUND.US"]["benchmark"] = "demo"
+    quote = {"day": "2026-02-27", "week": 0.06, "vintage": "2026-02-28T01:00:00+00:00"}
+    s["market_flows"] = {"groups": {"demo": {"expected": ["FUND.US"], "quote": quote}}}
+    return s
+
+
+def test_reminders_reach_the_questions_they_concern() -> None:
+    s = with_fund()
+    assert heard(s, question("shfe:al")) == [["shfe:al"]]
+    # Watching an object, or the company a metal is linked to.
+    assert heard(s, question("shfe:cu", "wb:aluminum")) == [["wb:aluminum"]]
+    assert heard(s, question("sec:000933.SZ")) == [["sec:000933.SZ"]]
+    # A fund has no reminder of its own: its benchmark speaks for it, owned or watched.
+    assert heard(s, question("sec:FUND.US")) == [["benchmark:demo"]]
+    assert heard(s, question("shfe:cu", "sec:FUND.US")) == [["benchmark:demo"]]
+    # Naming a benchmark covers its members. Sharing one does not make a sibling's news yours.
+    assert heard(s, question("shfe:cu", "benchmark:aluminum")) == [["shfe:al", "wb:aluminum"]]
+    s["macro"] = {}
+    assert heard(s, question("wb:aluminum")) == [[]]
+
+
+def test_reminders_skip_known_data_retired_and_renamed_subjects() -> None:
+    s = with_fund()
+    s["commodities"]["report"]["vintage"] = "20260227T080000Z.parquet"
+    s["commodities"]["stocks"]["al"]["vintage"] = "20260228T080000Z.parquet"
+    before = question("shfe:al", created_at="2026-02-27T15:59:00+08:00")
+    agenda = reviews.agenda(s, dict(packet(), macro={}, commodities={}), [before], NOW)
+    (item,) = agenda["pending"][0]["alerts"]
+    assert [r[:4] for r in item["reasons"]] == ["同合约收", "交割仓库", "仓单周变"]
+    # The price table was already here when this one was written, the warehouse one was not.
+    between = dict(before, created_at="2026-02-27T16:00:00+08:00")
+    agenda = reviews.agenda(s, dict(packet(), macro={}, commodities={}), [between], NOW)
+    (item,) = agenda["pending"][0]["alerts"]
+    assert [r[:4] for r in item["reasons"]] == ["交割仓库", "仓单周变"]
+    assert heard(s, question("shfe:al", created_at="2026-02-28T17:00:00+08:00")) == [[]]
+
+    s["instruments"]["shfe:al"]["retired"] = True
+    assert heard(s, question("shfe:al", "wb:aluminum")) == [[]]
+    assert heard(s, question("wb:aluminum", "shfe:al")) == [["wb:aluminum"]]
+    # The symbol now names another company, so its moves are not evidence on the old one.
+    s = packet()
+    s["prices"]["SAMPLE.US"] = {"source_id": "new", "day": "2026-02-27", "week": 0.09}
+    note = question("sec:SAMPLE.US", "wb:aluminum", symbol="SAMPLE.US")
+    assert heard(s, dict(note, source_id="new")) == [["sec:SAMPLE.US", "wb:aluminum"]]
+    assert heard(s, dict(note, source_id="old")) == [["wb:aluminum"]]
+
+
+def test_brief_and_order_of_idle_and_reminded_questions() -> None:
+    s = packet()
+    notes = [
+        question("shfe:cu", id="quiet"),
+        question("shfe:al", id="moved"),
+        question("shfe:zn", id="idle", created_at="2026-02-01T16:00:00+00:00"),
+        question(
+            "shfe:ni",
+            id="planned",
+            created_at="2026-01-10T00:00:00+00:00",
+            next_review="2026-04-01",
+            counter_evidence=["库存连续下降"],
+        ),
+    ]
+    old = dict(packet(), macro={}, commodities={})
+    agenda = reviews.agenda(s, old, notes, NOW)
+    # 28 days on the Shanghai calendar. Due first, then what has a reminder.
+    assert [n["id"] for n in agenda["pending"]] == ["idle", "moved", "planned", "quiet"]
+    assert [n["due"] for n in agenda["pending"]] == [True, False, False, False]
+    s |= {"tracking": agenda, "subject_names": {}, "research": {"reports": [], "events": []}}
+    for note in s["tracking"]["pending"]:
+        note["next_event"] = None
+    text = "\n".join(long_term.reminders(s))
+    assert "- 到期复核，已 28 天没有新记录，且未约定日期，未写反证条件 · shfe:zn" in text
+    assert "- 待跟踪，未写反证条件 · shfe:al" in text
+    assert "  - 沪铝，同合约收盘价周变化 +5.0%。交割仓库库存周变化 -10.0%" in text
+    assert "- 待跟踪，已 51 天没有新记录 2026-04-01 · shfe:ni" in text
+    assert "有新证据" not in text  # a reminder is a price move, not evidence
+    tight = reviews.agenda(s, old, notes, NOW, idle_limit=7)["pending"]
+    assert [n["id"] for n in tight if n["due"]] == ["moved", "idle", "quiet"]

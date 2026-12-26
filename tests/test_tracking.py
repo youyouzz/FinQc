@@ -404,3 +404,81 @@ def test_retired_security_can_only_continue_earlier_questions(
         folder, dict(entry, follows=issued["id"], status="closed"), write=True
     )
     assert closed["thread"] == issued["thread"]
+
+
+def test_undated_questions_come_due_when_idle(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name = packet(folder, 0, {"us-aapl": AAPL, "us-xom": XOM})
+    entry = {"snapshot": name, "instrument_id": "us-aapl"}
+    a = write(folder, monkeypatch, 1, thesis="undated", **entry)
+    event = write(folder, monkeypatch, 2, thesis="x", next_event="meeting", **entry)
+    dated = write(
+        folder,
+        monkeypatch,
+        3,
+        thesis="dated",
+        next_review=(at(3).date() + timedelta(days=50)).isoformat(),
+        counter_evidence=["margin below 40%"],
+        **entry,
+    )
+
+    def due(day: float, **kw: Any) -> list[tuple[str, bool, int]]:
+        rows = tracking.due(folder, at(day), **kw)
+        return [(r["id"], r["due"], r["idle_days"]) for r in rows]
+
+    assert due(28) == [(event["id"], False, 26)]  # 27 days for the first question
+    assert due(29) == [(a["id"], True, 28), (event["id"], False, 27)]
+    assert due(30) == [(a["id"], True, 29), (event["id"], True, 28)]
+    # A date the author set stands, however long the question has been left alone.
+    assert dated["id"] not in {row[0] for row in due(52)}
+    assert due(53)[0] == (dated["id"], True, 50)
+    assert due(8, limit=7) == [(a["id"], True, 7), (event["id"], False, 6)]
+    # A follow-up starts the count again.
+    write(folder, monkeypatch, 29.5, follows=a["id"], thesis="checked", **entry)
+    assert due(30) == [(event["id"], True, 28)]
+
+    # The command line reads the same local setting as the weekly brief.
+    universe = folder / tracking.UNIVERSE
+    command = ["due", "--as-of", at(20).isoformat()]
+    monkeypatch.setattr(tracking, "_now", lambda: datetime.now(LOCAL))
+    for days, expected in ((None, 1), (10, 2)):
+        config = {"as_of": "2020-01-01"} | ({"idle_days": days} if days else {})
+        universe.write_text(json.dumps(config))
+        assert tracking.main(command) == 0
+        rows = json.loads(capsys.readouterr().out)
+        assert sum(not r["next_review"] for r in rows) == expected
+    for bad in (0, -1, 2.5, "28", True):
+        universe.write_text(json.dumps({"as_of": "2020-01-01", "idle_days": bad}))
+        assert tracking.main(command) == 2
+        assert "idle_days" in capsys.readouterr().err
+
+
+def test_a_thread_needs_one_way_to_be_wrong(
+    folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = packet(folder, 0, {"us-aapl": AAPL})
+    entry = {"snapshot": name, "instrument_id": "us-aapl", "next_event": "report"}
+    a = write(folder, monkeypatch, 1, thesis="a", counter_evidence=["x falls"], **entry)
+    b = write(folder, monkeypatch, 1.1, thesis="b", **entry)
+    # Stated once, it holds for the later records of the thread.
+    a2 = write(folder, monkeypatch, 2, thesis="a2", follows=a["id"], **entry)
+    rows = {r["id"]: r["untestable"] for r in tracking.due(folder, at(3))}
+    assert rows == {a2["id"]: False, b["id"]: True}
+
+
+def test_history_finds_threads_watching_a_subject(
+    folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = packet(folder, 0, {"us-aapl": AAPL, "us-xom": XOM})
+    entry = {"snapshot": name, "instrument_id": "us-aapl"}
+    a = write(folder, monkeypatch, 1, thesis="oil", watch=["us-xom"], **entry)
+    write(folder, monkeypatch, 1.1, thesis="other", **entry)
+    own = write(folder, monkeypatch, 1.2, snapshot=name, instrument_id="us-xom", thesis="x")
+    # The later record watches something else, yet the search still shows where it went.
+    b = write(folder, monkeypatch, 2, thesis="b", follows=a["id"], watch=[], **entry)
+    rows = tracking.history(folder, at(3), "us-xom")
+    assert [r["id"] for r in rows] == [b["id"], own["id"], a["id"]]
+    assert [r["current"] for r in rows] == [True, True, False]
+    assert len(tracking.history(folder, at(3), "us-aapl")) == 3
+    assert not tracking.history(folder, at(3), "us-msft")

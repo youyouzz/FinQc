@@ -76,13 +76,17 @@ def change(row: dict, before: dict) -> str:
     return number(row["value"] - before["value"], "+.4f")
 
 
+def _name(snapshot: dict, iid: str) -> str:
+    known = snapshot["instruments"].get(iid, {}).get("name")
+    return known or snapshot["subject_names"][iid]
+
+
 def review(snapshot: dict, old: dict) -> list[str]:
     notes = []
     if not old:
         notes.append("首次建档，尚无上期。")
     for iid, reasons in snapshot["tracking"]["alerts"].items():
-        name = snapshot["instruments"].get(iid, {}).get("name") or snapshot["subject_names"][iid]
-        notes.append(f"{name} ({iid}) " + "。".join(reasons) + "。")
+        notes.append(f"{_name(snapshot, iid)} ({iid}) " + "。".join(reasons) + "。")
     watch = snapshot.get("macro_watch", {})
     if changes := watch.get("alerts"):
         topics = {watch["rows"][k]["topic"] for k in changes}
@@ -127,6 +131,12 @@ def reminders(s: dict) -> list[str]:
     lines = ["", "## 跨期研究", ""]
     for note in agenda["pending"]:
         label = "到期复核" if note["due"] else "待跟踪"
+        if note["idle_days"] >= agenda["idle_limit"]:
+            label += f"，已 {note['idle_days']} 天没有新记录"
+            if note["due"] and not note["next_review"]:
+                label += "，且未约定日期"
+        if note["untestable"]:
+            label += "，未写反证条件"
         if note["triggers"] or note.get("macro_updates") or note.get("flow_updates"):
             label += "，有新证据待核对"
         if note["identity_changed"]:
@@ -145,6 +155,10 @@ def reminders(s: dict) -> list[str]:
             f"- {label}{date} · {note['instrument_id']} · {note['id']} "
             f"上次判断为{note['thesis']}{previous}{event}。"
         )
+        for item in note["alerts"]:
+            lines.append(
+                f"  - {_name(s, item['subject'])}，{'。'.join(item['reasons'])}。"
+            )
         for item in note["triggers"]:
             lines.append(
                 f"  - {item['label']}（{item['period']}），依据 {item['ref']}。"
@@ -511,7 +525,7 @@ def preview() -> list[dict[str, object]]:
 def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
     folder = private_dir("research")
     now = datetime.now(LOCAL)
-    universe = pit.local_record(folder / "universe.private.json", now)
+    universe = pit.local_record(folder / tracking.UNIVERSE, now)
     registry = instruments.resolve(universe)
     catalog = subjects.catalog(registry, local=universe.get("research"))
     old = previous(folder, "research", now) or {}
@@ -582,7 +596,13 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
         s["china_macro"] = official.monthly(when, pit.DATA)
     s["commodity_coverage"] = commodities.coverage(s["commodities"], panel)
     s["tracking"] = reviews.agenda(
-        s, old, tracking.history(folder, when), when, full=full, catalog=catalog
+        s,
+        old,
+        tracking.history(folder, when),
+        when,
+        full=full,
+        catalog=catalog,
+        idle_limit=tracking.idle_limit(universe),
     )
     try:
         s["forecast"] = credit.archive(when, probability)
