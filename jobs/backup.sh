@@ -8,6 +8,8 @@
 # data/private/ is left out unless --private is given. It is then copied as it is, unencrypted,
 # and only its size is shown.
 #
+# Use an APFS or HFS+ disk. Others drop permissions or round times, so every run copies again.
+#
 # Below <directory>/finqc-backup:
 #   data/                    the copy, with the paths of this repository
 #   replaced/<time>/         files a later run replaced; nothing is ever deleted

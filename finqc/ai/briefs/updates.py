@@ -83,12 +83,10 @@ def _state(market: str, report: str) -> dict:
 
 def _missed(market: str, day: date, closed: date, root: Path) -> dict:
     """Sessions closed since `day`. Weekdays stand in where the local calendar does not reach."""
-    calendar = pd.DatetimeIndex([])
-    if market != "hk":  # not stored for research use
-        try:
-            calendar = pit.sessions(market, root=root)
-        except FileNotFoundError:
-            pass
+    try:
+        calendar = pit.sessions(market, root=root)
+    except (FileNotFoundError, ValueError):  # not stored, or a market `pit` has none for
+        calendar = pd.DatetimeIndex([])
     last = calendar[-1].date() if len(calendar) else None
     known = (calendar > pd.Timestamp(day)) & (calendar <= pd.Timestamp(closed))
     beyond = pd.bdate_range(max(day, last or day) + timedelta(days=1), closed)

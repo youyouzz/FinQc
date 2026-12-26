@@ -25,9 +25,13 @@ DONE = "ran;us update=ok;us quality=ok;us clean=ok;hk update=failed;cn update=ok
 def calendars(monkeypatch):
     """Mainland sessions run through the year, the US ones only as far as the last update."""
     ends = {"cn": "2026-12-31", "us": "2026-12-23"}
-    monkeypatch.setattr(
-        pit, "sessions", lambda m, *, root: pd.bdate_range("2026-01-05", ends[m])
-    )
+
+    def sessions(market, *, root):
+        if market not in ends:
+            raise ValueError(f"unknown market: {market}")
+        return pd.bdate_range("2026-01-05", ends[market])
+
+    monkeypatch.setattr(pit, "sessions", sessions)
     return ends
 
 
@@ -128,6 +132,10 @@ def test_missed_sessions_stop_being_exact_where_the_calendar_ends(tmp_path, cale
     calendars["cn"] = "2027-12-31"
     state = updates.markets(quotes(A_SH="2026-12-25"), when, tmp_path, "none")["cn"]
     assert state["missed"] == 10 and not state["estimated"]
+    # Hong Kong counts the same way wherever a calendar is available.
+    calendars["hk"] = "2027-12-31"
+    state = updates.markets(quotes(A_HK="2027-01-07"), when, tmp_path, "none")["hk"]
+    assert state["missed"] == 1 and not state["estimated"]
 
 
 @pytest.mark.parametrize(

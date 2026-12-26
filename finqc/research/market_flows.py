@@ -198,12 +198,13 @@ def _failures(packet: dict) -> str:
 def calendar_notes(packet: dict) -> dict[str, str]:
     """By market, a trading calendar that ended before the cutoff, so later days have no window.
 
-    The mainland one is stored to the end of a year. The US one comes with the market update and
-    can end just before a holiday, so it counts only when a product is waiting for it."""
+    The mainland one is stored to the end of a year. The others come with the market update and
+    can end just before a holiday, so they count only when a product is waiting for them."""
     when = datetime.fromisoformat(packet["as_of"])
     notes = {}
     for market, currency, name, remedy in (
         ("cn", "CNY", "A 股", "需更新日历"),
+        ("hk", "HKD", "港股", "随港股行情一起更新"),
         ("us", "USD", "美股", "随美股行情一起更新"),
     ):
         last = packet.get("calendars", {}).get(market, "9999")
