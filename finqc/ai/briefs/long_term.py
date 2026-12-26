@@ -19,12 +19,13 @@ from finqc.features import (
     monitor,
     pit,
     subjects,
+    tenday_prices,
 )
 from finqc.features import macro_watch as watch_inputs
 from finqc.features import (
     market_flows as flow_inputs,
 )
-from finqc.ingest import etf, faults, macro
+from finqc.ingest import etf, faults, macro, nbs_tenday
 from finqc.ingest.china import FEEDS
 from finqc.ingest.shfe import STOCKS
 from finqc.research import (
@@ -56,6 +57,7 @@ def requests(specs: tuple[monitor.Series, ...]) -> list[tuple[str, str]]:
     pairs.extend(market_flows.inputs())
     pairs.append(("shfe", "weekly"))
     pairs.extend(("shfe_stock", code) for code in STOCKS)
+    pairs.append(("nbs_tenday", "prices"))
     return pairs
 
 
@@ -324,7 +326,12 @@ def commodity_tables(s: dict, old: dict) -> list[str]:
         "|---|---|---:|---:|---:|---:|---|",
     ]
     if quality := s.get("commodity_coverage"):
-        names = {"shfe": "周行情", "shfe_stock": "库存表", "worldbank": "月均价"}
+        names = {
+            "shfe": "周行情",
+            "shfe_stock": "库存表",
+            "nbs_tenday": "旬价",
+            "worldbank": "月均价",
+        }
         summary = "、".join(
             f"{names[k]} {v['ready']}/{v['total']}"
             for k, v in quality["counts"].items()
@@ -360,6 +367,30 @@ def commodity_tables(s: dict, old: dict) -> list[str]:
             f"{number(row.get('stock_change'), '+,.0f')}|{number(row.get('warrants'), ',.0f')}|"
             f"{number(row.get('warrants_change'), '+,.0f')}|"
         )
+    spot = panel["tenday"]
+    if meta := spot["report"]:
+        late = "，过期" if meta["stale"] else ""
+        before = previous_panel.get("tenday", {}).get("report", {}).get("day")
+        same = "与上期报告为同一旬。" if before == meta["day"] else ""
+        lines += [
+            "",
+            (
+                f"[统计局旬价]({meta['url']})（{meta['period']}{late}，{meta['published']} 发布），"
+                f"单位为{nbs_tenday.UNIT}。{tenday_prices.SCOPE}。涨跌为公布值。{same}"
+                f"来源：{meta['source']}。"
+            ),
+            "",
+            "|品种|规格|本旬|比上旬|涨跌幅|此前|",
+            "|---|---|---:|---:|---:|---|",
+        ]
+        for row in spot["prices"].values():
+            pct = f"{row['pct']:+.1f}%" if "pct" in row else "—"
+            lines.append(
+                f"|{row['name']}|{row['spec']}|{number(row.get('value'), ',.1f')}|"
+                f"{number(row.get('change'), '+,.1f')}|{pct}|{tenday_prices.earlier(row) or '—'}|"
+            )
+    else:
+        lines += ["", "统计局旬价缺失。"]
     lines += [
         "",
         (

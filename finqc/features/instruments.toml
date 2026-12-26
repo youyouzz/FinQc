@@ -28,7 +28,10 @@ iron_ore = "铁矿石"
 gold = "黄金"
 silver = "白银"
 crude_oil = "原油"
+coking_coal = "焦煤（国内主焦煤）"
+coke = "焦炭（准一级冶金焦）"
 coal = "海外动力煤（纽卡斯尔）"
+coal_cn = "国内动力煤（山西优混 5500 大卡）"
 natural_gas = "美国天然气"
 natural_gas_eu = "欧洲天然气"
 maize = "玉米"
@@ -158,6 +161,48 @@ unit = "元/千克"
 benchmark = "silver"
 industry = "贵金属"
 tags = ["贵金属"]
+cadence = "weekly"
+
+# NBS ten-day wholesale prices (nbs_tenday@1): one product and one specification each. Dealers'
+# spot prices, not the futures above and not a miner's long-term contract price. `cadence` is
+# how often they are reviewed. The steel lines stay in the panel beside the SHFE contracts.
+
+[[instruments]]
+id = "nbs:coking_coal"
+name = "主焦煤（旬价）"
+kind = "commodity"
+market = "cn"
+series = "nbs_tenday/prices/coking_coal"
+unit = "元/吨"
+benchmark = "coking_coal"
+industry = "黑色金属"
+tags = ["黑色金属"]
+related = ["nbs:coke"]
+cadence = "weekly"
+
+[[instruments]]
+id = "nbs:coke"
+name = "准一级冶金焦（旬价）"
+kind = "commodity"
+market = "cn"
+series = "nbs_tenday/prices/coke"
+unit = "元/吨"
+benchmark = "coke"
+industry = "黑色金属"
+tags = ["黑色金属"]
+related = ["shfe:rb", "shfe:hc"]
+cadence = "weekly"
+
+[[instruments]]
+id = "nbs:coal_sx5500"
+name = "山西优混 5500 大卡（旬价）"
+kind = "commodity"
+market = "cn"
+series = "nbs_tenday/prices/sx5500"
+unit = "元/吨"
+benchmark = "coal_cn"
+industry = "能源"
+tags = ["能源"]
 cadence = "weekly"
 
 # World Bank Pink Sheet monthly averages (worldbank/cmo), same columns as monitor.PINK_SHEET.

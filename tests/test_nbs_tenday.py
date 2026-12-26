@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
@@ -9,10 +10,12 @@ import pandas as pd
 import pytest
 import requests
 
-from finqc.features import tenday_prices
+from finqc.ai.briefs import long_term
+from finqc.features import commodities, monitor, tenday_prices
 from finqc.ingest import macro, macro_common, nbs_tenday
 from finqc.ingest.china import nbs_property, storage
 from finqc.ingest.macro_common import MacroError, Source
+from finqc.research import reviews
 
 HEAD = ["产品名称", "单位", "本期价格（元）", "比上期价格涨跌（元）", "涨跌幅（%）"]
 ROWS = [
@@ -334,3 +337,38 @@ def test_a_row_waits_for_its_printed_release_time(
     assert panel["report"].get("period") == period
     if period == "2026-12 上旬":
         assert panel["prices"]["coke"]["history"][-1]["period"] == "2026-11 下旬"
+
+
+def test_commodity_panel_and_weekly_table_show_spot_beside_futures(site, tmp_path) -> None:
+    site[nbs_tenday.URL + RELEASES[0][2]] = page(
+        titled("2026年12月中旬"),
+        "2026/12/24 09:30",
+        [row for row in ROWS if not row[0].startswith("焦煤")],
+    )
+    fetched = datetime(2026, 12, 26, 4, tzinfo=UTC)
+    macro.run(tmp_path / "macro", ["nbs_tenday"], now=lambda: fetched)
+    panel = commodities.weekly(fetched, tmp_path)
+    assert panel["tenday"] == tenday_prices.prices(fetched, tmp_path)
+    json.dumps(panel, allow_nan=False)
+    result = commodities.coverage(panel, {})
+    assert result["counts"]["nbs_tenday"] == {"ready": 5, "total": 6}
+    assert result["gaps"]["nbs_tenday/coking_coal"] == "缺少 value, change, pct"
+    text = "\n".join(commodities.readings(panel, {}))
+    assert "只比较方向，不相减" in text and "螺纹钢（Φ20mm，HRB400E）3,000.5" in text
+
+    rows = {spec.key: {} for spec in monitor.PINK_SHEET}
+    snapshot = {"commodities": panel, "commodity_coverage": result, "macro": rows}
+    table = "\n".join(long_term.commodity_tables(snapshot, {}))
+    assert "旬价 5/6" in table and "规格、地点和采价时点与期货不同" in table
+    history = "2026-11 下旬 1,000.0、2026-12 上旬 1,000.0"
+    assert f"|山西优混|5500大卡|1,000.0|+20.0|+2.0%|{history}|" in table
+    assert "|焦煤|主焦煤|—|—|—|" in table and "与上期报告为同一旬" not in table
+    assert "与上期报告为同一旬" in "\n".join(long_term.commodity_tables(snapshot, snapshot))
+    empty = {**snapshot, "commodities": commodities.weekly(fetched, tmp_path / "none")}
+    assert "统计局旬价缺失。" in long_term.commodity_tables(empty, {})
+
+
+def test_weekly_refresh_asks_for_the_ten_day_prices_and_they_raise_no_reminder() -> None:
+    assert ("nbs_tenday", "prices") in long_term.requests(())
+    item = {"series": "nbs_tenday/prices/coke"}
+    assert not reviews._events(item, {"macro": {}, "commodities": {}}, {})

@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from finqc.features import instruments, monitor, pit
-from finqc.ingest import shfe
+from finqc.ingest import nbs_tenday, shfe
 
 NOW = datetime(2025, 5, 5, 14, 0, tzinfo=UTC)
 UNIVERSE: dict[str, Any] = {
@@ -40,6 +40,14 @@ def test_public_defaults_cover_existing_feeds() -> None:
         assert row["cadence"] == "weekly"
     pink = {spec.key: spec for spec in monitor.PINK_SHEET}
     goods = {v["series"]: v for v in registry.values() if v["kind"] == "commodity"}
+    spot = {k: goods.pop(k) for k in list(goods) if k.startswith("nbs_tenday/prices/")}
+    assert {k.rsplit("/", 1)[1] for k in spot} == {"coking_coal", "coke", "sx5500"}
+    for key, row in spot.items():
+        assert key.rsplit("/", 1)[1] in nbs_tenday.PRODUCTS
+        assert row["market"] == "cn" and row["unit"] == nbs_tenday.UNIT
+        # Another good than the seaborne coal and the futures, so never one benchmark with them.
+        assert instruments.benchmarks(registry)[row["benchmark"]]["members"] == [row["id"]]
+    assert registry["nbs:coke"]["related"] == ["shfe:rb", "shfe:hc", "nbs:coking_coal"]
     assert set(goods) == set(pink)
     for key, row in goods.items():
         assert (row["name"], row["unit"]) == (pink[key].label, pink[key].unit)

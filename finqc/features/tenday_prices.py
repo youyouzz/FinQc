@@ -20,6 +20,11 @@ VERSION = "nbs_tenday@1"
 RELEASE = pit.Release("D", 4)
 #: Ten days to the next period end, four to its release, and a week for holidays.
 MAX_AGE = 21
+#: What the prices are, and why no futures price is subtracted from them.
+SCOPE = (
+    "全国经销商批发和销售价，含运费、利润和税，不是出厂价或长协价。"
+    "规格、地点和采价时点与期货不同，只比较方向，不相减"
+)
 
 
 def _period(day: pd.Timestamp) -> str:
@@ -75,6 +80,13 @@ def prices(when: datetime, root: Path = pit.DATA) -> dict:
     return {"report": report, "prices": result}
 
 
+def earlier(row: dict) -> str:
+    """The levels printed for the periods before, oldest first."""
+    return "、".join(
+        f"{old['period']} {old['value']:,.1f}" for old in row["history"] if "value" in old
+    )
+
+
 def readings(panel: dict) -> list[str]:
     """One line per product, with the period, the publication time and the source."""
     report = panel["report"]
@@ -83,7 +95,7 @@ def readings(panel: dict) -> list[str]:
     late = "，过期" if report["stale"] else ""
     head = (
         f"统计局流通领域旬价（{report['period']}{late}，{report['published']} 发布），"
-        f"全国经销商批发和销售价，含运费、利润和税，不是出厂价或长协价。"
+        f"{SCOPE}。"
         f"来源 {report['source']}，原页 {report['url']}"
     )
     lines = [head]
@@ -92,13 +104,9 @@ def readings(panel: dict) -> list[str]:
         if "value" not in row:
             lines.append(f"{name}本期没有这一规格的读数，见原页")
             continue
-        earlier = "、".join(
-            f"{old['period']} {old['value']:,.1f}"
-            for old in row["history"]
-            if "value" in old
-        )
+        before = earlier(row)
         lines.append(
             f"{name}{row['value']:,.1f} {row['unit']}，比上期 {row['change']:+,.1f}"
-            f"（{row['pct']:+.1f}%）" + (f"；此前 {earlier}" if earlier else "")
+            f"（{row['pct']:+.1f}%）" + (f"；此前 {before}" if before else "")
         )
     return lines

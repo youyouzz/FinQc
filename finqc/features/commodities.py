@@ -8,12 +8,13 @@ from pathlib import Path
 
 import pandas as pd
 
-from finqc.features import monitor, pit
-from finqc.ingest import shfe
+from finqc.features import monitor, pit, tenday_prices
+from finqc.ingest import nbs_tenday, shfe
 
 #: @2: the spread uses the two nearest contracts with real open interest (`shfe.ACTIVE_LEG`),
 #: not the next two calendar months.
-#: @3: hot-rolled coil; zinc, nickel, tin and bonded copper stocks; stock changes over `SPANS`.
+#: @3: hot-rolled coil; zinc, nickel, tin and bonded copper stocks; stock changes over `SPANS`;
+#: ten-day spot prices beside the futures.
 VERSION = "shfe_weekly@3"
 #: Quotes are shown in this order. Stored columns keep the order of `shfe.PRODUCTS`.
 ORDER = ("al", "ao", "cu", "zn", "ni", "sn", "rb", "hc", "au", "ag")
@@ -107,7 +108,8 @@ def weekly(when: datetime, root: Path) -> dict:
             past = (_stored(s, code, stamp, when, root) for s in ("shfe_stock", shfe.STOCK_HISTORY))
             values |= _history(*past)
         stocks[code] = {"name": name, **stamp, **values}
-    return {"report": meta, "quotes": quotes, "stocks": stocks}
+    tenday = tenday_prices.prices(when, root)
+    return {"report": meta, "quotes": quotes, "stocks": stocks, "tenday": tenday}
 
 
 def coverage(panel: dict, macro_rows: dict) -> dict:
@@ -135,6 +137,10 @@ def coverage(panel: dict, macro_rows: dict) -> dict:
     for code in shfe.STOCKS:
         row = panel["stocks"].get(code, {})
         check("shfe_stock", f"stock/{code}", row, row, shfe.STOCK_COLUMNS)
+    spot = panel["tenday"]
+    for key in nbs_tenday.PRODUCTS:
+        row = spot["prices"].get(key, {})
+        check("nbs_tenday", f"nbs_tenday/{key}", spot["report"], row, ("value", "change", "pct"))
     for spec in monitor.PINK_SHEET:
         row = macro_rows.get(spec.key, {})
         check("worldbank", spec.key, row, row, ("value", "mom", "yoy"))
@@ -195,6 +201,7 @@ def readings(panel: dict, macro_rows: dict) -> list[str]:
             f"{_show(row.get('warrants'), ',.0f')}，周 {_show(row.get('warrants_change'), '+,.0f')}；"
             f"库存{spans(row)}"
         )
+    lines += tenday_prices.readings(panel["tenday"])
     lines.append("世界银行月均价")
     for spec in monitor.PINK_SHEET:
         row = macro_rows.get(spec.key, {})

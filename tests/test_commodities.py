@@ -253,7 +253,8 @@ def test_stock_changes_come_from_every_stored_week(tmp_path: Path) -> None:
         return panel["stocks"]["sn"]
 
     def line(row: dict) -> str:
-        panel = {"report": {}, "quotes": {}, "stocks": {"sn": row}}
+        spot = {"report": {}, "prices": {}}
+        panel = {"report": {}, "quotes": {}, "stocks": {"sn": row}, "tenday": spot}
         return next(x for x in commodities.readings(panel, {}) if x.startswith("- 沪锡"))
 
     add("shfe_stock", week(DAY, 1000, -100), 0)
