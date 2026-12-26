@@ -5,37 +5,64 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
+import pandas as pd
+
 from finqc.features import monitor, pit
 from finqc.ingest import shfe
 
 #: @2: the spread uses the two nearest contracts with real open interest (`shfe.ACTIVE_LEG`),
 #: not the next two calendar months.
-#: @3: hot-rolled coil; zinc, nickel, tin and bonded copper stocks.
+#: @3: hot-rolled coil; zinc, nickel, tin and bonded copper stocks; stock changes over `SPANS`.
 VERSION = "shfe_weekly@3"
 #: Quotes are shown in this order. Stored columns keep the order of `shfe.PRODUCTS`.
 ORDER = ("al", "ao", "cu", "zn", "ni", "sn", "rb", "hc", "au", "ag")
+SPANS = (4, 13)  # weeks
 
 
-def _report(source: str, series: str, when: datetime, root: Path) -> tuple[dict, dict]:
+def _report(
+    sources: tuple[str, ...], series: str, when: datetime, root: Path
+) -> tuple[dict, dict, pd.DataFrame]:
+    """The current report, its values, and every stored week of the series."""
     try:
-        frame = pit.released_frame(source, series, pit.Release("W", 0), when, root=root)
+        frame = pit.released_history(sources, series, pit.Release("W", 0), when, root=root)
     except FileNotFoundError:
-        return {}, {}
+        return {}, {}, pd.DataFrame()
     if frame.empty:
-        return {}, {}
+        return {}, {}, frame
     day = frame.index[-1].date()
+    values = frame.iloc[-1].dropna().to_dict()
     meta = {
         "day": day.isoformat(),
-        "vintage": frame.attrs["vintage"],
+        "vintage": values.pop("vintage"),
         "url": shfe.url(series, day),
         "stale": pit.stale_on(day, when.date(), 7),
     }
-    return meta, frame.iloc[-1].dropna().to_dict()
+    return meta, values, frame
+
+
+def _trend(frame: pd.DataFrame) -> dict[str, float]:
+    """Tonnes the warehouse total changed over the last `SPANS` calendar weeks.
+
+    A report also prints the total of the report before it. That is the level of a week without
+    a stored report, whether the exchange was closed or the page was not fetched. Nothing else
+    is bridged: a span without a level at its start is left out. `history_weeks` is how far back
+    the levels go."""
+    if frame.empty:
+        return {}
+    week = pd.PeriodIndex(frame.index, freq="W")
+    before = frame["stock"] - frame["stock_change"]
+    level = dict(zip(week - 1, before)) | dict(zip(week, frame["stock"]))
+    last = week[-1]
+    out: dict[str, float] = {"history_weeks": (last - min(level)).n}
+    for n in SPANS:
+        if last - n in level:
+            out[f"stock_{n}w"] = level[last] - level[last - n]
+    return out
 
 
 def weekly(when: datetime, root: Path) -> dict:
     """A weekly report and its inventory tables may be published on different dates."""
-    meta, raw = _report("shfe", "weekly", when, root)
+    meta, raw, _ = _report(("shfe",), "weekly", when, root)
     quotes = {}
     for code in ORDER:
         name, unit = shfe.PRODUCTS[code]
@@ -48,8 +75,8 @@ def weekly(when: datetime, root: Path) -> dict:
         quotes[code] = {"name": name, "unit": unit, **row}
     stocks = {}
     for code, (name, _) in shfe.STOCKS.items():
-        stamp, values = _report("shfe_stock", code, when, root)
-        stocks[code] = {"name": name, **stamp, **values}
+        stamp, values, frame = _report(("shfe_stock", shfe.STOCK_HISTORY), code, when, root)
+        stocks[code] = {"name": name, **stamp, **values, **_trend(frame)}
     return {"report": meta, "quotes": quotes, "stocks": stocks}
 
 
@@ -88,6 +115,23 @@ def _show(value: float | None, fmt: str = ",.2f") -> str:
     return "—" if value is None else format(value, fmt)
 
 
+def spans(row: dict) -> str:
+    """The stock change over each span, or why there is none."""
+    parts = []
+    for weeks in SPANS:
+        change = row.get(f"stock_{weeks}w")
+        if change is not None:
+            base = row["stock"] - change
+            share = f"（{change / base:+.1%}）" if base > 0 else ""
+            parts.append(f"近 {weeks} 周 {change:+,.0f}{share}")
+        elif row.get("history_weeks", 0) < weeks:
+            parts.append(f"历史不足 {weeks} 周")
+            break
+        else:
+            parts.append(f"缺 {weeks} 周前的周报")
+    return "，".join(parts)
+
+
 def readings(panel: dict, macro_rows: dict) -> list[str]:
     """Current prices, changes, inventories and dates, one line per series."""
     meta = panel["report"]
@@ -116,7 +160,8 @@ def readings(panel: dict, macro_rows: dict) -> list[str]:
         lines.append(
             f"- {row['name']}（{row['day']}{late}）库存 {_show(row['stock'], ',.0f')}，"
             f"周 {_show(row.get('stock_change'), '+,.0f')}；其中仓单 "
-            f"{_show(row.get('warrants'), ',.0f')}，周 {_show(row.get('warrants_change'), '+,.0f')}"
+            f"{_show(row.get('warrants'), ',.0f')}，周 {_show(row.get('warrants_change'), '+,.0f')}；"
+            f"库存{spans(row)}"
         )
     lines.append("世界银行月均价")
     for spec in monitor.PINK_SHEET:

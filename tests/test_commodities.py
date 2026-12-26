@@ -11,7 +11,7 @@ import pytest
 import requests
 
 from finqc.ai.briefs import long_term
-from finqc.features import commodities, monitor
+from finqc.features import commodities, monitor, pit
 from finqc.ingest import macro, shfe
 from finqc.research import valuation
 
@@ -20,9 +20,11 @@ NOW = datetime(2025, 12, 20, 2, tzinfo=UTC)
 
 
 class Clock(datetime):
+    at = NOW
+
     @classmethod
     def now(cls, tz=None):
-        return NOW.astimezone(tz)
+        return cls.at.astimezone(tz)
 
 
 def quotes() -> dict:
@@ -63,6 +65,18 @@ def stock() -> bytes:
             "</tr></table><table><tr><td>厂库</td></tr><tr><td>总计</td><td>999</td></tr></table>",
         )
     )
+
+
+def week(day: date, total: int, change: int) -> pd.DataFrame:
+    return pd.DataFrame([(day, total, 0, change, 0)], columns=["date", *shfe.STOCK_COLUMNS])
+
+
+def page(day: date, total: int, change: int = 0) -> bytes:
+    cells = (total - change, 0, total, 0, change, 0, 9, 9, 0)
+    old = "".join(f"<td>{n}</td>" for n in (100, 40, 95, 44, -5, 4, 20, 21, 1))
+    new = "".join(f"<td>{n}</td>" for n in cells)
+    text = stock().decode().replace(old, new)
+    return text.replace(DAY.isoformat(), day.isoformat()).encode()
 
 
 def missing() -> requests.HTTPError:
@@ -110,6 +124,7 @@ def test_shfe_asof_contract_and_separate_inventory(tmp_path: Path) -> None:
     lines = "\n".join(commodities.readings(public["commodities"], public["macro"]))
     assert "沪铝 al2602 收盘 1,015.00 元/吨，-0.7%，al2601 减 al2602 结算价 +30.00" in lines
     assert "沪铝（2025-12-19）库存 95，周 -5；其中仓单 44，周 +4" in lines
+    assert "仓单 44，周 +4；库存历史不足 4 周\n" in lines
     assert "沪铜" not in lines and "过期" not in lines
     stale = commodities.readings(later, public["macro"])
     assert sum("过期" in line for line in stale) == 2
@@ -203,6 +218,116 @@ def test_bonded_copper_page_and_its_single_region_layout() -> None:
     ):
         with pytest.raises(ValueError):
             shfe.parse_stock(table(*bad), DAY)
+
+
+def test_stock_changes_come_from_every_stored_week(tmp_path: Path) -> None:
+    root = tmp_path / "macro"
+
+    def add(source: str, frame: pd.DataFrame, seconds: int) -> None:
+        when = NOW + timedelta(seconds=seconds)
+        columns = shfe.STOCK_COLUMNS
+        macro.store(root, source, "sn", "sample", frame, when, columns=columns)
+
+    def read(seconds: int) -> dict:
+        panel = commodities.weekly(NOW + timedelta(seconds=seconds), tmp_path)
+        return panel["stocks"]["sn"]
+
+    def line(row: dict) -> str:
+        panel = {"report": {}, "quotes": {}, "stocks": {"sn": row}}
+        return next(x for x in commodities.readings(panel, {}) if x.startswith("- 沪锡"))
+
+    add("shfe_stock", week(DAY, 1000, -100), 0)
+    row = read(0)
+    assert row["history_weeks"] == 1 and "stock_4w" not in row
+    assert line(row).endswith("库存历史不足 4 周")
+    # Weeks fetched later never become the current report, and earlier times do not see them.
+    twelve, three = DAY - timedelta(weeks=12), DAY - timedelta(weeks=3)
+    past = pd.concat([week(twelve, 5200, 1200), week(three, 1500, -500)])
+    add(shfe.STOCK_HISTORY, past, 10)
+    assert read(9) == row
+    row = read(10)
+    assert (row["day"], row["stock"], row["stock_change"]) == ("2025-12-19", 1000, -100)
+    assert row["vintage"] == "20251220T020000Z.parquet"
+    # Weeks 4 and 13 have no report here. The next one prints their level: 2,000 and 4,000.
+    assert row["history_weeks"] == 13
+    assert row["stock_4w"] == -1000 and row["stock_13w"] == -3000
+    assert line(row).endswith("库存近 4 周 -1,000（-50.0%），近 13 周 -3,000（-75.0%）")
+    json.dumps(row, allow_nan=False)
+    # A corrected week replaces the earlier print of the same date.
+    add("shfe_stock", week(DAY, 900, -200), 20)
+    assert read(20)["stock_4w"] == -1100 and read(10)["stock_4w"] == -1000
+    # Two missing weeks in a row are not bridged, and are told apart from a short history.
+    add("shfe_stock", week(DAY + timedelta(weeks=2), 800, 0), 14 * 86400)
+    row = read(14 * 86400)
+    assert "stock_4w" not in row and row["history_weeks"] == 15
+    assert "缺 4 周前的周报" in line(row) and "缺 13 周前的周报" in line(row)
+    # A damaged file costs its own week only.
+    newest = max((root / "shfe_stock/sn").glob("*.parquet"))
+    newest.write_bytes(b"broken")
+    assert read(14 * 86400)["stock"] == 900
+    with pytest.raises(FileNotFoundError):
+        weekly = pit.Release("W", 0)
+        pit.released_history(("shfe_stock",), "zn", weekly, NOW, root=tmp_path)
+
+
+def test_backfill_asks_only_for_missing_weeks_and_keeps_weekly_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "macro"
+    for n, frame in enumerate((week(DAY - timedelta(weeks=1), 95, 0), week(DAY, 90, -5))):
+        when = NOW + timedelta(seconds=n)
+        macro.store(root, "shfe_stock", "sn", "sample", frame, when)
+    kept = {p: p.read_bytes() for p in (root / "shfe_stock").rglob("*.parquet")}
+    short = DAY - timedelta(weeks=3, days=2)  # a holiday week that ends on Wednesday
+    pages = {
+        DAY - timedelta(weeks=2): page(DAY - timedelta(weeks=2), 95),
+        short: page(short, 80, 7),
+        DAY - timedelta(weeks=5): page(DAY - timedelta(weeks=5), 73),
+    }
+    asked: list[date] = []
+    pauses: list[float] = []
+
+    def get(url: str) -> requests.Response:
+        day = datetime.strptime(url.split("weeklystock_")[1][:8], "%Y%m%d").date()
+        asked.append(day)
+        if day not in pages:
+            raise missing()
+        r = requests.Response()
+        r._content = pages[day]
+        return r
+
+    monkeypatch.setattr(shfe, "datetime", Clock)
+    monkeypatch.setattr(shfe, "http_get", get)
+    monkeypatch.setattr(shfe.time, "sleep", pauses.append)
+    (result,) = shfe.backfill(root, ("sn",), 12)
+    assert DAY not in asked and DAY - timedelta(weeks=1) not in asked
+    assert pauses == [shfe.PAUSE] * len(asked)
+    # Week 4 has no page. Weeks 6 and 7 have none either, so nothing older is requested.
+    assert result["added"] == 3 and result["rows"] == 3 and not result["failed"]
+    assert result["no_report"] == [
+        (DAY - timedelta(weeks=n)).isoformat() for n in (4, 6, 7)
+    ]
+    assert min(asked) == DAY - timedelta(weeks=7, days=4)
+    assert all(p.read_bytes() == b for p, b in kept.items())
+    assert len(list((root / "shfe_stock").rglob("*.parquet"))) == len(kept)
+    row = commodities.weekly(NOW + timedelta(seconds=1), tmp_path)["stocks"]["sn"]
+    assert (row["stock"], row["stock_4w"]) == (90, 17) and "stock_13w" not in row
+
+    # A second run adds to the same series. A refused request ends the run and keeps the rest.
+    pages[DAY - timedelta(weeks=4)] = page(DAY - timedelta(weeks=4), 73)
+    asked.clear()
+    monkeypatch.setattr(Clock, "at", NOW + timedelta(minutes=1))
+
+    def refuse(url: str) -> requests.Response:
+        if "20251107" in url:
+            raise requests.HTTPError("403")
+        return get(url)
+
+    monkeypatch.setattr(shfe, "http_get", refuse)
+    results = shfe.backfill(root, ("sn", "zn"), 12)
+    assert len(results) == 1 and results[0]["added"] == 1 and results[0]["rows"] == 4
+    assert results[0]["failed"] == {"2025-11-07": "403"}
+    assert asked == [DAY - timedelta(weeks=4)]
 
 
 def test_pink_sheet_keeps_missing_months_and_publication_lag(

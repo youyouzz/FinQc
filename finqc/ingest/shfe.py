@@ -1,9 +1,20 @@
-"""SHFE weekly bulletins for the opt-in long-term job. Stored as macro vintages."""
+"""SHFE weekly bulletins for the opt-in long-term job. Stored as macro vintages.
+
+    python -m finqc.ingest.shfe --weeks 13 [--series zn ni] [--root data/macro]
+
+adds past weeks of the warehouse reports, one page per product and week (see `backfill`).
+"""
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
-from datetime import date, datetime, timedelta
+import sys
+import time
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -11,7 +22,14 @@ import pandas as pd
 import requests
 from lxml import html
 
-from finqc.ingest.macro_common import Fetched, Source, http_get
+from finqc.ingest.macro_common import (
+    Fetched,
+    MacroError,
+    Source,
+    http_get,
+    read_vintage,
+    vintages,
+)
 
 BASE = "https://www.shfe.com.cn/data/tradedata/future"
 #: Stored columns follow this order, so a new product goes at the end.
@@ -48,6 +66,10 @@ FIELDS = (
 ACTIVE_LEG = 0.10
 QUOTE_COLUMNS = tuple(f"{code}_{key}" for code in PRODUCTS for key in FIELDS)
 STOCK_COLUMNS = ("stock", "warrants", "stock_change", "warrants_change")
+#: Backfilled weeks. A vintage of `shfe_stock` is one report and its last vintage is the current
+#: week, so past weeks fetched later go to a series of their own, with all of them in one vintage.
+STOCK_HISTORY = "shfe_stock_history"
+PAUSE = 5.0  # seconds before each request of a backfill
 
 
 def url(series: str, day: date) -> str:
@@ -176,14 +198,19 @@ def parse_stock(content: bytes, day: date) -> pd.DataFrame:
     )
 
 
-def fetch(series: str) -> Fetched:
-    """Start on the last completed Friday. A short holiday week may end earlier."""
+def _friday() -> date:
+    """The last completed Friday. Friday's reports are out by 18:00 in Shanghai."""
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     closed = now.date() - timedelta(days=int(now.hour < 18))
-    friday = closed - timedelta(days=(closed.weekday() - 4) % 7)
+    return closed - timedelta(days=(closed.weekday() - 4) % 7)
+
+
+def _week(series: str, friday: date, pause: float = 0) -> Fetched | None:
+    """The report of the week that ends on `friday`. A short holiday week may end earlier."""
     for offset in range(5):
         day = friday - timedelta(days=offset)
         path = url(series, day)
+        time.sleep(pause)
         try:
             response = http_get(path)
         except requests.HTTPError as exc:
@@ -193,10 +220,102 @@ def fetch(series: str) -> Fetched:
         if series == "weekly":
             return path, parse_quotes(response.json(), day)
         return path, parse_stock(response.content, day)
-    raise ValueError("no SHFE report for the completed week")
+    return None
+
+
+def fetch(series: str) -> Fetched:
+    found = _week(series, _friday())
+    if found is None:
+        raise ValueError("no SHFE report for the completed week")
+    return found
+
+
+def backfill(
+    root: Path, codes: Sequence[str], weeks: int, pause: float = PAUSE
+) -> list[dict[str, Any]]:
+    """Fetch the warehouse reports missing from the `weeks` weeks before the last completed one.
+
+    Weeks already stored are not requested again. A refused or failed request ends the run; the
+    weeks read so far are kept. Two weeks in a row without a usable page end the product: the
+    site goes no further back, or answers with something else. The rows carry today's fetch
+    time, so no earlier decision time ever sees them."""
+    from finqc.ingest import macro, macro_batch  # `macro` registers this module
+
+    latest = _friday()
+    results: list[dict[str, Any]] = []
+    for code in codes:
+        result: dict[str, Any] = {"series": code, "added": 0, "no_report": [], "failed": {}}
+        results.append(result)
+        stop = False
+        with macro_batch.series_lock(root, STOCK_HISTORY, code):
+            stored = vintages(root / STOCK_HISTORY / code)
+            old = [read_vintage(stored[-1])] if stored else []
+            weekly = [read_vintage(p) for p in vintages(root / "shfe_stock" / code)]
+            have = {d.isocalendar()[:2] for f in old + weekly for d in f["date"]}
+            new: list[Fetched] = []
+            misses = 0
+            for n in range(1, weeks + 1):
+                friday = latest - timedelta(weeks=n)
+                if friday.isocalendar()[:2] in have:
+                    misses = 0
+                    continue
+                found = None
+                try:
+                    found = _week(code, friday, pause)
+                    if found is None:
+                        result["no_report"].append(friday.isoformat())
+                except (requests.RequestException, MacroError) as error:
+                    result["failed"][friday.isoformat()] = str(error)
+                    stop = True
+                    break
+                except Exception as error:  # noqa: BLE001 -- the other weeks are still wanted
+                    result["failed"][friday.isoformat()] = str(error)
+                if found is None:
+                    misses += 1
+                    if misses == 2:
+                        break
+                    continue
+                misses = 0
+                new.append(found)
+            if new:
+                frame = pd.concat([*old, *(f for _, f in new)]).sort_values("date")
+                record = macro.store(
+                    root,
+                    STOCK_HISTORY,
+                    code,
+                    new[0][0],
+                    frame.reset_index(drop=True),
+                    datetime.now(UTC),
+                    columns=STOCK_COLUMNS,
+                )
+                result |= record | {"added": len(new)}
+        if stop:
+            break
+    return results
 
 
 SOURCES = {
     "shfe": Source(QUOTE_COLUMNS, ("weekly",), fetch),
     "shfe_stock": Source(STOCK_COLUMNS, tuple(STOCKS), fetch),
 }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Add past weeks of the SHFE warehouse reports to the stored ones."
+    )
+    parser.add_argument("--weeks", type=int, required=True, help="weeks before the current one")
+    parser.add_argument("--series", nargs="+", choices=tuple(STOCKS), default=tuple(STOCKS))
+    parser.add_argument("--root", type=Path, default=Path("data/macro"))
+    parser.add_argument("--pause", type=float, default=PAUSE, help="seconds before a request")
+    args = parser.parse_args(argv)
+    if args.weeks < 1 or args.pause < 1:
+        parser.error("--weeks and --pause must be at least 1")
+    results = backfill(args.root, args.series, args.weeks, args.pause)
+    for result in results:
+        print(json.dumps(result, ensure_ascii=False))
+    return int(len(results) < len(args.series) or any(r["failed"] for r in results))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
