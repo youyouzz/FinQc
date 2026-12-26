@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 
-from finqc.features import pit
+from finqc.features import pit, subjects
 from finqc.ingest.china import FEEDS, select, storage
 from finqc.research import china_macro as cli
 from finqc.research import china_report as report
@@ -43,6 +43,10 @@ def profits():
             values[key + "_yoy"] = 0
     values["profit_39_ytd_yoy"] = 100
     return values
+
+
+def test_industry_topic_has_a_chinese_name():
+    assert subjects.catalog()["topic:cn_industry"]["name"] == "中国工业企业"
 
 
 def test_industry_chapter_uses_published_yoy_and_excludes_missing_bases():
