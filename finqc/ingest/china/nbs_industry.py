@@ -173,14 +173,15 @@ def _profit_fields():
 _OUTPUT = _output_fields()
 FEEDS: dict[str, dict[str, Any]] = {
     "nbs_output": {
-        "version": "nbs_output@1",
+        "version": "nbs_output@2",
         "freq": "M",
         "lag": 14,
         "history": 13,
         "skip_months": (1,),
         "fields": _OUTPUT,
-        "optional": {"02": tuple(k for k in _OUTPUT if "_ytd" not in k)}
-        | {f"{m:02}": tuple(_BREADTH) for m in range(3, 13)},
+        "optional": {
+            "02": tuple(k for k in _OUTPUT if "_ytd" not in k and k not in _BREADTH)
+        },
     },
     "nbs_profit": {
         "version": "nbs_profit@2",
@@ -189,15 +190,10 @@ FEEDS: dict[str, dict[str, Any]] = {
         "history": 13,
         "skip_months": (1,),
         "fields": _profit_fields(),
-        # A note in place of growth means the prior comparable profit was zero or negative.
-        "optional": {
-            f"{m:02}": tuple(f"profit_{k}_ytd_yoy" for k in DIVISIONS)
-            + (("profit_yoy",) if m == 2 else ())
-            for m in range(2, 13)
-        },
+        "optional": {"02": ("profit_yoy",)},
     },
     "nbs_capacity": {
-        "version": "nbs_capacity@1",
+        "version": "nbs_capacity@2",
         "freq": "Q",
         "lag": 14,
         "history": 5,
@@ -211,7 +207,7 @@ FEEDS: dict[str, dict[str, Any]] = {
         },
     },
     "nbs_pmi": {
-        "version": "nbs_pmi@1",
+        "version": "nbs_pmi@2",
         "freq": "M",
         "lag": 0,
         "history": 13,
@@ -232,6 +228,15 @@ def _number(value: str) -> float:
     if not re.fullmatch(r"-?\d+(?:\.\d+)?", value):
         raise ValueError(f"统计局工业数据非数值：{value[:20]}")
     return float(value)
+
+
+_BLANK = {"", "…", "...", "-"}
+
+
+def _cells(values: dict, keys, cells, *, required=False):
+    for key, raw in zip(keys, cells, strict=True):
+        if required or raw not in _BLANK:
+            values[key] = _number(raw)
 
 
 def _tables(page: str):
@@ -298,10 +303,16 @@ def _output(page: str, last: date) -> dict[str, float]:
         if m != 2:
             values[key + "_yoy"] = _number(row[1])
     for key, (label, unit) in PRODUCTS.items():
-        row = data[f"{label}({unit})"]
-        values[key + "_ytd"], values[key + "_ytd_yoy"] = map(_number, row[-2:])
+        row = data.get(f"{label}({unit})")
+        if row is None and key == "power_generation":
+            row = data.get(f"发电量({unit})")
+        if row is None:
+            if any(name.startswith(label + "(") for name in data):
+                raise ValueError(f"统计局工业产品单位变化：{label}")
+            continue
+        _cells(values, (key + "_ytd", key + "_ytd_yoy"), row[-2:])
         if m != 2:
-            values[key], values[key + "_yoy"] = map(_number, row[:2])
+            _cells(values, (key, key + "_yoy"), row[:2])
     body = _text(page)
     for key, pattern in (
         ("industries", r"(\d+)个大类行业中有(\d+)个行业增加值(?:保持)?同比增长"),
@@ -330,7 +341,10 @@ def _capacity(page: str, last: date) -> dict[str, float]:
         raise ValueError("统计局产能利用率季度、单位或列顺序变化")
     values = {}
     for key, name in CAPACITY.items():
-        values[key], values[key + "_yoy_change"] = map(_number, data[name][:2])
+        required = name == "工业" or name in SECTORS.values()
+        if name not in data and not required:
+            continue
+        _cells(values, (key, key + "_yoy_change"), data[name][:2], required=required)
     return values
 
 
@@ -343,15 +357,29 @@ def _pmi(page: str, last: date) -> dict[date, dict[str, float]]:
         for i in range(13)
     ]
     values: dict[date, dict[str, float]] = {d: {} for d in periods}
+    required = {
+        "pmi",
+        "pmi_production",
+        "pmi_new_orders",
+        "pmi_input_prices",
+        "pmi_output_prices",
+        "pmi_finished_inventory",
+    }
     for i, keys in enumerate((list(SURVEY)[:6], list(SURVEY)[6:]), 1):
         rows = _table(tables, rf"表{i}中国制造业PMI.*?\(经季节调整\)")
         header = [s for row in rows[:-13] for s in row if s]
-        if header != ["单位:%", *(SURVEY[k] for k in keys)]:
-            raise ValueError("统计局制造业调查列顺序或单位变化")
+        if not header or header[0] != "单位:%" or len(set(header)) != len(header):
+            raise ValueError("统计局制造业调查表头或单位变化")
+        columns = {SURVEY[k]: k for k in keys}
+        fields = [columns.get(label) for label in header[1:]]
+        if required.intersection(keys) - set(fields):
+            raise ValueError("统计局制造业调查缺少主要指标")
         for d, row in zip(periods, rows[-13:], strict=True):
-            if row[0] != f"{d.year}年{d.month}月" or len(row) != len(keys) + 1:
+            if row[0] != f"{d.year}年{d.month}月" or len(row) != len(fields) + 1:
                 raise ValueError("统计局制造业调查月份或列数异常")
-            for k, raw in zip(keys, row[1:], strict=True):
+            for k, raw in zip(fields, row[1:], strict=True):
+                if k is None or (k not in required and raw in _BLANK):
+                    continue
                 v = _number(raw)
                 if not 0 <= v <= 100:
                     raise ValueError("统计局制造业调查指数超出范围")
@@ -403,10 +431,8 @@ def _profit(page: str, last: date) -> dict[str, float]:
         raise ValueError("统计局工业利润表单位或列顺序变化")
     total = _named(summary[2:], 7)
     industries = _named(detail[3:], 7)
-    if total["总计"] != industries.pop("总计") or set(industries) != set(
-        DIVISIONS.values()
-    ):
-        raise ValueError("统计局工业利润表总计或行业清单不符")
+    if total["总计"] != industries["总计"]:
+        raise ValueError("统计局工业利润表总计不符")
     values = dict(
         zip(
             ("revenue_ytd", "revenue_ytd_yoy"),
@@ -414,13 +440,17 @@ def _profit(page: str, last: date) -> dict[str, float]:
             strict=True,
         )
     )
-    for code, name in {"": "总计", **SECTORS, **DIVISIONS}.items():
-        amount, growth = (industries if code in DIVISIONS else total)[name][-2:]
+    for code, name in {"": "总计", **SECTORS}.items():
         key = f"profit_{code}_ytd" if code else "profit_ytd"
-        values[key] = _number(amount)
-        if code in DIVISIONS and re.fullmatch(r"\(注\d+\)|…|-", growth):
+        _cells(values, (key, key + "_yoy"), total[name][-2:], required=True)
+    for code, name in DIVISIONS.items():
+        if name not in industries:
             continue
-        values[key + "_yoy"] = _number(growth)
+        amount, growth = industries[name][-2:]
+        key = f"profit_{code}_ytd"
+        if re.fullmatch(r"\(注\d+\)", growth):
+            growth = ""
+        _cells(values, (key, key + "_yoy"), (amount, growth))
 
     body = _text(page)
     if m != 2 and (rate := _monthly_profit(body, m)) is not None:

@@ -164,7 +164,9 @@ def test_shared_listing_and_periods():
         ("nbs_capacity", date(2026, 9, 30)),
     ):
         (row,) = FEEDS[feed]["fetch"](feed, day, day, get)
-        assert not storage.missing_fields(FEEDS[feed], row["period"], row["values"])
+        assert storage.missing_fields(FEEDS[feed], row["period"], row["values"]) == (
+            ["profit_25_ytd_yoy"] if feed == "nbs_profit" else []
+        )
         storage.validate(
             feed, FEEDS[feed], row, datetime(2026, 12, 26, tzinfo=storage.LOCAL)
         )
@@ -205,7 +207,9 @@ def test_profit_uses_published_changes_and_handles_notes():
     assert v["profit_mining_ytd"] == 70 and v["profit_utilities_ytd_yoy"] == 1.1
     feb = nbs._profit(profit(2), FEB)
     assert "profit_yoy" not in feb
-    assert not storage.missing_fields(FEEDS["nbs_profit"], "2026-02", feb)
+    assert storage.missing_fields(FEEDS["nbs_profit"], "2026-02", feb) == [
+        "profit_25_ytd_yoy"
+    ]
     assert nbs._profit(profit(12, True), date(2026, 12, 31)) == v
     assert nbs._capacity(capacity("一"), date(2026, 3, 31))["capacity"] == 70
 
@@ -221,7 +225,7 @@ def test_profit_uses_published_changes_and_handles_notes():
         (nbs._profit, profit(), OCT, "同比减少0.2天", "同比减少0.2%"),
         (nbs._profit, profit(), OCT, "为70天", "为79天"),
         (nbs._profit, profit(), OCT, "（注1）", "异常"),
-        (nbs._profit, profit(), OCT, "其他制造业", "其他行业"),
+        (nbs._profit, profit(), OCT, ">制造业<", ">其他行业<"),
         (nbs._pmi, survey(), NOV, "出厂价格", "存货价格"),
         (nbs._pmi, survey(), NOV, "2026年1月", "2026年2月"),
     ],
@@ -319,7 +323,9 @@ def test_monthly_profit_takes_only_the_current_signed_rate(phrase, expected):
     assert v.get("profit_yoy") == expected
     assert v["profit_ytd_yoy"] == 5.3 and v["profit_39_ytd"] == 10
     assert storage.missing_fields(FEEDS["nbs_profit"], "2026-10", v) == (
-        ["profit_yoy"] if expected is None else []
+        ["profit_25_ytd_yoy", "profit_yoy"]
+        if expected is None
+        else ["profit_25_ytd_yoy"]
     )
 
 
@@ -349,3 +355,72 @@ def test_annual_profit_comparisons_and_unknown_change():
         and "profit_margin_yoy_change" not in partial
     )
     assert len(partial) == len(v) - 2
+
+
+def test_missing_rows_and_cells_keep_independent_readings():
+    page = (
+        output()
+        .replace("焦炭", "新产品")
+        .replace("规模以上工业发电量", "发电量")
+        .replace(">24<", ">…<")
+    )
+    v = nbs._output(page, NOV)
+    assert v["power_generation"] == 30 and v["primary_aluminium_yoy"] == -2
+    assert storage.missing_fields(FEEDS["nbs_output"], "2026-11", v) == [
+        "coke",
+        "coke_yoy",
+        "coke_ytd",
+        "coke_ytd_yoy",
+        "primary_aluminium",
+    ]
+    v = nbs._capacity(capacity().replace("医药制造业", "新行业"), date(2026, 9, 30))
+    assert v["capacity"] == 70 and "capacity_27" not in v and len(v) == 36
+    v = nbs._profit(profit().replace("其他采矿业", "新行业"), OCT)
+    assert v["profit_mining_ytd"] == 70
+    assert storage.missing_fields(FEEDS["nbs_profit"], "2026-10", v) == [
+        "profit_12_ytd",
+        "profit_12_ytd_yoy",
+        "profit_25_ytd_yoy",
+    ]
+
+
+def test_survey_uses_labels_and_requires_only_six_series():
+    page = survey().replace("从业人员", "其他项目")
+    v = nbs._pmi(page, NOV)[NOV]
+    assert len(v) == 13 and "pmi_employment" not in v
+    assert v["pmi_finished_inventory"] == 48 and v["pmi_delivery"] == 47
+    page = (
+        survey()
+        .replace("<td><span>从业人员</span></td>", "")
+        .replace(
+            "<td><span>46</span></td><td><span>47</span></td></tr>",
+            "<td><span>47</span></td></tr>",
+        )
+    )
+    assert nbs._pmi(page, NOV)[NOV] == v
+    blank = survey().replace(">47<", ">…<")
+    with pytest.raises(ValueError):
+        nbs._pmi(blank, NOV)  # The ex-factory price is required in the second table.
+    with pytest.raises(ValueError):
+        nbs._pmi(survey().replace("原材料库存", "生产"), NOV)
+
+
+def test_full_row_names_ignore_main_bulletin_key_changes(monkeypatch):
+    def unexpected(*args):
+        pytest.fail("The main bulletin table cannot identify the industry rows")
+
+    monkeypatch.setattr(nbs.nbs, "table_rows", unexpected)
+    partial = table(
+        "2026年11月份规模以上工业生产主要数据",
+        [
+            ["指标", "11月", "1-11月"],
+            ["绝对量", "同比增长(%)"] * 2,
+            ["规模以上工业增加值", "…", 1, "…", 2],
+            ["其中：高技术制造业", "…", 3, "…", 4],
+            ["汽车制造业", "…", 5, "…", 6],
+            ["计算机、通信和其他电子设备制造业", "…", 7, "…", 8],
+            ["通信和其他电子设备制造业", "…", 9, "…", 10],
+        ],
+    )
+    assert nbs._output(partial, NOV)["electronics_yoy"] == 7
+    assert nbs._profit(profit(), OCT)["profit_39_ytd_yoy"] == 50
