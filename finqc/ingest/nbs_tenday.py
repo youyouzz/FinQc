@@ -82,6 +82,30 @@ def url(page_day: float, page_id: float) -> str:
     return f"{URL}{int(page_day) // 100}/t{int(page_day)}_{int(page_id)}.html"
 
 
+def _time(value: float, form: str, digits: int) -> pd.Timestamp | None:
+    """A time stored as digits, None when the cell does not hold one."""
+    text = f"{value:.0f}"
+    stamp = pd.to_datetime(text, format=form, errors="coerce")
+    return None if pd.isna(stamp) or len(text) != digits else stamp
+
+
+def released(row: pd.Series) -> pd.Timestamp | None:
+    """The release time printed on the page of a stored row, in Shanghai time."""
+    return _time(row["published"], "%Y%m%d%H%M", 12)
+
+
+def fault(row: pd.Series) -> str | None:
+    """Which part of a row's page is unusable. A price without its page cannot be cited."""
+    bad = {
+        "发布时间": released(row) is None,
+        "原页日期": _time(row["page_day"], "%Y%m%d", 8) is None,
+        "原页编号": not row["page_id"] > 0,
+        "署名": row["signed"] not in SIGNERS,
+    }
+    names = [name for name, wrong in bad.items() if wrong]
+    return "原页信息不可用：" + "、".join(names) if names else None
+
+
 def _plain(text: str) -> str:
     """One form for full-width and half-width characters, without footnote marks such as 注2.
 
@@ -183,4 +207,4 @@ def fetch(series: str) -> Fetched:
     return rows[-1]["address"], frame
 
 
-SOURCES = {"nbs_tenday": Source(COLUMNS, ("prices",), fetch)}
+SOURCES = {"nbs_tenday": Source(COLUMNS, ("prices",), fetch, fault)}

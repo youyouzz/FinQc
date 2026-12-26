@@ -518,6 +518,10 @@ def store(
     required = REQUIRED.get(source, columns)
     if empty := [c for c in required if frame[c].isna().all()]:
         raise MacroError(f"no values in {', '.join(empty)}")
+    if fault := SOURCES[source].fault if source in SOURCES else None:
+        for _, row in frame.iterrows():
+            if why := fault(row):
+                raise MacroError(f"{row['date']}: {why}")
     losses = {c: reason for c in columns if (reason := _loss(old, frame, c))}
     if refused := [losses[c] for c in required if c in losses]:
         raise MacroError("; ".join(refused))

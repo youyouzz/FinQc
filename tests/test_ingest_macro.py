@@ -255,9 +255,10 @@ def test_required_columns_belong_to_registered_sources() -> None:
 def test_a_new_specification_empties_one_product_and_keeps_the_rest(tmp_path: Path) -> None:
     source = "nbs_tenday"
     columns = macro.SOURCES[source].columns
-    frame = _days("2026-12-01", 3, **dict.fromkeys(columns, 1.0))
+    printed = {"published": 202612040930.0, "page_day": 20261203.0, "page_id": 7.0, "signed": 1.0}
+    frame = _days("2026-12-01", 3, **dict.fromkeys(columns, 1.0) | printed)
     _keep(tmp_path, source, frame, 1, *columns)
-    rolled = _days("2026-12-02", 3, **dict.fromkeys(columns, 2.0))
+    rolled = _days("2026-12-02", 3, **dict.fromkeys(columns, 2.0) | printed)
     rolled.loc[1:, ["rebar", "rebar_change", "rebar_pct"]] = float("nan")
     record = _keep(tmp_path, source, rolled, 2, *columns)
     assert record["written"] and record["lost"] == ["rebar", "rebar_change", "rebar_pct"]

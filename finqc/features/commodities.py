@@ -19,6 +19,16 @@ VERSION = "shfe_weekly@3"
 #: Quotes are shown in this order. Stored columns keep the order of `shfe.PRODUCTS`.
 ORDER = ("al", "ao", "cu", "zn", "ni", "sn", "rb", "hc", "au", "ag")
 SPANS = (4, 13)  # weeks
+#: The tables of the panel, and what the fields `coverage` asks of each are called in print.
+TABLES = {"shfe": "周行情", "shfe_stock": "库存表", "nbs_tenday": "旬价", "worldbank": "月均价"}
+_QUOTE = dict.fromkeys(shfe.FIELDS, "跨月价差") | {
+    "contract": "合约", "close": "收盘价", "change": "周涨跌", "settlement": "结算价",
+}
+_STOCK = {
+    "stock": "库存", "warrants": "仓单", "stock_change": "库存周增减", "warrants_change": "仓单周增减",
+}
+_SPOT = {"value": "价格", "change": "涨跌额", "pct": "涨跌幅"}
+_MONTH = {"value": "月均价", "mom": "环比", "yoy": "同比"}
 
 
 def _report(source: str, series: str, when: datetime, root: Path) -> tuple[dict, dict]:
@@ -118,33 +128,50 @@ def coverage(panel: dict, macro_rows: dict) -> dict:
     gaps: dict[str, str] = {}
 
     def check(
-        feed: str, key: str, meta: dict, row: dict, fields: tuple[str, ...]
+        feed: str, key: str, meta: dict, row: dict, fields: dict[str, str]
     ) -> None:
         group = counts.setdefault(feed, {"ready": 0, "total": 0})
         group["total"] += 1
         missing = [k for k in fields if row.get(k) is None]
-        if not meta.get("day"):
-            gaps[key] = "缺失"
+        if not meta.get("day") or len(missing) == len(fields):
+            gaps[key] = "缺失" + (f"（{meta['gap']}）" if "gap" in meta else "")
         elif meta.get("stale"):
             gaps[key] = f"过期 {meta['day']}"
         elif missing:
-            gaps[key] = "缺少 " + ", ".join(missing)
+            gaps[key] = "缺" + "、".join(dict.fromkeys(fields[k] for k in missing))
         else:
             group["ready"] += 1
 
     for code in shfe.PRODUCTS:
-        check("shfe", code, panel["report"], panel["quotes"].get(code, {}), shfe.FIELDS)
+        check("shfe", code, panel["report"], panel["quotes"].get(code, {}), _QUOTE)
     for code in shfe.STOCKS:
         row = panel["stocks"].get(code, {})
-        check("shfe_stock", f"stock/{code}", row, row, shfe.STOCK_COLUMNS)
+        check("shfe_stock", f"stock/{code}", row, row, _STOCK)
     spot = panel["tenday"]
     for key in nbs_tenday.PRODUCTS:
         row = spot["prices"].get(key, {})
-        check("nbs_tenday", f"nbs_tenday/{key}", spot["report"], row, ("value", "change", "pct"))
+        check("nbs_tenday", f"nbs_tenday/{key}", spot["report"], row, _SPOT)
     for spec in monitor.PINK_SHEET:
         row = macro_rows.get(spec.key, {})
-        check("worldbank", spec.key, row, row, ("value", "mom", "yoy"))
+        check("worldbank", spec.key, row, row, _MONTH)
     return {"counts": counts, "gaps": gaps}
+
+
+def gap_text(gaps: dict[str, str]) -> str:
+    """The gaps of `coverage` in words, products with the same one together."""
+    names = {code: ("shfe", name) for code, (name, _) in shfe.PRODUCTS.items()}
+    names |= {f"stock/{code}": ("shfe_stock", name) for code, (name, *_) in shfe.STOCKS.items()}
+    names |= {
+        f"nbs_tenday/{key}": ("nbs_tenday", name) for key, (name, _) in nbs_tenday.PRODUCTS.items()
+    }
+    names |= {spec.key: ("worldbank", spec.label) for spec in monitor.PINK_SHEET}
+    groups: dict[tuple[str, str], list[str]] = {}
+    for key, why in gaps.items():
+        table, name = names[key]
+        groups.setdefault((table, why), []).append(name)
+    return "；".join(
+        f"{TABLES[table]}的{'、'.join(products)}{why}" for (table, why), products in groups.items()
+    )
 
 
 def _show(value: float | None, fmt: str = ",.2f") -> str:
@@ -230,5 +257,5 @@ if __name__ == "__main__":
     macro_rows = monitor.macro_panel(monitor.PINK_SHEET, now, args.root)
     gaps = coverage(panel, macro_rows)["gaps"]
     print("\n".join(readings(panel, macro_rows)))
-    print("缺口：" + ("；".join(f"{k} {v}" for k, v in gaps.items()) or "无"))
+    print("缺口：" + (gap_text(gaps) or "无"))
     raise SystemExit(int(bool(gaps)))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
@@ -352,20 +353,100 @@ def test_commodity_panel_and_weekly_table_show_spot_beside_futures(site, tmp_pat
     json.dumps(panel, allow_nan=False)
     result = commodities.coverage(panel, {})
     assert result["counts"]["nbs_tenday"] == {"ready": 5, "total": 6}
-    assert result["gaps"]["nbs_tenday/coking_coal"] == "缺少 value, change, pct"
+    assert result["gaps"]["nbs_tenday/coking_coal"] == "缺失"
+    # One list, in the command's output, by name. The weekly points at the rows themselves.
+    words = commodities.gap_text(result["gaps"])
+    assert "；旬价的焦煤缺失；" in words and "周行情的沪铝、氧化铝、" in words
+    assert not re.search("[a-z]", words)
     text = "\n".join(commodities.readings(panel, {}))
     assert "只比较方向，不相减" in text and "螺纹钢（Φ20mm，HRB400E）3,000.5" in text
 
     rows = {spec.key: {} for spec in monitor.PINK_SHEET}
     snapshot = {"commodities": panel, "commodity_coverage": result, "macro": rows}
     table = "\n".join(long_term.commodity_tables(snapshot, {}))
-    assert "旬价 5/6" in table and "规格、地点和采价时点与期货不同" in table
+    assert "旬价 5/6" in table and words not in table and "缺的见各表标" in table
+    assert "规格、地点和采价时点与期货不同" in table
     history = "2026-11 下旬 1,000.0、2026-12 上旬 1,000.0"
     assert f"|山西优混|5500大卡|1,000.0|+20.0|+2.0%|{history}|" in table
     assert "|焦煤|主焦煤|—|—|—|" in table and "与上期报告为同一旬" not in table
     assert "与上期报告为同一旬" in "\n".join(long_term.commodity_tables(snapshot, snapshot))
     empty = {**snapshot, "commodities": commodities.weekly(fetched, tmp_path / "none")}
     assert "统计局旬价缺失。" in long_term.commodity_tables(empty, {})
+
+
+BAD = [("published", None), ("page_day", None), ("page_id", None), ("signed", None),
+       ("signed", 9.0), ("published", 202613240930.0), ("page_day", 2026122.0)]
+NAMES = {"published": "发布时间", "page_day": "原页日期", "page_id": "原页编号", "signed": "署名"}
+
+
+def two_periods(site) -> pd.DataFrame:
+    frame = nbs_tenday.fetch("prices")[1]
+    return frame.tail(2).reset_index(drop=True)
+
+
+@pytest.mark.parametrize("line", [0, 1])
+@pytest.mark.parametrize(("column", "value"), BAD)
+def test_a_row_without_its_page_is_not_stored(site, tmp_path, column, value, line) -> None:
+    frame = two_periods(site)
+    frame.loc[line, column] = value
+    fetched = datetime(2026, 12, 26, 4, tzinfo=UTC)
+    with pytest.raises(MacroError, match=f"{frame['date'][line]}: 原页信息不可用：{NAMES[column]}$"):
+        macro.store(tmp_path, "nbs_tenday", "prices", "sample", frame, fetched)
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize(("column", "value"), BAD)
+def test_a_stored_bad_page_costs_the_ten_day_prices_only(site, tmp_path, column, value) -> None:
+    fetched = datetime(2026, 12, 26, 4, tzinfo=UTC)
+    folder = tmp_path / "macro/nbs_tenday/prices"
+    folder.mkdir(parents=True)
+    rows = {spec.key: {} for spec in monitor.PINK_SHEET}
+
+    def read(line: int) -> tuple[dict, str, str]:
+        frame = two_periods(site)
+        frame.loc[line, column] = value
+        # Not `macro.store`, which refuses it.
+        macro_common.write_vintage(folder / "20261225T000000Z.parquet", frame)
+        panel = commodities.weekly(fetched, tmp_path)
+        json.dumps(panel, allow_nan=False)
+        cover = commodities.coverage(panel, {})
+        snapshot = {"commodities": panel, "commodity_coverage": cover, "macro": rows}
+        text = "\n".join([*commodities.readings(panel, {}), commodities.gap_text(cover["gaps"])])
+        return panel["tenday"], text, "\n".join(long_term.commodity_tables(snapshot, snapshot))
+
+    spot, text, table = read(1)
+    why = f"2026-12 中旬，原页信息不可用：{NAMES[column]}"
+    assert spot == {"report": {"gap": why}, "prices": {}}
+    # The reason is told, and the period before does not take the place of the latest.
+    assert f"统计局旬价缺失（{why}）" in text and f"统计局旬价缺失（{why}）。" in table
+    assert "旬价 0/6" in table and "-12 上旬" not in text + table
+    (folder / "20261225T000000Z.parquet").unlink()
+    spot, text, table = read(0)
+    assert spot["report"]["period"] == "2026-12 中旬" and "-12 上旬" not in text + table
+    assert "旬价 6/6" in table
+
+
+@pytest.mark.parametrize(
+    ("lost", "line", "cells", "gap"),
+    [
+        (["change"], "比上期 涨跌额缺（+0.4%）", "1,800.0|—|+0.4%", "缺涨跌额"),
+        (["pct"], "比上期 +8.0（涨跌幅缺）", "1,800.0|+8.0|—", "缺涨跌幅"),
+        (["change", "pct"], "比上期 涨跌额缺（涨跌幅缺）", "1,800.0|—|—", "缺涨跌额、涨跌幅"),
+    ],
+)
+def test_a_price_stands_without_its_comparison(site, tmp_path, lost, line, cells, gap) -> None:
+    frame = two_periods(site)
+    frame.loc[1, [f"coke_{x}" for x in lost]] = None
+    fetched = datetime(2026, 12, 26, 4, tzinfo=UTC)
+    macro.store(tmp_path / "macro", "nbs_tenday", "prices", "sample", frame, fetched)
+    panel = commodities.weekly(fetched, tmp_path)
+    cover = commodities.coverage(panel, {})
+    assert cover["gaps"]["nbs_tenday/coke"] == gap
+    assert cover["counts"]["nbs_tenday"] == {"ready": 5, "total": 6}
+    text = "\n".join(commodities.readings(panel, {}))
+    assert f"焦炭（准一级冶金焦）1,800.0 元/吨，{line}；此前" in text and "焦煤（主焦煤）2,100.0" in text
+    snapshot = {"commodities": panel, "macro": {spec.key: {} for spec in monitor.PINK_SHEET}}
+    assert f"|焦炭|准一级冶金焦|{cells}|" in "\n".join(long_term.commodity_tables(snapshot, {}))
 
 
 def test_weekly_refresh_asks_for_the_ten_day_prices_and_they_raise_no_reminder() -> None:

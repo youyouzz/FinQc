@@ -48,6 +48,8 @@ class Source:
     columns: tuple[str, ...]
     series: tuple[str, ...]
     fetch: Callable[[str], Fetched]
+    #: What is wrong with a row, for a source whose rows carry more than readings.
+    fault: Callable[[pd.Series], str | None] | None = None
 
 
 # ---------------------------------------------------------------------------------------------

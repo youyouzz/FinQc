@@ -122,7 +122,7 @@ def test_coverage_marks_missing_partial_and_stale_separately() -> None:
     assert result["counts"]["shfe_stock"] == {"total": 7, "ready": 1}
     assert result["counts"]["nbs_tenday"] == {"total": 6, "ready": 0}
     assert result["counts"]["worldbank"] == {"total": 15, "ready": 0}
-    assert "settlement" in result["gaps"]["al"]
+    assert result["gaps"]["al"] == "缺结算价、跨月价差"
     assert "过期" in result["gaps"]["stock/ao"]
     assert result["gaps"]["worldbank/cmo/copper"] == "缺失"
     assert result["gaps"]["nbs_tenday/coke"] == "缺失"

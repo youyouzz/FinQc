@@ -370,7 +370,7 @@ def test_incomplete_history_leaves_a_change_out(tmp_path: Path) -> None:
     row = read(5)
     assert row["stock"] == 100 and row["stock_4w"] == 40 and "stock_change" not in row
     panel = commodities.weekly(NOW + timedelta(seconds=5), tmp_path)
-    assert commodities.coverage(panel, {})["gaps"]["stock/sn"] == "缺少 stock_change"
+    assert commodities.coverage(panel, {})["gaps"]["stock/sn"] == "缺库存周增减"
     assert any("库存 100，周 —" in x for x in commodities.readings(panel, {}))
     write(6, week(DAY, 100, 0).assign(stock=float("nan")))
     assert "stock" not in read(6) and "history_weeks" not in read(6)

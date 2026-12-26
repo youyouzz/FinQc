@@ -326,20 +326,13 @@ def commodity_tables(s: dict, old: dict) -> list[str]:
         "|---|---|---:|---:|---:|---:|---|",
     ]
     if quality := s.get("commodity_coverage"):
-        names = {
-            "shfe": "周行情",
-            "shfe_stock": "库存表",
-            "nbs_tenday": "旬价",
-            "worldbank": "月均价",
-        }
         summary = "、".join(
-            f"{names[k]} {v['ready']}/{v['total']}"
+            f"{commodities.TABLES[k]} {v['ready']}/{v['total']}"
             for k, v in quality["counts"].items()
         )
-        gaps = "、".join(f"{k} {v}" for k, v in quality["gaps"].items())
         lines[2:2] = [
             f"有效且字段完整的品种数为{summary}。"
-            + (f"需核查 {gaps}。" if gaps else ""),
+            + ("缺的见各表标“—”“缺失”或“过期”的行。" if quality["gaps"] else ""),
             "",
         ]
     if meta and meta.get("day") == previous_panel.get("report", {}).get("day"):
@@ -371,7 +364,7 @@ def commodity_tables(s: dict, old: dict) -> list[str]:
             f"{number(row.get('warrants_change'), '+,.0f')}|{commodities.spans(row)}|"
         )
     spot = panel["tenday"]
-    if meta := spot["report"]:
+    if "day" in (meta := spot["report"]):
         late = "，过期" if meta["stale"] else ""
         before = previous_panel.get("tenday", {}).get("report", {}).get("day")
         same = "与上期报告为同一旬。" if before == meta["day"] else ""
@@ -393,7 +386,7 @@ def commodity_tables(s: dict, old: dict) -> list[str]:
                 f"{number(row.get('change'), '+,.1f')}|{pct}|{tenday_prices.earlier(row) or '—'}|"
             )
     else:
-        lines += ["", "统计局旬价缺失。"]
+        lines += ["", tenday_prices.missing(meta) + "。"]
     lines += [
         "",
         (
