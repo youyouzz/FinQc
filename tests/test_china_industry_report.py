@@ -83,10 +83,10 @@ def test_industry_chapter_uses_published_yoy_and_excludes_missing_bases():
     assert "采矿业|73.0|17.4%|+5%" in md and "公用事业|35.0|8.3%|-2%" in md
     assert "电子|10.0|2.4%|+100%|+1.25|" in md
     assert "原材料制造（不含燃料加工）|60.0|14.3%|—|+0.00|" in md
-    assert "石油、煤炭及其他燃料加工业|10.0|—|上年同期亏损，不计同比|—|" in md
+    assert "石油、煤炭及其他燃料加工业|10.0|—|未列可比同比|—|" in md
     assert "2025-10 未取得可确认的当月利润同比" in md
     assert "其他制造（含修理、废弃资源）|30.0" in md
-    assert "缺基数的行业（石油、煤炭及其他燃料加工业）及舍入差|+2.0|" in md
+    assert "|未列拉动的组（石油、煤炭及其他燃料加工业）及舍入差|+2.0|" in md
     assert "粗钢（万吨）|32|0%|320|+1.9%" in md and "23/41" in md and "350/620" in md
     assert "未季调" in md and "工业|70%|-2.5" in md
     assert (
@@ -125,6 +125,31 @@ def test_unusable_base_and_missing_amount_stay_blank():
     text = "\n".join(report._profit_distribution(v))
     assert "电子|10.0|2.4%|-100%|—|" in text and "及舍入差|" not in text
     assert "其他制造（含修理、废弃资源）|—|—|—|—|" in text
+
+
+def test_the_rest_of_the_profit_table_names_whole_groups():
+    v = profits()
+    for code in ("12", "31", "39"):
+        v.pop(f"profit_{code}_ytd_yoy", None)
+    v["profit_12_ytd"] = 0.5
+    *_, method, unrated = report._profit_distribution(v)
+    text = "\n".join(report._profit_distribution(v))
+    # One steel division without a rate blanks its whole group, so the group is named.
+    assert "|原材料制造（不含燃料加工）|60.0|14.3%|—|—|" in text.replace("　", "")
+    assert "|电子|10.0|2.4%|未列可比同比|—|" in text.replace("　", "")
+    last = next(line for line in text.splitlines() if "舍入差|" in line)
+    assert last.startswith(
+        "|未列拉动的组（原材料制造（不含燃料加工）；石油、煤炭及其他燃料加工业；电子）及舍入差|"
+    )
+    assert "全部行业" in method and "上年同期亏损" not in text
+    # Mining has its own published growth: a mining division without one is not in the rest.
+    assert "其他采矿业" not in text and "黑色金属冶炼和压延加工业；" in unrated
+
+
+def test_the_rest_of_a_complete_profit_table_is_rounding_only():
+    v = profits() | {"profit_25_ytd_yoy": 0}
+    text = "\n".join(report._profit_distribution(v))
+    assert "\n|舍入差|" in text and "未列" not in text.split("\n分组")[0]
 
 
 def test_industry_cli_preview_and_history(tmp_path):

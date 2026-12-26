@@ -696,7 +696,7 @@ def _profit_distribution(v):
     }
     yield "\n|行业|累计利润（亿元）|占全部工业|公布同比|估算拉动（百分点）|"
     yield "|---|---:|---:|---:|---:|"
-    amounts, contributions = [], []
+    amounts, contributions, blank = [], [], []
     for name, codes in groups.items():
         keys = [f"profit_{code}_ytd" for code in codes]
         if not all(_number(v.get(k)) for k in keys):
@@ -704,9 +704,15 @@ def _profit_distribution(v):
             continue
         amount = sum(v[k] for k in keys)
         prior = [base(k) for k in keys]
-        growth = (
-            _reading(v, keys[0] + "_yoy", "%", signed=True) if len(keys) == 1 else "—"
-        )
+        growth = "—"
+        if len(keys) == 1:
+            # The table prints a note instead of a rate. Why is not stored, so it is not said.
+            rated = _number(v.get(keys[0] + "_yoy"))
+            growth = (
+                _reading(v, keys[0] + "_yoy", "%", signed=True)
+                if rated
+                else "未列可比同比"
+            )
         pull = "—"
         if codes != ("manufacturing",):
             amounts.append(amount)
@@ -715,35 +721,43 @@ def _profit_distribution(v):
             pull = f"{contribution:+.2f}"
             if codes != ("manufacturing",):
                 contributions.append(contribution)
+        elif denominator and codes != ("manufacturing",):
+            blank.append(name.strip())
+        share = f"{100 * amount / total:.1f}%"
         if codes == ("25",) and prior == [None]:
-            # The table prints a note instead of a rate, always for a loss a year before.
-            noted = not _number(v.get(keys[0] + "_yoy"))
-            why = "上年同期亏损，不计同比" if noted else "—"
-            yield f"|{name}|{amount:,.1f}|—|{why}|—|"
-        else:
-            yield f"|{name}|{amount:,.1f}|{100 * amount / total:.1f}%|{growth}|{pull}|"
-    missing = [
-        name
-        for code, name in nbs_industry.DIVISIONS.items()
-        if _number(v.get(f"profit_{code}_ytd")) and base(f"profit_{code}_ytd") is None
-    ]
-    if len(amounts) == len(groups) - 1:
+            share = "—"
+        yield f"|{name}|{amount:,.1f}|{share}|{growth}|{pull}|"
+    last = len(amounts) == len(groups) - 1
+    if last:
         error = round(total - sum(amounts), 1)
         residual = (
             f"{v['profit_ytd_yoy'] - sum(contributions):+.2f}" if denominator else "—"
         )
-        named = f"（{'、'.join(missing)}）" if missing else ""
-        yield f"|缺基数的行业{named}及舍入差|{error:+.1f}|—|—|{residual}|"
+        named = f"未列拉动的组（{'；'.join(blank)}）及" if blank else ""
+        yield f"|{named}舍入差|{error:+.1f}|—|—|{residual}|"
     yield (
         f"\n分组 `{PROFIT_GROUP_VERSION}`。三大门类取原表，制造业下分六组，小计不重复相加。"
         "用本期利润和公布同比反推上年可比基数，以各组可比增量除以上年全部工业可比利润估算拉动。"
-        "组内有行业缺基数时，该组拉动留空。末行金额为尾差，拉动包含缺基数的行业和舍入差。"
+        "组内有行业反推不出基数时，该组拉动留空。"
+        + (
+            "末行的金额是尾差，拉动是全部工业减去已列各组的余数，包含未列拉动的各组全部行业和舍入差。"
+            if last
+            else ""
+        )
     )
-    if missing:
+    # The mining divisions are left out: the published growth of the sector already has them.
+    unrated = [
+        nbs_industry.DIVISIONS[code]
+        for codes in PROFIT_GROUPS.values()
+        for code in codes
+        if _number(v.get(f"profit_{code}_ytd"))
+        and not _number(v.get(f"profit_{code}_ytd_yoy"))
+    ]
+    if unrated:
         yield (
-            "\n缺可比基数的行业有"
-            + "、".join(missing)
-            + "。原表对上年同期亏损或利润为零的行业不计同比，由亏转盈的增量都落在末行的拉动里。"
+            "\n制造业里原表未列可比同比的行业："
+            + "；".join(unrated)
+            + "。所在的组拉动留空，该组全部行业的增量都在末行。"
         )
 
 
