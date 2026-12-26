@@ -307,7 +307,7 @@ def test_invalid_page_date_headers_and_units_raise(
         fetch("quarter", bad, date(2025, 12, 31))
 
 
-@pytest.mark.parametrize("answer", [403, "<p>请证明您不是机器人</p>"])
+@pytest.mark.parametrize("answer", [403, "<p>请证明您不是机器人</p>", TimeoutError()])
 def test_a_refused_release_keeps_the_ones_before_and_ends_the_run(
     answer, tmp_path, monkeypatch
 ) -> None:
@@ -323,6 +323,8 @@ def test_a_refused_release_keeps_the_ones_before_and_ends_the_run(
         if url == refused:
             if isinstance(answer, str):
                 return answer
+            if isinstance(answer, BaseException):  # asked once, like any other failure
+                raise answer
             raise HTTPError(url, answer, "", None, None)
         return pages[url]
 
