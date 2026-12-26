@@ -190,6 +190,25 @@ def test_exchange_refresh_reports_why_a_fund_or_the_batch_failed(tmp_path, monke
     )
 
 
+def test_exchange_refresh_names_weaker_columns_beside_a_failed_nav(tmp_path, monkeypatch):
+    raw = history().assign(aum=lambda f: f.shares * f.nav)
+    raw["split"] = cn_etf.split_flags(raw)
+    store(tmp_path, "etf", "510300.SH", raw)
+    # Revised net asset values, so the stored fund sizes do not fit them any more.
+    incoming = raw.reset_index().assign(aum=float("nan"))
+    incoming["nav"] = incoming["nav"] * 1.01
+    incoming.attrs.update(source="exchange", nav_error="tushare: HTTP 503")
+    monkeypatch.setattr(cn_etf, "nav_client", lambda: None)
+    monkeypatch.setattr(cn_etf, "fetch_cn", lambda *a, **kw: {"510300.SH": incoming})
+    lost = []
+    failed = etf.update_cn(tmp_path / "macro", {"510300.SH"}, lost)
+    assert failed == {"nav/510300.SH": "tushare: HTTP 503"} and lost == ["etf/510300.SH"]
+    # The same table again is no worse than the last one.
+    lost.clear()
+    etf.update_cn(tmp_path / "macro", {"510300.SH"}, lost)
+    assert not lost
+
+
 def test_quote_and_tic_survive_failed_fetch_without_leaking_local_labels(
     tmp_path, calendar
 ):
@@ -326,6 +345,26 @@ def test_a_calendar_that_ran_out_is_named(tmp_path, monkeypatch):
     missing = report.calendar_notes(report.build(NOW, tmp_path, prices={}))
     assert missing["cn"].startswith("A 股交易日历缺失")
     assert not report.calendar_notes({"as_of": NOW.isoformat(), "groups": {}})  # older
+
+
+def test_a_missing_calendar_vouches_for_no_window(tmp_path, monkeypatch):
+    days = pd.bdate_range(end="2026-12-23", periods=25)
+    monkeypatch.setattr(pit, "sessions", Mock(side_effect=FileNotFoundError))
+    closes = pd.Series(range(100, 125), index=days.rename("date"), dtype=float)
+    store(tmp_path, "csindex", "H00300", closes.to_frame("close"))
+    row = {"day": "2026-12-23", "clean": "2026-12-24T00:00:00+00:00", "week": 0.2, "twenty": 0.3}
+    row |= {"week_start": "2026-12-16", "twenty_start": "2026-11-25"}
+    packet = report.build(NOW, tmp_path, prices={"SPY.US": row})
+    for key in ("csi300", "sp500"):
+        quote = packet["groups"][key]["quote"]
+        # The last close stands. How many sessions a return spans cannot be told.
+        assert (quote["status"], quote["day"]) == ("calendar", "2026-12-23")
+        assert not {"week", "week_start", "twenty", "twenty_start"} & set(quote)
+        assert f"benchmark:{key}" not in report.covered_benchmarks(packet)
+    s = {"instruments": {}, "prices": {}, "monthly": False, "quarterly": False}
+    agenda = reviews.agenda(s | {"market_flows": packet}, {}, [], NOW)
+    assert not agenda["alerts"]
+    assert set(report.calendar_notes(packet)) == {"cn", "us"}
 
 
 def test_shanghai_holiday_counts_closed_sessions():
@@ -481,7 +520,7 @@ def test_weekly_fetch_shares_one_plan_and_checks_official_once(tmp_path, monkeyp
     calls = []
     monkeypatch.setattr(macro, "run_plan", lambda root, plan: calls.append(plan) or [])
     monkeypatch.setattr(
-        etf, "update_cn", lambda root, symbols: calls.append(symbols) or []
+        etf, "update_cn", lambda root, symbols, lost=None: calls.append(symbols) or []
     )
     monkeypatch.setattr(
         macro_position.china_macro,

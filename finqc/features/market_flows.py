@@ -163,7 +163,8 @@ def _quote(
     if _stale(day, closed, calendar):
         return {k: quote[k] for k in ("day", "source", "vintage")} | {"status": "stale"}
     # A suspension or a missing row must not lengthen one leg of a comparison.
-    if calendar is not None and len(calendar):
+    # An empty calendar is one that should be there: it cannot vouch for any window.
+    if calendar is not None:
         sessions = calendar[calendar <= pd.Timestamp(quote["day"])]
         for n, key in zip(WINDOWS, ("week", "twenty")):
             if (
@@ -173,7 +174,7 @@ def _quote(
             ):
                 quote.pop(key, None)
                 quote.pop(key + "_start", None)
-        if day > calendar[-1].date():
+        if calendar.empty or day > calendar[-1].date():
             return dict(quote, status="calendar")
     return dict(quote, status="ok" if "twenty" in quote else "gap")
 

@@ -55,10 +55,13 @@ def save(root: Path, symbol: str, frame: pd.DataFrame, url: str) -> dict:
         )
 
 
-def update_cn(root: Path, symbols: set[str]) -> dict[str, str]:
+def update_cn(
+    root: Path, symbols: set[str], lost: list[str] | None = None
+) -> dict[str, str]:
     """Download the common exchange tables once for the entire group.
 
-    Returns why each ``etf/<symbol>`` or ``nav/<symbol>`` was not refreshed."""
+    Returns why each ``etf/<symbol>`` or ``nav/<symbol>`` was not refreshed. ``lost`` receives
+    the ``etf/<symbol>`` that were stored with a weaker optional column."""
     failed = {}
     codes = sorted(s for s in symbols if s.endswith((".SH", ".SZ")))
     errors: dict[str, str] = {}
@@ -74,10 +77,12 @@ def update_cn(root: Path, symbols: set[str]) -> dict[str, str]:
             continue
         frame = frames[symbol]
         try:
-            save(root, symbol, frame, frame.attrs["source"])
+            record = save(root, symbol, frame, frame.attrs["source"])
         except SOURCE_ERRORS as error:
             failed[f"etf/{symbol}"] = str(error)
             continue
+        if lost is not None and record.get("lost"):
+            lost.append(f"etf/{symbol}")
         if reason := frame.attrs.get("nav_error"):
             failed[f"nav/{symbol}"] = reason
         elif frame.nav.isna().all():
