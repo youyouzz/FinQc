@@ -5,11 +5,14 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
+import requests
 
-from finqc.features import pit, tenday_prices
-from finqc.ingest import macro, nbs_tenday
-from finqc.ingest.macro_common import MacroError
+from finqc.features import tenday_prices
+from finqc.ingest import macro, macro_common, nbs_tenday
+from finqc.ingest.china import nbs_property, storage
+from finqc.ingest.macro_common import MacroError, Source
 
 HEAD = ["产品名称", "单位", "本期价格（元）", "比上期价格涨跌（元）", "涨跌幅（%）"]
 ROWS = [
@@ -26,12 +29,16 @@ ROWS = [
 ]
 
 
+FRAME = pd.DataFrame({"date": [date(2026, 12, 24)], "value": [1.0]})
+
+
 def page(title: str, when: str, rows: list[list[str]] = ROWS, head=HEAD) -> str:
     table = "".join(
         "<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>"
         for row in [head, *rows]
     )
-    body = f"<p>{title}</p><table>{table}</table>"
+    byline = "<p>中国统计信息服务中心</p><p>卓创资讯</p>"
+    body = f"{byline}<p>{title}</p><table>{table}</table>"
     return f'<meta name="PubDate" content="{when}">{body}{body}'
 
 
@@ -47,6 +54,15 @@ RELEASES = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch) -> list[float]:
+    """A run of its own: no earlier refusal, and no real waiting."""
+    waits: list[float] = []
+    monkeypatch.setattr(nbs_property, "_refused", [])
+    monkeypatch.setattr(nbs_property.time, "sleep", waits.append)
+    return waits
+
+
 @pytest.fixture
 def site(monkeypatch) -> dict[str, str]:
     pages = {
@@ -60,12 +76,13 @@ def site(monkeypatch) -> dict[str, str]:
             titled(span), day.replace("-", "/") + " 09:30"
         )
 
-    def get(url: str) -> SimpleNamespace:
+    def get(url: str, *, retry) -> SimpleNamespace:
+        assert retry == ()  # a rate limit is not tried again
         requested.append(url)
         return SimpleNamespace(content=pages[url].encode())
 
     requested: list[str] = []
-    monkeypatch.setattr(nbs_tenday, "http_get", get)
+    monkeypatch.setattr(nbs_tenday, "http_request", get)
     monkeypatch.setattr(
         nbs_tenday, "datetime", SimpleNamespace(now=lambda zone: datetime(2026, 12, 26))
     )
@@ -80,10 +97,11 @@ def test_period_is_the_last_day_of_the_ten_days() -> None:
     assert nbs_tenday.period("2026年11月份70个大中城市商品住宅销售价格变动情况") is None
 
 
-def test_latest_month_is_one_vintage_with_page_metadata(site) -> None:
+def test_latest_month_is_one_vintage_with_page_metadata(site, pauses) -> None:
     url, frame = nbs_tenday.fetch("prices")
     assert url == nbs_tenday.URL + RELEASES[0][2]
     assert len(site["requested"]) == 1 + nbs_tenday.KEEP
+    assert pauses == [nbs_property.PAUSE] * (1 + nbs_tenday.KEEP)
     assert list(frame.columns) == ["date", *nbs_tenday.COLUMNS]
     assert list(frame["date"]) == [
         date(2026, 11, 30),
@@ -100,7 +118,7 @@ def test_latest_month_is_one_vintage_with_page_metadata(site) -> None:
         -50.0,
         -2.3,
     )
-    assert last["published"] == 202612240930
+    assert last["published"] == 202612240930 and last["signed"] == 1
     assert nbs_tenday.url(last["page_day"], last["page_id"]) == url
 
 
@@ -128,12 +146,101 @@ def test_changed_specification_stops_the_column(capsys) -> None:
         ("本期价格（元）", "上期价格（元）", "列顺序"),
         ("12月中旬", "12月上旬", "期次"),
         ("产品名称", "品名", "未找到"),
+        ("2100.0", "-2100.0", "数值异常：焦煤"),
+        ("卓创资讯", "某某资讯", "署名"),
     ],
 )
 def test_changed_table_raises(before, after, message) -> None:
     text = page(titled("2026年12月中旬"), "2026/12/24 09:30").replace(before, after)
     with pytest.raises(ValueError, match=message):
         nbs_tenday.parse(text, date(2026, 12, 20))
+
+
+@pytest.mark.parametrize(
+    ("printed", "same"),
+    [
+        ("螺纹钢（Φ２０ｍｍ，ＨＲＢ４００Ｅ）", True),
+        ("螺纹钢 (Φ20 mm, HRB400E) 注3", True),
+        ("螺纹钢（Φ22mm，HRB400E）", False),
+        ("螺纹钢（Φ20mm，HRB500E）", False),
+        ("山西优混（５５００大卡）", True),
+        ("山西优混（5000大卡）", False),
+    ],
+)
+def test_only_the_typography_of_a_specification_may_change(printed, same) -> None:
+    key = "rebar" if printed.startswith("螺纹钢") else "sx5500"
+    rows = [[printed, *r[1:]] if r[0][:3] == printed[:3] else r for r in ROWS]
+    text = page(titled("2026年12月中旬"), "2026/12/24 09:30", rows)
+    assert (key in nbs_tenday.parse(text, date(2026, 12, 20))) is same
+
+
+def test_rows_are_told_apart_by_product_and_specification() -> None:
+    def coal(*extra: list[str]) -> float:
+        text = page(titled("2026年12月中旬"), "2026/12/24 09:30", [*ROWS, *extra])
+        return nbs_tenday.parse(text, date(2026, 12, 20))["coking_coal"]
+
+    # Another specification beside the wanted one neither replaces nor empties it.
+    assert coal(["焦煤（瘦焦煤）", "吨", "1700.0", "0.0", "0.0"]) == 2100
+    assert coal(["焦煤(主焦煤)", "吨", "2100.0", "-50.0", "-2.3"]) == 2100
+    with pytest.raises(ValueError, match="两个读数：焦煤"):
+        coal(["焦煤（主焦煤）", "吨", "3050.0", "1.0", "0.1"])
+
+
+def test_a_late_old_period_does_not_become_the_latest(site) -> None:
+    late = "202612/t20261225_50.html"
+    old = titled("2026年10月下旬")
+    entry = f'<li><a href="./{late}" title="{old}">x</a><span>2026-12-25</span></li>'
+    site[nbs_tenday.URL] = entry + site[nbs_tenday.URL]
+    site[nbs_tenday.URL + late] = page(old, "2026/12/25 09:30")
+    url, frame = nbs_tenday.fetch("prices")
+    assert url == nbs_tenday.URL + RELEASES[0][2]
+    assert list(frame["date"]) == [
+        date(2026, 10, 31),
+        date(2026, 12, 10),
+        date(2026, 12, 20),
+    ]
+
+
+class Endless(BaseException):
+    """Not an Exception, so `macro.run` cannot turn a missing page limit into a failure."""
+
+
+def test_a_repeating_list_fails_alone(site, tmp_path, monkeypatch) -> None:
+    entry = '<li><a href="./202612/t20261224_1.html" title="其他稿件">x</a><span>2026-12-24</span></li>'
+    asked = []
+
+    def get(url: str, *, retry) -> SimpleNamespace:
+        asked.append(url)
+        if len(asked) > 100:
+            raise Endless
+        return SimpleNamespace(content=entry.encode())
+
+    monkeypatch.setattr(nbs_tenday, "http_request", get)
+    healthy = Source(("value",), ("x",), lambda name: ("https://x", FRAME.copy()))
+    monkeypatch.setitem(macro.SOURCES, "healthy", healthy)
+    fetched = datetime(2026, 12, 26, 4, tzinfo=UTC)
+    failed, other = macro.run(tmp_path, ["nbs_tenday", "healthy"], now=lambda: fetched)
+    assert not failed["ok"] and "第 2 页与前面重复" in failed["error"]
+    assert other["ok"] and len(asked) == 2
+
+
+def test_a_rate_limit_is_not_retried_and_stops_the_bulletins_too(monkeypatch) -> None:
+    calls = []
+
+    def answer(method, url, **kwargs) -> requests.Response:
+        calls.append(url)
+        response = requests.Response()
+        response.status_code = 429
+        return response
+
+    monkeypatch.setattr(macro_common.requests, "request", answer)
+    with pytest.raises(requests.HTTPError):
+        nbs_tenday.fetch("prices")
+    assert calls == [nbs_tenday.URL]
+    span = date(2026, 11, 30), date(2026, 11, 30)
+    with pytest.raises(ValueError, match="HTTP 429"):
+        list(nbs_property.fetch("nbs_property", *span, calls.append))
+    assert calls == [nbs_tenday.URL]
 
 
 def test_short_list_is_an_error(site) -> None:
@@ -158,7 +265,8 @@ def test_reader_waits_for_the_fetch_and_shows_the_published_change(
     assert panel["report"]["period"] == "2026-12 中旬"
     assert panel["report"]["published"] == "2026-12-24 09:30"
     assert panel["report"]["url"].endswith(RELEASES[0][2])
-    assert "卓创资讯" in panel["report"]["source"] and not panel["report"]["stale"]
+    assert panel["report"]["source"].endswith("中国统计信息服务中心、卓创资讯")
+    assert not panel["report"]["stale"]
     coal = panel["prices"]["sx5500"]
     assert (coal["value"], coal["change"], coal["pct"]) == (1000.0, 20.0, 2.0)
     assert [row["period"] for row in coal["history"]] == [
@@ -167,7 +275,7 @@ def test_reader_waits_for_the_fetch_and_shows_the_published_change(
     ]
     text = "\n".join(tenday_prices.readings(panel))
     assert "山西优混（5500大卡）1,000.0 元/吨，比上期 +20.0（+2.0%）" in text
-    assert "不是出厂价或长协价" in text
+    assert "不是出厂价或长协价" in text and panel["report"]["url"] in text
 
     late = tenday_prices.prices(datetime(2027, 1, 15, tzinfo=UTC), tmp_path)
     assert late["report"]["stale"] and "过期" in tenday_prices.readings(late)[0]
@@ -186,5 +294,43 @@ def test_reader_names_a_product_without_a_reading(site, tmp_path) -> None:
     assert "焦煤（主焦煤）本期没有这一规格的读数" in text
 
 
-def test_a_row_is_not_known_before_the_release_lag() -> None:
-    assert tenday_prices.RELEASE == pit.Release("D", 4)
+def test_a_stored_row_keeps_the_byline_it_was_stored_with(
+    site, tmp_path, monkeypatch
+) -> None:
+    fetched = datetime(2026, 12, 26, 4, tzinfo=UTC)
+    macro.run(tmp_path / "macro", ["nbs_tenday"], now=lambda: fetched)
+    later = nbs_tenday.SIGNERS | {2: ("中国统计信息服务中心某某资讯", "新的署名")}
+    monkeypatch.setattr(nbs_tenday, "SIGNERS", later)
+    report = tenday_prices.prices(fetched, tmp_path)["report"]
+    assert report["source"].endswith("卓创资讯")
+
+
+@pytest.mark.parametrize(
+    ("day", "clock", "period"),
+    [
+        # Fetched at 09:00 on the 24th, before the time printed on the page.
+        (24, (8, 59), None),
+        (24, (9, 0), "2026-12 上旬"),
+        (24, (9, 29), "2026-12 上旬"),
+        (24, (9, 30), "2026-12 中旬"),
+        # Put off by a holiday: the four days have passed, the release time has not.
+        (26, (9, 29), "2026-12 上旬"),
+        (26, (9, 30), "2026-12 中旬"),
+    ],
+)
+def test_a_row_waits_for_its_printed_release_time(
+    day, clock, period, site, tmp_path
+) -> None:
+    newest = nbs_tenday.URL + RELEASES[0][2]
+    if day != 24:
+        site[newest] = site[newest].replace("2026/12/24", f"2026/12/{day}")
+        site[nbs_tenday.URL] = site[nbs_tenday.URL].replace(
+            "2026-12-24", f"2026-12-{day}"
+        )
+    fetched = datetime(2026, 12, day, 9, tzinfo=storage.LOCAL)
+    macro.run(tmp_path / "macro", ["nbs_tenday"], now=lambda: fetched)
+    when = datetime(2026, 12, day, *clock, tzinfo=storage.LOCAL)
+    panel = tenday_prices.prices(when, tmp_path)
+    assert panel["report"].get("period") == period
+    if period == "2026-12 上旬":
+        assert panel["prices"]["coke"]["history"][-1]["period"] == "2026-11 下旬"

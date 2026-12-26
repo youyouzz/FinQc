@@ -36,6 +36,9 @@ def prices(when: datetime, root: Path = pit.DATA) -> dict:
         frame = pit.released_frame("nbs_tenday", "prices", RELEASE, when, root=root)
     except FileNotFoundError:
         return {"report": {}, "prices": {}}
+    # The lag counts days. A page can be up, and fetched, before its printed release time.
+    now = float(f"{when.astimezone(pit.SHANGHAI):%Y%m%d%H%M}")
+    frame = frame[frame["published"] <= now]
     if frame.empty:
         return {"report": {}, "prices": {}}
     day, last = frame.index[-1], frame.iloc[-1]
@@ -47,7 +50,7 @@ def prices(when: datetime, root: Path = pit.DATA) -> dict:
         "vintage": frame.attrs["vintage"],
         "fetched_at": frame.attrs["fetched_at"],
         "url": nbs_tenday.url(last["page_day"], last["page_id"]),
-        "source": nbs_tenday.SIGNED,
+        "source": nbs_tenday.SIGNERS[int(last["signed"])][1],
         "stale": pit.stale_on(
             day.date(), when.astimezone(pit.SHANGHAI).date(), MAX_AGE
         ),
@@ -80,13 +83,14 @@ def readings(panel: dict) -> list[str]:
     late = "，过期" if report["stale"] else ""
     head = (
         f"统计局流通领域旬价（{report['period']}{late}，{report['published']} 发布），"
-        f"全国经销商批发和销售价，含运费、利润和税，不是出厂价或长协价。来源 {report['source']}"
+        f"全国经销商批发和销售价，含运费、利润和税，不是出厂价或长协价。"
+        f"来源 {report['source']}，原页 {report['url']}"
     )
     lines = [head]
     for row in panel["prices"].values():
         name = f"- {row['name']}（{row['spec']}）"
         if "value" not in row:
-            lines.append(f"{name}本期没有这一规格的读数，见原页 {report['url']}")
+            lines.append(f"{name}本期没有这一规格的读数，见原页")
             continue
         earlier = "、".join(
             f"{old['period']} {old['value']:,.1f}"
