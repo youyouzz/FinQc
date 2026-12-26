@@ -150,12 +150,14 @@ def _url(path: str) -> str:
 
 def _flows(text: str, when: date) -> dict[str, float]:
     # Only January's monthly figure is also a year-to-date figure.
-    months = "一 [两二] 三 四 五 六 七 八 九 十 十一 十二".split()
+    months = (*"一二三四五六七八九十", "十一", "十二")
     spans = [f"前{months[when.month - 1]}个月"]
     spans.extend(k for k, m in _MONTHS.items() if k and m == when.month)
     if when.month == 1:
         spans.append("1月份?")
-    span = r"(?<!\d)(?:" + "|".join(spans) + ")"
+    elif when.month == 2:
+        spans.append("前两个月")
+    span = "(?:" + "|".join(spans) + ")"
     values: dict[str, float] = {}
 
     def read(key, section, label, sign="(增加|减少)", unit="万亿元"):
@@ -194,6 +196,8 @@ def _flows(text: str, when: date) -> dict[str, float]:
             "亿元",
         )
 
+    # A department paragraph may omit the year, but must not describe last year.
+    span = rf"(?<!\d)(?<!\d{{4}}年)(?:{when.year}年)?" + span
     change = r"(?:增加|减少)[\d.]+万?亿元。"
     loans = re.search(span + "人民币贷款" + change + r"分部门看,(住户贷款[^。]+)", text)
     if loans:
@@ -256,6 +260,8 @@ def _values(page: _Page, when: date) -> dict[str, float]:
 
 _CREDIT_INDEX = "https://www.pbc.gov.cn/diaochatongjisi/116219/116319/index.html"
 _CREDIT_TITLE = "金融机构人民币信贷收支表"
+_ROWS = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.DOTALL | re.IGNORECASE)
+_CELLS = re.compile(r"<td\b[^>]*>(.*?)</td>", re.DOTALL | re.IGNORECASE)
 
 
 def _plain(fragment: str) -> str:
@@ -263,10 +269,7 @@ def _plain(fragment: str) -> str:
 
 
 def _credit_table(html: str, year: int) -> dict[date, dict[str, float]]:
-    rows = [
-        [_plain(c) for c in re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S | re.I)]
-        for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", html, re.S | re.I)
-    ]
+    rows = [[_plain(c) for c in _CELLS.findall(row)] for row in _ROWS.findall(html)]
     rows = [r for r in rows if r and any(r)]
     if not any(r[0] == _CREDIT_TITLE for r in rows) or not any(
         "单位：亿元" in r for r in rows
@@ -358,9 +361,7 @@ def _household(
             raise ValueError(f"未识别央行{year}年金融机构信贷收支统计目录")
         index = get(urljoin(_CREDIT_INDEX, paths.pop()))
         tables = [
-            row
-            for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", index, re.I | re.S)
-            if _plain(row).startswith(_CREDIT_TITLE)
+            row for row in _ROWS.findall(index) if _plain(row).startswith(_CREDIT_TITLE)
         ]
         if len(tables) != 1:
             raise ValueError("未识别唯一的金融机构人民币信贷收支表")
