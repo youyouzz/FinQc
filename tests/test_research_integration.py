@@ -43,9 +43,8 @@ def clock(tmp_path, monkeypatch):
     return Clock
 
 
-def release(now, edition=1):
+def release(now, edition=1, key="mof_fiscal", field="fiscal_revenue"):
     period = (now.date().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    key = "mof_fiscal"
     row = {
         "id": edition,
         "period": period,
@@ -53,7 +52,7 @@ def release(now, edition=1):
         "published": now.date().isoformat(),
         "seen": now.isoformat(),
         "url": "https://www.mof.gov.cn/example",
-        "values": {"fiscal_revenue": 100 + edition},
+        "values": {field: 100 + edition},
     }
     storage.write_vintage(ROOT, key, FEEDS[key], {period: row}, now)
 
@@ -399,3 +398,42 @@ def test_weekly_release_updates_without_running_another_skill(clock, with_report
     assert not again["tracking"]["pending"][0]["macro_updates"]
     assert not again["tracking"]["pending"][0]["triggers"]
     assert not Path("ledger").exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "field"),
+    [("pbc_money", "gov_bond_net_ytd"), ("nbs_month", "new_starts_yoy")],
+)
+def test_a_reference_row_is_silent_and_leaves_the_release_to_the_report(clock, key, field):
+    """Shown for reading, the row reminds nobody. The report on that release then does, once."""
+    subject = f"cn:{key}.{field}"
+    folder = archive.private_dir("research")
+    (folder / "universe.private.json").write_text('{"as_of":"2020-01-01"}')
+
+    def weekly():
+        clock.stamp += timedelta(seconds=1)
+        path = long_term.run(False, None)
+        snap = pit.local_record(path.with_name("snapshot.private.json"), clock.stamp)
+        assert not snap["macro_watch"]["alerts"]
+        (item,) = snap["tracking"]["pending"] or [None]
+        assert not item or not item["macro_updates"]
+        return path.parent.name, snap, item
+
+    first, *_ = weekly()
+    clock.stamp += timedelta(seconds=1)
+    tracking.append(
+        folder,
+        {"subject_id": subject, "snapshot": first, "thesis": "复核"},
+        write=True,
+    )
+    clock.stamp += timedelta(seconds=1)
+    release(clock.stamp, 2, key, field)
+    _, shown, item = weekly()
+    assert shown["macro_watch"]["rows"][subject]["value"] == 102
+    assert item["triggers"] == []
+    clock.stamp += timedelta(seconds=1)
+    china(clock.stamp)
+    *_, item = weekly()
+    assert [(t["edition"], t["subjects"]) for t in item["triggers"]] == [(2, [subject])]
+    *_, item = weekly()
+    assert item["triggers"] == []
