@@ -371,6 +371,12 @@ def update(
         if not groups:
             if failure:
                 result["errors"][feed] = failure["detail"]
+                if retry:
+                    # A forced check that broke off leaves stored periods, and those are not due.
+                    result["errors"][feed] += (
+                        "。这是上次的记录，这次没有发请求。--retry 只补还没取得的期次。"
+                        "上次若是用 --force 重查旧期时中断，请对这一组重跑原来带 --force 的命令"
+                    )
             result["skipped"].append(feed)
             continue
         result["checked"].append(feed)

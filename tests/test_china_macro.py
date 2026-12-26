@@ -237,6 +237,28 @@ def test_partial_failure_cooldown_and_retry_only_missing(tmp_path):
     assert not storage.check_state(tmp_path)["failures"]
 
 
+def test_retry_says_that_it_does_not_resume_a_forced_check(tmp_path):
+    both = [release("2026-11", 3), release("2026-10", 1)]
+    assert not fetch(tmp_path, Mock(return_value=both))["errors"]
+
+    def fail(*_args):
+        yield release("2026-11", 3)
+        raise ValueError("bad older page")
+
+    later = NOW + timedelta(minutes=5)
+    assert fetch(tmp_path, fail, later, force=True)["errors"]
+    reader = Mock(return_value=both)
+    result = fetch(tmp_path, reader, later, retry=True)
+    reader.assert_not_called()
+    message = result["errors"][FEED]
+    assert "bad older page" in message and "这次没有发请求" in message
+    assert "重跑原来带 --force 的命令" in message and result["skipped"] == [FEED]
+    # The stored cause stays as it was, and the forced check clears it.
+    assert storage.check_state(tmp_path)["failures"][FEED]["detail"] == "ValueError bad older page"
+    assert not fetch(tmp_path, reader, later, force=True)["errors"]
+    assert not storage.check_state(tmp_path)["failures"]
+
+
 @pytest.mark.parametrize("cut", [EOFError, zlib.error])
 def test_a_page_cut_in_transit_costs_only_its_own_group(tmp_path, cut):
     def broken(*_args):

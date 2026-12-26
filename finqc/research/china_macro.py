@@ -57,7 +57,7 @@ def parse(argv):
             controls.add_argument(
                 "--retry",
                 action="store_true",
-                help="立即重试未完成的缺口，保留成功期次",
+                help="立即重试未完成的缺口，保留成功期次。--force 重查旧期中断后要重跑 --force，不用这个",
             )
         if name == "update":
             child.add_argument(
