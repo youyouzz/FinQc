@@ -464,12 +464,34 @@ def test_section_version_tracks_population_vintage() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("feed", "key", "delta"),
+    [
+        ("pbc_money", "m2_yoy", "+1.00 个百分点"),
+        ("mof_fiscal", "tax_revenue", "+10.00%"),
+        ("mof_debt", "local_debt", "+10.00%"),
+        ("safe_flows", "settled", "+10.00%"),
+    ],
+)
+def test_financial_sections_keep_annual_changes(feed, key, delta) -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    rows = _rows({"2025-11": {key: 10}, "2026-11": {key: 11}})
+    text = cr.section(feed, registered[feed], rows, "2026-12-20")
+    assert "|指标|本期|上年同期|变动|" in text
+    assert f"|11|10|{delta}|" in text
+
+
 def test_credit_share_requires_the_announced_signed_difference() -> None:
     from finqc.ingest.china import FEEDS as registered
 
     rows = _rows(
         {
-            "2025-11": {"gov_bond_net_ytd": 6.7, "hh_deposits_ytd": 1.5},
+            "2025-11": {
+                "gov_bond_net_ytd": 6.7,
+                "gov_bond_net_yoy_diff": 3000,
+                "hh_deposits_ytd": 1.5,
+            },
             "2026-11": {
                 "gov_bond_net_ytd": 6,
                 "tsf_flow_ytd": 15,
@@ -483,8 +505,10 @@ def test_credit_share_requires_the_announced_signed_difference() -> None:
     assert "占 40.0%" in text and "同比 -6,930 亿元" in text
     assert (
         "企（事）业单位含机关团体" in text
-        and "住户人民币存款累计增减（万亿元）|1|1.5|" in text
+        and "住户人民币存款累计增减（万亿元）|1|1.5|-0.5000 万亿元|" in text
     )
+    assert "|6|6.7|-6,930 亿元（公布）|" in text
+    assert "|-6,930|3,000|—|" in text
     assert "-7,000" not in text
     del rows["2026-11"]["values"]["gov_bond_net_yoy_diff"]
     assert "占 40.0%" not in "\n".join(cr.insights("pbc_money", rows))
@@ -502,9 +526,16 @@ def test_monthly_balance_tables_compare_exact_previous_month_across_years() -> N
     text = cr.section("safe_gold", registered["safe_gold"], rows, "2026-02-10")
     assert "国家外汇管理局《官方储备资产》" in text
     assert "|105|100|+5.00|" in text and "|181|190.5|-9.50|" in text
-    rows = _rows({"2025-11": {"hh_ml_consumer": 50}, "2026-01": {"hh_ml_consumer": 90}})
+    rows = _rows(
+        {
+            "2025-01": {"hh_ml_consumer": 75},
+            "2025-11": {"hh_ml_consumer": 50},
+            "2026-01": {"hh_ml_consumer": 90},
+        }
+    )
     text = cr.section("pbc_household", registered["pbc_household"], rows, "2026-02-10")
-    assert "住房贷款以外" in text and "|90|—|—|" in text
+    assert "住房贷款以外" in text and "|较上月增减|上年同期|" in text
+    assert "|90|—|—|75|" in text
 
 
 def test_client_flows_and_bank_conversions_stay_separate() -> None:

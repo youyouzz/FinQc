@@ -174,25 +174,24 @@ def _spending_table(rows: dict, p: str):
     yield "\n".join(lines)
 
 
-def _financial_table(feed: str, spec: dict, rows: dict, p: str) -> str:
-    balances = feed in ("safe_gold", "pbc_household")
-    if balances:
-        year, month = map(int, p.split("-"))
-        previous = f"{year}-{month - 1:02}" if month > 1 else f"{year - 1}-12"
-        table = ["|指标|本月末|上月末|较上月增减|", "|---|---:|---:|---:|"]
-    else:
-        # Keep published growth and signed flows side by side with last year's levels.
-        previous = forward(p, -1)
-        table = ["|指标|本期|上年同期|", "|---|---:|---:|"]
+def _balance_table(spec: dict, rows: dict, p: str) -> str:
+    year, month = map(int, p.split("-"))
+    previous = f"{year}-{month - 1:02}" if month > 1 else f"{year - 1}-12"
+    table = ["|指标|本月末|上月末|较上月增减|上年同期|", "|---|---:|---:|---:|---:|"]
     prior = rows.get(previous, {}).get("values", {})
+    annual = rows.get(forward(p, -1), {}).get("values", {})
     for key, (name, unit, _) in spec["fields"].items():
         value = rows[p]["values"].get(key)
         if not _number(value):
             continue
         old = prior.get(key)
-        cells = [f"{name}（{unit}）", fmt(value), fmt(old) if _number(old) else "—"]
-        if balances:
-            cells.append(f"{value - old:+,.2f}" if _number(old) else "—")
+        cells = [
+            f"{name}（{unit}）",
+            fmt(value),
+            fmt(old) if _number(old) else "—",
+            f"{value - old:+,.2f}" if _number(old) else "—",
+            fmt(annual[key]) if _number(annual.get(key)) else "—",
+        ]
         table.append("|" + "|".join(cells) + "|")
     return "\n".join(table)
 
@@ -371,15 +370,8 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
     if feed == "safe_fx":
         return lines[0] + "\n\n" + "\n".join(notes)
     lines += notes
-    if feed in (
-        "pbc_money",
-        "pbc_household",
-        "safe_flows",
-        "safe_gold",
-        "mof_fiscal",
-        "mof_debt",
-    ):
-        lines.append(_financial_table(feed, spec, rows, p))
+    if feed in ("pbc_household", "safe_gold"):
+        lines.append(_balance_table(spec, rows, p))
         return "\n\n".join(lines)
     table = ["|指标|本期|上年同期|变动|", "|---|---:|---:|---:|"]
     prior = rows.get(forward(p, -1), {}).get("values", {})
@@ -398,6 +390,15 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
                 delta = f"{v - old:+,.2f} {unit}"
             else:
                 delta = f"{growth(v, old):+.2f}%"
+        # Signed credit flows need absolute differences even with a positive base.
+        if feed == "pbc_money":
+            reported = row["values"].get("gov_bond_net_yoy_diff")
+            if key == "gov_bond_net_yoy_diff":
+                delta = "—"
+            elif key == "gov_bond_net_ytd" and _number(reported):
+                delta = f"{reported:+,.0f} 亿元（公布）"
+            elif key.endswith("_ytd") and old is not None:
+                delta = f"{v - old:+,.4f} {unit}"
         shown = fmt(old) if old is not None else "—"
         table.append(f"|{name}（{unit}）|{fmt(v)}|{shown}|{delta}|")
     lines.append("\n".join(table))
