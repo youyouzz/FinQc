@@ -609,6 +609,45 @@ def cn_market_daily(*, root: Path = DATA) -> pd.DataFrame:
     return out.sort_index()[["breadth200", "turnover", "circ_mv", "n_traded"]]
 
 
+def _hk_stock_source(con: duckdb.DuckDBPyConnection, daily: Path, manifest: bytes) -> str:
+    """Validate the clean pair before selecting the historical stock universe."""
+    names = daily.with_name("instruments.parquet")
+    with _readable(daily.with_name("clean.json")):
+        record = json.loads(manifest)
+    if not isinstance(record, dict) or not isinstance(record.get("outputs"), dict):
+        raise FileNotFoundError("missing HK clean file hashes")
+    outputs = record["outputs"]
+    for path in (daily, names):
+        with path.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != outputs.get(path.name):
+                raise FileNotFoundError(f"mismatched HK clean file: {path.name}")
+
+    con.read_parquet(str(daily)).create_view("hk_daily")
+    try:
+        con.execute(
+            """CREATE TEMP TABLE hk_types AS
+               SELECT instrument_id, nullif(trim(security_type), '') IN
+                   ('Common Stock', 'REIT', 'Equity') AS is_stock FROM read_parquet(?)""",
+            [str(names)],
+        )
+    except duckdb.BinderException as error:
+        raise FileNotFoundError("invalid HK instrument metadata") from error
+    if con.execute(
+        """WITH ids AS (SELECT DISTINCT instrument_id FROM hk_daily)
+           SELECT 1 FROM ids FULL JOIN hk_types t USING (instrument_id)
+           GROUP BY ids.instrument_id
+           HAVING nullif(trim(ids.instrument_id), '') IS NULL OR count(*) <> 1
+               OR count(t.is_stock) <> 1 LIMIT 1"""
+    ).fetchone():
+        raise FileNotFoundError("incomplete or ambiguous HK instrument metadata")
+    # Keep the original scan (and summation order) for stock-only clean versions.
+    if not con.execute("SELECT 1 FROM hk_types WHERE NOT is_stock LIMIT 1").fetchone():
+        return "hk_daily"
+    # Exclude funds even from the session grid and previous month-end ranking.
+    return """(SELECT * FROM hk_daily SEMI JOIN
+               (SELECT instrument_id FROM hk_types WHERE is_stock) USING (instrument_id))"""
+
+
 def hk_market_daily(*, root: Path = DATA, top: int = 200) -> pd.DataFrame:
     """Daily Hong Kong aggregates indexed by session (cleaned IndexOne data).
 
@@ -616,13 +655,13 @@ def hk_market_daily(*, root: Path = DATA, top: int = 200) -> pd.DataFrame:
     month end whose adjusted close is above its own 200-day simple average), `market_cap` (total
     market value of tradable securities, HKD) and `turnover` (traded value, volume times close,
     over market value of the same securities; a fraction per day). Rows flagged imprecise are
-    left out of the breadth.
+    left out of the breadth. All three aggregates retain only Common Stock, REIT and Equity.
     """
     path = root.joinpath(*_HK_CLEAN)
-    if not path.exists():
-        raise FileNotFoundError(path)
-    src = f"read_parquet('{path}')"
+    marker = path.with_name("clean.json")
+    manifest = marker.read_bytes()
     with _duckdb_spill(root) as con:
+        src = _hk_stock_source(con, path, manifest)
         con.execute(
             f"""CREATE TEMP TABLE b AS
             SELECT instrument_id AS iid, session, adj_close, market_cap FROM {src}
@@ -665,6 +704,8 @@ def hk_market_daily(*, root: Path = DATA, top: int = 200) -> pd.DataFrame:
                        AS turnover
             FROM {src} WHERE tradable AND market_cap > 0 GROUP BY session"""
         ).df()
+    if marker.read_bytes() != manifest:
+        raise FileNotFoundError("HK clean changed during read")
     out = totals.merge(breadth, on="session", how="left")
     out.index = pd.DatetimeIndex(pd.to_datetime(out.pop("session")), name="session")
     return out.sort_index()[["breadth200", "market_cap", "turnover"]]
