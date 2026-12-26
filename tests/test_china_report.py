@@ -278,7 +278,7 @@ def test_spending_shows_the_rate_the_ministry_announced() -> None:
     body = cr.section("mof_fiscal", REGISTRY["mof_fiscal"], rows, "2026-12-24")
     assert "|全国政府性基金预算支出（累计）（亿元）|90|100|-8.5%（公布）|" in body
     # A release read before the rate was collected still compares the two amounts.
-    assert "|全国一般公共预算支出（累计）（亿元）|103|100|+3.00%|" in body
+    assert "|全国一般公共预算支出（累计）（亿元）|103|100|+3.00%（自算）|" in body
 
 
 def test_month_notes_state_price_stages_output_and_housing() -> None:

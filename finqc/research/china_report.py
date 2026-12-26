@@ -24,6 +24,7 @@ import re
 from datetime import date
 
 from finqc.ingest.china import mof, nbs_industry
+from finqc.ingest.china.comparison import UNREAD
 from finqc.models import china_macro, cohort_factors, demography
 from finqc.models.china_macro import baselines, forward, fx_stats, growth
 
@@ -64,7 +65,8 @@ LIMITS = (
     "同一公报的分项校验只能发现不一致。海关数据取自统计局附表，央行及外汇局披露的外储同源。"
     "表中“变动”标“公布”的取公报同比，其余按两期原公布值计算，不含基期修订。"
     "货币与信用的年内累计增减可正可负，变动列差额，不算百分比。"
-    "其中标“自算”的由两期已舍入的数相减，末位可能差 1。"
+    "标“自算”的没有取得公布值，由两期已舍入的数算出，末位可能差 1。"
+    f"标“{UNREAD}”的留空，不用自算值代替。"
     "月度是自然月，累计从年初起算。金额同比按原值重算时可能受修订、舍入及口径调整影响。"
     "未取得的值不填零。汇率变化取基准日或之前最近报价，超过十天不使用。"
 )
@@ -174,6 +176,34 @@ def _computed_change(value: float, old: float) -> str:
     if max(abs(value), abs(old)) >= 1:
         return f"{value - old:+,.2f} 万亿元（自算）"
     return credit_change(10_000 * (value - old)) + "（自算）"
+
+
+def _change_cell(feed: str, key: str, unit: str, row: dict, old: float | None) -> str:
+    """The printed comparison. Without one, the difference of two releases, marked as such where
+    the release usually prints it. Never a calculation in the place of a figure left unread."""
+    v = row["values"][key]
+    if DIFFERENCES.get(key, PUBLISHED.get(key)) in row.get("unread", ()):
+        return UNREAD
+    # Signed credit flows need absolute differences even with a positive base.
+    if feed == "pbc_money" and key.endswith("_ytd"):
+        reported = row["values"].get(DIFFERENCES.get(key, ""))
+        if _number(reported):
+            return credit_change(reported) + "（公布）"
+        return "—" if old is None else _computed_change(v, old)
+    announced = row["values"].get(PUBLISHED.get(key, ""))
+    if _number(announced):
+        if unit == "%":
+            return f"{announced:+g} 个百分点（公布）"
+        kind = "，实际" if key in REAL else "，名义" if key in NOMINAL else ""
+        return f"{announced:+g}%（公布{kind}）"
+    if old is None:
+        return "—"
+    if unit in ("%", "‰", "个百分点"):
+        return f"{v - old:+.2f}" + (" 千分点" if unit == "‰" else " 个百分点")
+    own = "（自算）" if feed == "mof_fiscal" and key in mof.SPENDING_YOY else ""
+    if old <= 0 or v < 0:
+        return f"{v - old:+,.2f} {unit}{own}"
+    return f"{growth(v, old):+.2f}%{own}"
 
 
 def change(rows: dict, key: str, p: str):
@@ -820,32 +850,7 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
         old = prior.get(key)
         if not _number(old):
             old = None
-        delta = "—"
-        announced = row["values"].get(PUBLISHED.get(key, ""))
-        if _number(announced):
-            delta = f"{announced:+g}" + (
-                " 个百分点（公布）"
-                if unit == "%"
-                else "%（公布，实际）"
-                if key in REAL
-                else "%（公布，名义）"
-                if key in NOMINAL
-                else "%（公布）"
-            )
-        elif old is not None:
-            if unit in ("%", "‰", "个百分点"):
-                delta = f"{v - old:+.2f}" + (" 千分点" if unit == "‰" else " 个百分点")
-            elif old <= 0 or v < 0:
-                delta = f"{v - old:+,.2f} {unit}"
-            else:
-                delta = f"{growth(v, old):+.2f}%"
-        # Signed credit flows need absolute differences even with a positive base.
-        if feed == "pbc_money":
-            reported = row["values"].get(DIFFERENCES.get(key, ""))
-            if _number(reported):
-                delta = credit_change(reported) + "（公布）"
-            elif key.endswith("_ytd") and old is not None:
-                delta = _computed_change(v, old)
+        delta = _change_cell(feed, key, unit, row, old)
         shown = fmt(old) if old is not None else "—"
         table.append(f"|{name}（{unit}）|{fmt(v)}|{shown}|{delta}|")
     lines.append("\n".join(table))
@@ -1040,6 +1045,9 @@ def _warnings(coverage: dict, fields: dict):
         if c.get("latest") and c.get("missing_fields"):
             names = (fields[f][0] if f in fields else f for f in c["missing_fields"])
             yield f"{title}最新一期未列出 " + "、".join(names) + "。"
+        if c.get("unread"):
+            names = (fields[f][0] if f in fields else f for f in c["unread"])
+            yield f"{title}最新一期{UNREAD}：" + "、".join(names) + "。变动留空，不用两期原值代替。"
 
 
 def _baseline_block(data: dict, fields: dict, scores) -> list[str]:

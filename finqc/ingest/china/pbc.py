@@ -15,6 +15,8 @@ from typing import Any
 from unicodedata import normalize
 from urllib.parse import urljoin
 
+from . import comparison
+
 INDEX = "https://www.pbc.gov.cn/diaochatongjisi/116219/116225/index.html"
 FEEDS: dict[str, dict[str, Any]] = {
     "pbc_money": {
@@ -101,8 +103,7 @@ FEEDS: dict[str, dict[str, Any]] = {
 
 _MONTHS = {"一季度": 3, "第一季度": 3, "上半年": 6, "前三季度": 9, "全年": 12, "": 12}
 _NUMBER = r"(\d+(?:\.\d+)?)"
-#: Wordings of a decrease, or of less than a year before: a smaller rise or a larger fall.
-_LOWER = frozenset({"减少", "-", "−", "少", "少增", "多减"})
+_LOWER = frozenset({"减少", "-", "−"})
 
 
 def _report(title: str) -> date | None:
@@ -162,7 +163,7 @@ def _url(path: str) -> str:
     return url
 
 
-def _flows(text: str, when: date) -> dict[str, float]:
+def _flows(text: str, when: date, unread: list[str] | None = None) -> dict[str, float]:
     # Only January's monthly figure is also a year-to-date figure.
     months = (*"一二三四五六七八九十", "十一", "十二")
     spans = [f"前{months[when.month - 1]}个月"]
@@ -174,13 +175,14 @@ def _flows(text: str, when: date) -> dict[str, float]:
     span = "(?:" + "|".join(spans) + ")"
     values: dict[str, float] = {}
 
-    def read(key, section, label, sign="(增加|减少)", unit="万亿元"):
-        match = re.search(label + sign + _NUMBER + "(万?亿元)", section)
+    def amount(match) -> float:
+        value = float(match[2]) / (1 if match[3] == "万亿元" else 10000)
+        return -value if match[1] in _LOWER else value
+
+    def read(key, section, label):
+        match = re.search(label + "(增加|减少)" + _NUMBER + "(万?亿元)", section)
         if match:
-            value = float(match[2])
-            if match[3] != unit:
-                value = value / 10000 if unit == "万亿元" else round(value * 10000, 6)
-            values[key] = -value if match[1] in _LOWER else value
+            values[key] = amount(match)
 
     cumulative = "(?:累计)?" if when.month == 1 else "累计"
     flow = re.search(
@@ -192,25 +194,25 @@ def _flows(text: str, when: date) -> dict[str, float]:
         text,
     )
     if flow:
-        body = flow[1]
-        read("tsf_flow_ytd", body, "^", "([-−+]?)")
-        read("real_rmb_loans_ytd", body, "对实体经济发放的人民币贷款")
-        for key, label in (
-            ("corp_bond_net_ytd", "企业债券净融资"),
-            ("gov_bond_net_ytd", "政府债券净融资"),
-            ("equity_ytd", "非金融企业境内股票融资"),
+        rise = "(增加|减少)"
+        for key, label, sign in (
+            ("tsf_flow", "(?<=为)", "([-−+]?)"),
+            ("real_rmb_loans", comparison.START + "对实体经济发放的人民币贷款", rise),
+            ("corp_bond_net", comparison.START + "企业债券净融资为?", "([-−+]?)"),
+            ("gov_bond_net", comparison.START + "政府债券净融资为?", "([-−+]?)"),
+            ("equity", comparison.START + "非金融企业境内股票融资为?", "([-−+]?)"),
         ):
-            read(key, body, label + "为?", "([-−+]?)")
-        # Use the announced difference: subtracting rounded totals loses precision.
-        change = "(多增|少增|多减|少减|多|少)"
-        for key, label in (
-            ("tsf_flow_yoy_diff", "^[^,;。]*,(?:同比|比上年(?:同期)?)"),
-            ("real_rmb_loans_yoy_diff", "对实体经济发放的人民币贷款[^,;]*,同比"),
-            ("corp_bond_net_yoy_diff", "企业债券净融资[^,;]*,同比"),
-            ("gov_bond_net_yoy_diff", "政府债券净融资[^,;]*,同比"),
-            ("equity_yoy_diff", "非金融企业境内股票融资[^,;]*,同比"),
-        ):
-            read(key, body, label, change, "亿元")
+            pattern = re.compile(label + sign + _NUMBER + "(万?亿元)")
+            match = pattern.search(text, *flow.span(1))
+            if not match:
+                continue
+            values[key + "_ytd"] = amount(match)
+            # Use the announced difference: subtracting rounded totals loses precision.
+            change = comparison.difference(text, match, falling=match[1] == "减少")
+            if change is not None:
+                values[key + "_yoy_diff"] = change
+            elif unread is not None and comparison.visible(text, match):
+                unread.append(key + "_yoy_diff")
 
     # A department paragraph may omit the year, but must not describe last year.
     span = rf"(?<!\d)(?<!\d{{4}}年)(?:{when.year}年)?" + span
@@ -232,7 +234,9 @@ def _flows(text: str, when: date) -> dict[str, float]:
     return values
 
 
-def _values(page: _Page, when: date) -> dict[str, float]:
+def _values(
+    page: _Page, when: date, unread: list[str] | None = None
+) -> dict[str, float]:
     title = page.meta.get("ArticleTitle")
     if title and _report(title) != when:
         raise ValueError("央行公报标题与目录不符")
@@ -250,19 +254,16 @@ def _values(page: _Page, when: date) -> dict[str, float]:
     if when.year >= 2025:  # 不接入旧口径，也不从文末回溯表推算同比。
         labels["m1"] = r"\(M1\)余额"
     for key, label in labels.items():
-        match = re.search(
-            label + "为?" + _NUMBER + r"万亿元(?:,同比(增长|下降)" + _NUMBER + "%)?",
-            text,
-        )
+        match = re.search(label + "为?" + _NUMBER + "万亿元", text)
         if match:
             values[key] = float(match[1])
-            if match[2]:
-                values[key + "_yoy"] = float(match[3]) * (
-                    -1 if match[2] == "下降" else 1
-                )
+            if (rate := comparison.growth(text, match)) is not None:
+                values[key + "_yoy"] = rate
+            elif unread is not None and comparison.visible(text, match):
+                unread.append(key + "_yoy")
     if "m2" not in values:
         raise ValueError("央行金融统计报告未找到M2余额")
-    values.update(_flows(text, when))
+    values.update(_flows(text, when, unread))
     for key, pattern in (
         ("fx_reserves", "国家外汇储备余额为?" + _NUMBER + "万亿美元"),
         ("interbank_rate", "同业拆借月?加权平均利率为" + _NUMBER + "%"),
@@ -426,12 +427,14 @@ def fetch(
             published = date.fromisoformat(article.meta.get("PubDate", ""))
             if published < when:
                 raise ValueError("央行公报发布日期早于观测期末")
-            yield {
+            unread: list[str] = []
+            record = {
                 "period": when.isoformat()[:7],
                 "published": published.isoformat(),
                 "url": link,
-                "values": _values(article, when),
+                "values": _values(article, when, unread),
             }
+            yield record | ({"unread": unread} if unread else {})
         if min(when for when, _ in page.reports) <= start:
             break
         url = page.next_page

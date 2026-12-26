@@ -198,14 +198,17 @@ def coverage(feeds, data, now, errors):
         latest = max(rows, default=None)
         missing = sorted(expected.keys() - rows.keys())
         absent = missing_fields(spec, latest, rows[latest]["values"] if latest else {})
+        unread = rows[latest].get("unread", []) if latest else []
         item = {
             "first": min(rows, default=None),
             "latest": latest,
             "periods": len(rows),
             "observations": sum(len(r["values"]) for r in rows.values()),
-            "missing_fields": absent,
+            "missing_fields": [k for k in absent if k not in unread],
             "error": errors.get(name),
         }
+        if unread:
+            item["unread"] = unread
         if spec["freq"] == "D":
             item["unquoted_weekdays"] = len(missing)
             item["unconfirmed_dates"] = missing
@@ -243,6 +246,8 @@ def validate(feed: str, spec: dict, rec: dict, when: datetime) -> None:
         type(v) not in (int, float) or not math.isfinite(v) for v in values.values()
     ):
         raise ValueError(f"{feed} 指标非有限数值")
+    if set(rec.get("unread", ())) - (spec["fields"].keys() - values.keys()):
+        raise ValueError(f"{feed} 未能识别的指标与读数或定义冲突")
 
 
 def revised_fields(before: dict, after: dict) -> list[str]:
@@ -254,7 +259,10 @@ def revised_fields(before: dict, after: dict) -> list[str]:
 def write_vintage(
     root: Path, feed: str, spec: dict, rows: dict, when: datetime
 ) -> Path:
-    """Full period-indexed snapshot. Preserve first-seen stamps on unchanged rows."""
+    """Full period-indexed snapshot. Preserve first-seen stamps on unchanged rows.
+
+    `unread` lists the fields a release prints in words the parser did not recognise. The column
+    is there only when a row needs it."""
     if when.utcoffset() is None or not rows:
         raise ValueError("expected nonempty, timestamped vintage")
     directory = folder(root) / feed
@@ -271,6 +279,8 @@ def write_vintage(
         ("url", pa.string()),
         *((key, pa.float64()) for key in spec["fields"]),
     ]
+    if any(row.get("unread") for row in rows.values()):
+        columns.append(("unread", pa.string()))
     entries = []
     for label, row in sorted(rows.items()):
         seen = datetime.fromisoformat(row["seen"])
@@ -287,6 +297,7 @@ def write_vintage(
                 date=period_start(label, spec["freq"]),
                 **{k: row[k] for k in ("id", "period", "published", "seen", "url")},
                 **row["values"],
+                unread=",".join(row.get("unread", ())) or None,
             )
         )
     table = pa.Table.from_pylist(
@@ -297,6 +308,10 @@ def write_vintage(
         tmp.flush()
         os.link(tmp.name, path)
     return path
+
+
+def _content(rec: dict) -> tuple:
+    return rec["values"], sorted(rec.get("unread", ()))
 
 
 def _changed(feed, spec, group, records, known, now):
@@ -320,7 +335,7 @@ def _changed(feed, spec, group, records, known, now):
     updates = {
         p: r
         for p, r in changes.items()
-        if p not in stale and (p not in known or known[p]["values"] != r["values"])
+        if p not in stale and (p not in known or _content(known[p]) != _content(r))
     }
     return updates, stale
 

@@ -805,12 +805,18 @@ def released(
 
 
 def china_versions(
-    feed: str, when: datetime, *, root: Path = DATA, latest_only: bool = False
+    feed: str,
+    when: datetime,
+    *,
+    root: Path = DATA,
+    latest_only: bool = False,
+    period: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Official bulletin versions available by an exact instant, in acquisition order.
 
     Each Parquet vintage has the full history, including its publication and observation
-    metadata. A row copied unchanged into a later vintage is not another release.
+    metadata. A row copied unchanged into a later vintage is not another release. `unread` is
+    there when the release prints figures the parser did not recognise, with their fields.
     """
     cutoff = _utc(when)
     today = cutoff.astimezone(ZoneInfo("Asia/Shanghai")).date()
@@ -824,7 +830,8 @@ def china_versions(
     previous: dict[str, int] = {}
     for path in paths[-1:] if latest_only else paths:
         with _readable(path):
-            records = pq.read_table(path).to_pylist()
+            wanted = [("period", "=", period)] if period else None
+            records = pq.read_table(path, filters=wanted).to_pylist()
         for record in records:
             label = record["period"]
             if previous.get(label) == record["id"]:
@@ -839,6 +846,8 @@ def china_versions(
             metadata = {
                 k: record.pop(k) for k in ("id", "period", "published", "seen", "url")
             }
+            if unread := record.pop("unread", None):
+                metadata["unread"] = unread.split(",")
             yield dict(
                 metadata,
                 feed=feed,
@@ -859,7 +868,9 @@ def china_releases(
     return result
 
 
-_CHINA_METADATA = frozenset({"date", "id", "period", "published", "seen", "url"})
+_CHINA_METADATA = frozenset(
+    {"date", "id", "period", "published", "seen", "url", "unread"}
+)
 
 
 def china_fields(when: datetime, *, root: Path = DATA) -> dict[str, set[str]]:

@@ -13,6 +13,8 @@ from html import unescape
 from typing import Any
 from urllib.parse import urljoin
 
+from . import comparison
+
 _FISCAL = {
     "fiscal_revenue": "全国一般公共预算收入",
     "fiscal_spending": "全国一般公共预算支出",
@@ -42,7 +44,7 @@ SPENDING_ITEMS = {
     "transport": "交通运输支出",
 }
 #: Spending whose announced growth is kept too, for restated bases.
-_SPENDING_YOY = (
+SPENDING_YOY = (
     "fiscal_spending",
     "fund_spending",
     "local_fund_spending",
@@ -100,7 +102,7 @@ FEEDS: dict[str, dict[str, Any]] = {
         }
         | {
             key + "_yoy": ((_FISCAL | SPENDING_ITEMS)[key] + "累计同比", "%", "fiscal")
-            for key in _SPENDING_YOY
+            for key in SPENDING_YOY
         },
     },
     "mof_debt": {
@@ -136,7 +138,9 @@ def _period(title: str, suffix: str) -> date:
     return date(int(year), month, monthrange(int(year), month)[1])
 
 
-def _fiscal(text: str, period: date) -> dict[str, float]:
+def _fiscal(
+    text: str, period: date, unread: list[str] | None = None
+) -> dict[str, float]:
     # 往年标题有时只写“11月”，正文须明确为 1-11 月累计。
     spans = [f"1-{period.month}月"] + [
         k for k, m in _MONTHS.items() if k and m == period.month
@@ -154,22 +158,21 @@ def _fiscal(text: str, period: date) -> dict[str, float]:
         if match:
             values[key] = float(match[1])
     # Limit spending functions to the general budget, before the fund budget.
-    spending = text.partition("全国一般公共预算支出")[2]
-    general = spending.partition("全国政府性基金预算")[0]
-    for key, name in SPENDING_ITEMS.items():
-        match = re.search(name + _AMOUNT, general)
-        if match:
-            values[key] = float(match[1])
-    for key in _SPENDING_YOY:
-        match = re.search(
-            (_FISCAL | SPENDING_ITEMS)[key]
-            + _AMOUNT
-            + r"，(?:同比|比上年(?:同期)?)(?:(增长|下降)(\d+(?:\.\d+)?)(%|倍)|持平|零增长)",
-            general if key in SPENDING_ITEMS else text,
-        )
-        if match:
-            rate = float(match[3] or 0) * (100 if match[4] == "倍" else 1)
-            values[key + "_yoy"] = -rate if match[2] == "下降" else rate
+    start = text.find("全国一般公共预算支出")
+    fund = text.find("全国政府性基金预算", start)
+    for key in SPENDING_YOY:
+        if key in SPENDING_ITEMS:
+            name, end = comparison.START + SPENDING_ITEMS[key], fund if fund > 0 else len(text)
+            match = re.compile(name + _AMOUNT).search(text, start, end)
+        else:
+            match = re.search(_FISCAL[key] + _AMOUNT, text)
+        if not match:
+            continue
+        values[key] = float(match[1])
+        if (rate := comparison.growth(text, match)) is not None:
+            values[key + "_yoy"] = rate
+        elif unread is not None and comparison.visible(text, match):
+            unread.append(key + "_yoy")
     if not {"fiscal_revenue", "fiscal_spending", "tax_revenue"} <= values.keys():
         raise ValueError("财政收支主要金额或单位缺失")
     return values
@@ -260,13 +263,19 @@ def fetch(
             ):
                 raise ValueError(f"财政部公报标题或发布日期异常：{url}")
             text = re.sub(r"\s+", "", unescape(re.sub(r"<[^>]+>", "", raw)))
-            parse = _fiscal if feed_id == "mof_fiscal" else _debt
-            yield {
+            unread: list[str] = []
+            values = (
+                _fiscal(text, period, unread)
+                if feed_id == "mof_fiscal"
+                else _debt(text, period)
+            )
+            record = {
                 "period": period.strftime("%Y-%m"),
                 "published": published[1],
                 "url": url,
-                "values": parse(text, period),
+                "values": values,
             }
+            yield record | ({"unread": unread} if unread else {})
         page += 1
         if period == start:
             return

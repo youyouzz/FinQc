@@ -14,6 +14,7 @@ from finqc.features import macro_inputs as mi
 from finqc.features import pit
 from finqc.features.basic_stats import percent_change
 from finqc.ingest.china import FEEDS, storage
+from finqc.ingest.china.comparison import UNREAD
 
 VERSION = "macro-watch@4"
 FX, MONEY, RATES = "topic:cn_forex", "topic:cn_money", "topic:global_rates"
@@ -584,6 +585,8 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
                 row["comparison"] = "公报同比增减（亿元）"
                 if (announced := latest.get(_ANNOUNCED[field])) is not None:
                     row["change"] = announced
+                elif _ANNOUNCED[field] in records[period].get("unread", ()):
+                    row["note"] = UNREAD
             elif field in (
                 "household_loans_ytd",
                 "trade_balance",
