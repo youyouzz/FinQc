@@ -76,13 +76,18 @@ def _events(item: dict, s: dict, old: dict) -> list[News]:
         return []
     code = series.rsplit("/", 1)[-1]
     panel, prior = s["commodities"], old.get("commodities", {})
+
+    def followed(table: str) -> bool:
+        """A variety added since the last packet starts with a reading, not with a reminder."""
+        return not prior.get(table) or code in prior[table]
+
     events: list[News] = []
-    if _fresh(panel["report"], prior.get("report", {})):
+    if followed("quotes") and _fresh(panel["report"], prior.get("report", {})):
         quote = panel["quotes"].get(code, {})
         texts = _change(quote, "close", "change", "同合约收盘价", 0.05)
         events.extend((text, _obtained(panel["report"])) for text in texts)
     stock = panel["stocks"].get(code, {})
-    if _fresh(stock, prior.get("stocks", {}).get(code, {})):
+    if followed("stocks") and _fresh(stock, prior.get("stocks", {}).get(code, {})):
         texts = _change(stock, "stock", "stock_change", "交割仓库库存", 0.10)
         texts += _change(stock, "warrants", "warrants_change", "仓单", 0.10)
         events.extend((text, _obtained(stock)) for text in texts)

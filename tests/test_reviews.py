@@ -285,6 +285,23 @@ def test_preview_legacy_packet_never_invents_cadence(
     assert list(report.parent.iterdir()) == before
 
 
+def test_a_new_variety_starts_without_a_reminder() -> None:
+    s, old = packet(), packet()
+    old["macro"] = {}
+    old["commodities"]["report"]["day"] = "2026-02-20"
+    for row in old["commodities"]["stocks"].values():
+        row["day"] = "2026-02-19"
+    s["commodities"]["stocks"]["cu"]["stock_change"] = 50
+    assert {"shfe:al", "shfe:cu"} <= set(reviews.agenda(s, old, [], NOW)["alerts"])
+    # The last packet had no page for copper: its first one is a start, not a change.
+    del old["commodities"]["stocks"]["cu"]
+    del old["commodities"]["quotes"]["al"]
+    old["commodities"]["quotes"]["zn"] = {}
+    alerts = reviews.agenda(s, old, [], NOW)["alerts"]
+    assert "shfe:cu" not in alerts
+    assert [text[:4] for text in alerts["shfe:al"]] == ["交割仓库", "仓单周变"]
+
+
 def question(sid: str, *watch: str, **changes) -> dict:
     """An open question written before any of the packet's data arrived."""
     note = {"id": sid, "current": True, "status": "open"}
