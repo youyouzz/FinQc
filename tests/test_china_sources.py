@@ -243,7 +243,8 @@ def test_redirect_off_official_sites_is_refused() -> None:
 
 
 class _Response:
-    def __init__(self, raw: bytes, gzipped: bool = False) -> None:
+    def __init__(self, raw: bytes, gzipped: bool = False, status: int = 200) -> None:
+        self.status = status
         self.raw = gzip.compress(raw) if gzipped else raw
         self.headers = {"Content-Encoding": "gzip"} if gzipped else {}
 
@@ -290,6 +291,17 @@ def test_client_sends_a_generic_user_agent() -> None:
     with patch.object(web, "build_opener", build):
         web.Client()("https://www.stats.gov.cn/a")
     assert seen[0].get_header("User-agent") == "Mozilla/5.0 (compatible)"
+
+
+def test_client_takes_nothing_but_a_page() -> None:
+    """An answer without a page is no page of no bytes, which would only stop one group."""
+    build, _ = _opener(_Response(b"", status=204), _Response(b"\xef\xbb\xbf"), _Response(b""))
+    client = web.Client()
+    with patch.object(web, "build_opener", build):
+        with pytest.raises(ValueError, match="HTTP 204"):
+            client("https://www.stats.gov.cn/a")
+        assert client("https://www.stats.gov.cn/b")
+        assert client("https://www.stats.gov.cn/c") == ""
 
 
 def test_client_rejects_before_any_request() -> None:

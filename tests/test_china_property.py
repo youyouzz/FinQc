@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import zlib
 from datetime import UTC, date, datetime, timedelta
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -538,12 +538,23 @@ def test_a_refusal_ends_the_run_for_every_group(status, site) -> None:
     with pytest.raises((ValueError, HTTPError)):
         list(prop.fetch("nbs_property", *span, first))
     assert first.requests == 1
-    if status in (404, 500):  # one missing page says nothing about the others
-        assert list(prop.fetch("nbs_home_prices", *span, second))
-        return
     with pytest.raises(ValueError, match="不再请求"):
         list(prop.fetch("nbs_home_prices", *span, second))
     assert second.requests == 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [URLError("refused"), TimeoutError(), ConnectionResetError(), EOFError(), zlib.error()],
+)
+def test_a_failed_connection_ends_the_run_for_every_group(error, site) -> None:
+    def answer(url: str) -> str:
+        raise error
+
+    with pytest.raises((OSError, ValueError)):
+        prop.read(answer, prop.URL, prop.listing)
+    with pytest.raises(web.Stopped, match="不再请求"):
+        prop.read(site.__getitem__, prop.URL, prop.listing)
 
 
 def test_a_refusal_wears_off_in_a_process_that_stays_up(site, monkeypatch) -> None:
@@ -633,11 +644,11 @@ CHECKS = [
     ("body", "message", "shared"),
     [
         ("", "返回空页", False),
-        (" \n", "返回空页", False),
+        *((page, "可能要求验证", True) for page in (" ", " \n", "\t\r\n", "\u3000", "\ufeff")),
         *((page, "可能要求验证", True) for page in CHECKS),
     ],
 )
-def test_only_an_empty_page_spares_the_other_groups(
+def test_only_a_page_of_no_bytes_spares_the_other_groups(
     body, message, shared, site, tmp_path, monkeypatch, pauses
 ) -> None:
     """The funds need the second list page, the home prices of November only the first."""
@@ -662,7 +673,9 @@ def test_only_an_empty_page_spares_the_other_groups(
 SITE = [k for k in FEEDS if k.startswith("nbs_")] + ["customs_trade"]
 
 
-@pytest.mark.parametrize("answer", [403, 429, CHECKS[0], CHECKS[2], CHECKS[-3]])
+@pytest.mark.parametrize(
+    "answer", [400, 403, 404, 410, 429, 500, 503, " \n", CHECKS[0], CHECKS[2], CHECKS[-3]]
+)
 @pytest.mark.parametrize("first", SITE)
 def test_the_first_refusal_ends_every_request_to_the_site(
     first, answer, tmp_path, monkeypatch
@@ -684,9 +697,10 @@ def test_the_first_refusal_ends_every_request_to_the_site(
     assert sum("stats.gov.cn" in url for url in asked) == 1
     assert "stats.gov.cn" not in asked[-1]  # the other sites are asked as usual
     # The ten-day prices of the weekly run come from the same site.
-    monkeypatch.setattr(nbs_tenday, "http_request", None)
+    asked.clear()
     with pytest.raises(ValueError, match="不再请求"):
         nbs_tenday.fetch("prices")
+    assert asked == []
 
 
 def test_a_release_in_a_new_layout_does_not_hold_up_the_others_for_good(site, tmp_path) -> None:

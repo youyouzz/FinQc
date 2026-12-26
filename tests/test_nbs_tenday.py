@@ -6,15 +6,15 @@ import json
 import re
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pandas as pd
 import pytest
-import requests
 
 from finqc.ai.briefs import long_term
 from finqc.features import commodities, monitor, tenday_prices
 from finqc.ingest import macro, macro_common, nbs_tenday
-from finqc.ingest.china import nbs_property, storage
+from finqc.ingest.china import nbs_property, storage, web
 from finqc.ingest.macro_common import MacroError, Source
 from finqc.research import reviews
 
@@ -82,13 +82,13 @@ def site(monkeypatch) -> dict[str, str]:
             titled(span), day.replace("-", "/") + " 09:30"
         )
 
-    def get(url: str, *, retry) -> SimpleNamespace:
-        assert retry == ()  # a rate limit is not tried again
+    def get(client, url: str, *args) -> str:
+        client.requests += 1
         requested.append(url)
-        return SimpleNamespace(content=pages[url].encode())
+        return pages[url]
 
     requested: list[str] = []
-    monkeypatch.setattr(nbs_tenday, "http_request", get)
+    monkeypatch.setattr(web.Client, "_download", get)
     monkeypatch.setattr(
         nbs_tenday, "datetime", SimpleNamespace(now=lambda zone: datetime(2026, 12, 26))
     )
@@ -215,13 +215,13 @@ def test_a_repeating_list_fails_alone(site, tmp_path, monkeypatch) -> None:
     entry = '<li><a href="./202612/t20261224_1.html" title="其他稿件">x</a><span>2026-12-24</span></li>'
     asked = []
 
-    def get(url: str, *, retry) -> SimpleNamespace:
+    def get(client, url: str, *args) -> str:
         asked.append(url)
         if len(asked) > 100:
             raise Endless
-        return SimpleNamespace(content=entry.encode())
+        return entry
 
-    monkeypatch.setattr(nbs_tenday, "http_request", get)
+    monkeypatch.setattr(web.Client, "_download", get)
     healthy = Source(("value",), ("x",), lambda name: ("https://x", FRAME.copy()))
     monkeypatch.setitem(macro.SOURCES, "healthy", healthy)
     fetched = datetime(2026, 12, 26, 4, tzinfo=UTC)
@@ -230,21 +230,20 @@ def test_a_repeating_list_fails_alone(site, tmp_path, monkeypatch) -> None:
     assert other["ok"] and len(asked) == 2
 
 
-def test_a_rate_limit_is_not_retried_and_stops_the_bulletins_too(monkeypatch) -> None:
+@pytest.mark.parametrize("status", [404, 429, 500, 503])
+def test_an_error_is_not_retried_and_stops_the_bulletins_too(status, monkeypatch) -> None:
     calls = []
 
-    def answer(method, url, **kwargs) -> requests.Response:
-        calls.append(url)
-        response = requests.Response()
-        response.status_code = 429
-        return response
+    def answer(request, timeout) -> None:
+        calls.append(request.full_url)
+        raise HTTPError(request.full_url, status, "", None, None)
 
-    monkeypatch.setattr(macro_common.requests, "request", answer)
-    with pytest.raises(requests.HTTPError):
+    monkeypatch.setattr(web, "build_opener", lambda handler: SimpleNamespace(open=answer))
+    with pytest.raises(HTTPError):
         nbs_tenday.fetch("prices")
     assert calls == [nbs_tenday.URL]
     span = date(2026, 11, 30), date(2026, 11, 30)
-    with pytest.raises(ValueError, match="HTTP 429"):
+    with pytest.raises(ValueError, match=f"HTTP {status}"):
         list(nbs_property.fetch("nbs_property", *span, calls.append))
     assert calls == [nbs_tenday.URL]
 
@@ -253,11 +252,11 @@ def test_a_check_under_the_bureaus_name_stops_the_bulletins_too(monkeypatch) -> 
     page = "<title>访问受限 - 国家统计局</title>请拖动滑块完成人机校验"
     calls = []
 
-    def answer(url: str, *, retry) -> SimpleNamespace:
+    def answer(client, url: str, *args) -> str:
         calls.append(url)
-        return SimpleNamespace(content=page.encode())
+        return page
 
-    monkeypatch.setattr(nbs_tenday, "http_request", answer)
+    monkeypatch.setattr(web.Client, "_download", answer)
     with pytest.raises(ValueError, match="可能要求验证"):
         nbs_tenday.fetch("prices")
     span = date(2026, 11, 30), date(2026, 11, 30)

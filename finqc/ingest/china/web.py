@@ -80,6 +80,8 @@ class Client:
         )
         self.requests += 1
         with build_opener(_Redirect).open(req, timeout=TIMEOUT) as response:
+            if response.status != 200:  # accepted, no content: not the page that was asked for
+                raise ValueError(f"官方站点返回 HTTP {response.status}")
             raw = response.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
                 raise ValueError("官方页面过大")
@@ -90,6 +92,6 @@ class Client:
             if encoding:
                 return raw.decode(encoding)
             try:
-                return raw.decode("utf-8-sig")
+                return raw.decode("utf-8-sig") or raw.decode()  # a lone byte order mark is no empty page
             except UnicodeDecodeError:
                 return raw.decode("gb18030")

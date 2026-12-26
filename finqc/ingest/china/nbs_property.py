@@ -1,9 +1,10 @@
 """统计局每月两份房地产稿：“全国房地产市场基本情况”和“70 个大中城市商品住宅销售价格”。
 
 两份稿不在经济运行发布会栏目，从“最新发布”目录按标题查找。取初次发布值，按统计期末筛选。
-目录重复、不再往前或返回空页就报错，只停当前这一组。统计局网站的每次请求都经过这里的 `read`，经济运行稿、
-海关、工业和旬价也一样。拒绝访问（403、429 等），或者返回的页面里没有要取的目录或稿件，一小时内都不再请求
-这个网站。真的改了版面也这样处理：分不清是改版还是验证页时，宁可停一轮。
+目录重复或不再往前就报错，只停当前这一组。统计局网站的每次请求都经过这里的 `read`，经济运行稿、
+海关、工业和旬价也一样。正常返回而且有要取的目录或稿件，才算正常。正常返回但正文是 0 字节，只停当前这一组。
+其余情况，包括任何 4xx、5xx 和连接失败，一小时内都不再请求这个网站。真的改了版面也这样处理：分不清是改版还是
+验证页时，宁可停一轮。
 
 到位资金是年初至当月累计，1—2 月合并发布，没有单独 1 月。同比取公布的可比口径。二手房网签首期是
 2026 年 1—8 月，2026 年 9 月 15 日公布，更早各期一律留空，不拼接其他来源。施工、新开工、竣工、待售和
@@ -143,10 +144,11 @@ def read(get: Callable[[str], str], url: str, wanted: Callable[[str], object]) -
     Every request to the site goes through here. The first refusal ends them for the rest of the
     run, for the bulletins and the ten-day prices alike.
 
-    `wanted` tells whether the page has what its reader came for. An empty page only fails the
-    group that asked for it. Any other page without it counts as a refusal, whatever else it is.
-    That includes a release in a new layout: a check cannot be told from it for certain, and
-    stopping once too often costs a day, asking on could cost the access."""
+    `wanted` tells whether the page has what its reader came for. An answer of no bytes at all
+    only fails the group that asked for it. Everything else counts as a refusal: any HTTP error,
+    a failed connection, a blank page or one without what was wanted. That includes a release in
+    a new layout: a check cannot be told from it for certain, and stopping once too often costs
+    a day, asking on could cost the access."""
     if _refused and time.monotonic() - _refused[0][0] >= REFUSAL:
         _refused.clear()
     if _refused:
@@ -154,21 +156,22 @@ def read(get: Callable[[str], str], url: str, wanted: Callable[[str], object]) -
     before = getattr(get, "requests", None)
     try:
         page = get(url)
-    except (EOFError, zlib.error) as error:
-        # A cut gzip body. The updater would not catch these and every later group would be lost.
-        raise ValueError(f"统计局页面传输不完整：{url}") from error
+    except Stopped:  # nothing was asked for
+        raise
     except (UnicodeDecodeError, OffSite):
         page = "?"  # not text, or a redirect to another site
+    except (EOFError, zlib.error) as error:
+        # A cut gzip body. The updater would not catch these and every later group would be lost.
+        _refused.append((time.monotonic(), "页面传输不完整"))
+        raise ValueError(f"统计局页面传输不完整：{url}") from error
     except Exception as error:
-        response = getattr(error, "response", None)
-        status = getattr(error, "code", None) or getattr(response, "status_code", None)
-        if status and (status == 503 or 400 <= status < 500 and status not in (404, 410)):
-            _refused.append((time.monotonic(), f"HTTP {status}"))
+        status = getattr(error, "code", None)
+        _refused.append((time.monotonic(), f"HTTP {status}" if status else "请求失败"))
         raise
     finally:
         if before is None or getattr(get, "requests", None) != before:
             time.sleep(PAUSE)
-    if not page.strip():
+    if not page:
         raise ValueError(f"统计局返回空页：{url}")
     try:
         found = page != "?" and wanted(page)

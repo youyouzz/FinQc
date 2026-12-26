@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from finqc.ingest.china import web
 from finqc.ingest.china.nbs import _text
 from finqc.ingest.china.nbs_property import (
     URL,
@@ -39,7 +40,7 @@ from finqc.ingest.china.nbs_property import (
     tables,
 )
 from finqc.ingest.china.storage import month_end
-from finqc.ingest.macro_common import Fetched, MacroError, Source, http_request
+from finqc.ingest.macro_common import Fetched, MacroError, Source
 
 #: Number stored with each row -> byline as printed, and how to cite it. Add a new number when
 #: the byline changes; editing an old one would relabel stored rows.
@@ -189,10 +190,7 @@ def parse(page: str, last: date) -> dict[str, float]:
 
 def fetch(series: str) -> Fetched:
     """The latest `KEEP` ten-day periods, one row each, dated by the period's last day."""
-
-    def get(address: str) -> str:
-        return http_request(address, retry=()).content.decode("utf-8-sig")
-
+    get = web.Client()  # the one the bulletins use: an answer of the site is never asked for again
     start = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=75)
     rows: list[dict[str, Any]] = []
     for last, day, address in islice(releases(get, start, period), KEEP):
