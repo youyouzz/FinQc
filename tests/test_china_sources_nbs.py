@@ -336,6 +336,10 @@ def test_migrant_rows_must_name_the_quarter_of_the_release(
         ("上年11月份核心CPI同比上涨0.6%。", None),
         ("2025年11月份核心CPI同比上涨0.6%。", None),
         (f"上年前三季度{CORE}上涨0.5%。其中，11月份核心CPI同比上涨0.6%。", None),
+        # Not one plain figure of its own.
+        ("11月份核心CPI同比上涨1.0%左右。", None),
+        ("11月份核心CPI同比上涨1.0%和0.9%。", None),
+        ("11月份服务价格和核心CPI同比上涨1.0%。", None),
         # Two different answers are no answer.
         ("11月份核心CPI同比上涨1.0%。11月份核心CPI同比上涨0.9%。", None),
     ],

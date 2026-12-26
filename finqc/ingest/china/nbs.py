@@ -327,7 +327,7 @@ def _core_cpi(page: str, month: int) -> dict[str, float]:
     """Core CPI for the month alone, printed only in the text.
 
     Quarter-end, February and December texts lead with the cumulative rate. A figure counts only
-    if it says 同比 and is introduced by this very month, either directly or through the total CPI
+    if it says 同比, ends its clause and is introduced by this very month, either directly or through the total CPI
     earlier in the same paragraph with no other span or month-on-month sentence in between.
     Anything else is a gap."""
     other = r"年|季度|\d个?月|累计|以来|。[^。]*环比"
@@ -341,7 +341,7 @@ def _core_cpi(page: str, month: int) -> dict[str, float]:
     for block in re.split(r"(?i)</?(?:p|div|br|h\d|li|td|tr)\b[^>]*>", page):
         text = _text(block)
         for match in re.finditer(
-            r"(?:扣除食品和能源价格后?的)?核心CPI同比(?:(上涨|下降)(\d+(?:\.\d+)?)%|持平)",
+            r"(?:扣除食品和能源价格后?的)?核心CPI同比(?:(上涨|下降)(\d+(?:\.\d+)?)%|持平)(?=[，。；]|$)",
             text,
         ):
             head = text[: match.start()]
