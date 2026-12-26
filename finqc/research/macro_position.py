@@ -89,7 +89,9 @@ from finqc.research.archive import LOCAL
 #: screen, with the credit spreads (no longer voting), core inflation and the last 30 days' changes.
 #: @6: 13 factors that no label, check or alert used are gone; a label names its lost votes.
 #: @7: the dollar's real effective rate and the French spread over Bunds.
-VERSION = "macro_position_report@7"
+#: @8: members of the weak pillars by side; tables on world trade, bank lending and investment,
+#: outside every vote, list and alert; net liquidity compares Wednesday with Wednesday.
+VERSION = "macro_position_report@8"
 REGIONS: dict[str, FactorSet] = {name: module.FACTOR_SET for name, module in subjects.FACTOR_SETS}
 DEFAULT_REGIONS = tuple(REGIONS)
 

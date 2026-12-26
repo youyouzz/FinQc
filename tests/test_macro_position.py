@@ -535,6 +535,49 @@ def test_net_liquidity_on_a_holiday_waits_for_the_next_operation() -> None:
         assert later[pd.Timestamp(asof)] == pytest.approx(then)
 
 
+def _store_columns(root: Path, source: str, series: str, columns: dict[str, pd.Series]) -> None:
+    folder = root / "macro" / source / series
+    folder.mkdir(parents=True)
+    frame = pd.DataFrame(columns).rename_axis("date").reset_index()
+    frame.to_parquet(folder / "20261226T000000Z.parquet", index=False)
+
+
+def test_bank_credit_table_pairs_standards_with_demand(tmp_path: Path) -> None:
+    surveys = pd.date_range("2022-01-01", "2026-10-01", freq="QS")
+    ramp = pd.Series(np.arange(len(surveys), dtype=float), index=surveys)
+    _store_columns(tmp_path, "sloos", "ci_loans", {
+        "tighter_large": ramp, "tighter_small": ramp * 0.0, "demand_large": -ramp, "demand_small": ramp})
+    table = us.bank_credit(mp.Context(us.INPUTS, "2026-11-02", root=tmp_path))
+    assert table.columns[1] == "2026-10 调查"
+    assert table.rows[0] == ["标准净收紧：大中型企业", 19.0, 18.0, 15.0, "19.0（2026-10）", "8.0（2024-01）"]
+    assert table.rows[1][4:] == ["0.0（2026-10）", "0.0（2026-10）"]  # a tie names the latest survey
+    assert table.rows[2][1] == -19.0 and "不等于银行放贷宽松" in table.note
+    before = us.bank_credit(mp.Context(us.INPUTS, "2026-11-01", root=tmp_path))  # out on the 2nd
+    assert before.columns[1] == "2026-07 调查"
+
+
+def test_investment_split_takes_software_out_once(tmp_path: Path) -> None:
+    quarters = pd.date_range("2022-01-01", "2026-07-01", freq="QS")
+    flat = pd.Series(1.0, index=quarters)
+    equipment = flat * 100.0
+    equipment["2026-07-01"] = 150.0
+    _store_columns(tmp_path, "bea", "fixed_investment", {
+        "nonres": flat * 900.0 + equipment, "info_equip": equipment, "software": flat * 200.0,
+        "info": equipment + 200.0, "gdp": flat * 10_000.0})
+    table = us.investment_split(mp.Context(us.INPUTS, "2026-10-29", root=tmp_path))
+    assert "2026 年三季度" in table.title
+    rest = table.rows[3]
+    assert rest[:6] == ["其余", 7.0, 7.0, 0.0, 0.0, 0.0]  # 1,050 − 350, not another 200 less
+    assert table.rows[1] == ["信息处理设备", 1.5, 1.0, 50.0, 0.0, 100.0, "50.0（2026Q3）", "0.0（2026Q2）"]
+
+
+def test_new_tables_feed_no_factor() -> None:
+    for name, sources in (("us", {"sloos", "bea"}), ("intl", {"cpb"})):
+        fs = report.region(name)
+        keys = {i.key for i in fs.inputs if i.source in sources}
+        assert keys and not any(keys & set(f.inputs) for f in fs.factors)
+
+
 def test_us_factor_set_is_consistent() -> None:
     fs = report.region("us")
     ids = [f.id for f in fs.factors]
@@ -549,7 +592,7 @@ def test_us_factor_set_is_consistent() -> None:
     # (since macro_position_report@2; notebooks/macro_position_coherence.py).
     assert fs.pillars["pol"].kind == "checklist"
     assert [c for c, p in fs.pillars.items() if p.kind == "pillar"] == ["inf", "gro", "cred", "val"]
-    assert report.VERSION == "macro_position_report@7"
+    assert report.VERSION == "macro_position_report@8"
 
 
 # ---------------------------------------------------------------------------------------------

@@ -536,6 +536,17 @@ class Context:
         return Known(values, d)
 
 
+def one_decimal(x: float) -> float:
+    return round(float(x), 1) + 0.0  # no "-0.0"
+
+
+def three_year_range(obs: Obs) -> list[str]:
+    """Highest and lowest value of the last three years, each with the latest period it was seen."""
+    part = obs.values[obs.values.index > obs.values.index[-1] - pd.DateOffset(years=3)][::-1]
+    return [f"{one_decimal(part[day])}（{day.to_period('Q') if obs.period == 'Q' else f'{day:%Y-%m}'}）"
+            for day in (part.idxmax(), part.idxmin())]
+
+
 def _last(obs: Obs) -> str | None:
     return obs.values.index[-1].date().isoformat() if len(obs.values) else None
 

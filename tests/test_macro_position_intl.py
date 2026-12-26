@@ -285,6 +285,22 @@ def test_policy_breadth_counts_hikers_minus_cutters(tmp_path: Path) -> None:
     assert np.isnan(known["1998-12-31"])  # before the ECB
 
 
+def test_world_trade_table(tmp_path: Path) -> None:
+    months = pd.date_range("2022-01-01", "2026-10-01", freq="MS")
+    trade = pd.Series(100.0, index=months)
+    trade["2026-08-01":] = [101.0, 102.0, 106.0]
+    flat = pd.Series(100.0, index=months)
+    flat["2026-10-01"] = 99.99
+    folder = tmp_path / "macro" / "cpb" / "wtm"
+    folder.mkdir(parents=True)
+    pd.DataFrame({"trade": trade, "production": flat, "price": trade}).rename_axis("date").reset_index(
+        ).to_parquet(folder / "20261224T120000Z.parquet", index=False)
+    table = intl.world_trade(Context(intl.INPUTS, "2026-12-24", root=tmp_path))
+    assert "2026-10" in table.title and "2026-10 的数" in table.note
+    assert table.rows[0] == ["世界商品贸易量", 106.0, 3.9, 3.0, 6.0, "6.0（2026-10）", "0.0（2026-07）"]
+    assert str(table.rows[1][2]) == "0.0"  # not "-0.0"
+
+
 def test_factor_set_is_consistent() -> None:
     fs = intl.FACTOR_SET
     ids = [f.id for f in fs.factors]

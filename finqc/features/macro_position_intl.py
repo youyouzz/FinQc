@@ -38,7 +38,8 @@ Friday); the BoJ balance sheet early in the next month (10); Japan CPI on the th
 Friday (25); UK CPI on the third Wednesday (23); UK unemployment (three months centred on the month) as
 late as ~11 weeks while the ONS Labour Force Survey runs late (80, staleness cap 115 days);
 Japan's unemployment via the OECD copy on FRED about ten weeks (70, cap 110); OECD monthly
-long-term rates about six weeks (40). Local ETF closes are known at each session's close.
+long-term rates about six weeks (40); the CPB World Trade Monitor from 54 days after its month
+(October 2026 came out 12-24). Local ETF closes are known at each session's close.
 """
 
 from __future__ import annotations
@@ -65,7 +66,9 @@ from finqc.features.macro_position import (
     Pillar,
     kchange,
     kcoalesce,
+    one_decimal,
     stored,
+    three_year_range,
 )
 
 R = pit.Release
@@ -135,6 +138,11 @@ INPUTS: tuple[Input, ...] = (
     Input.of("xc_ust10", mi.UST10, "A"),
     Input.of("xc_tips10", mi.TIPS10, "A"),
     Input.of("xc_core_cpi", mi.US_CORE_CPI, "B"),
+    # --- world: read by one decomposition table, not by any factor
+    *(_in(key, "cpb", "wtm", R("M", 54), "B", "CPB World Trade Monitor, revised every month",
+          column=column, max_age=100)
+      for key, column in (("xc_trade", "trade"), ("xc_production", "production"),
+                          ("xc_trade_price", "price"))),
 )
 
 
@@ -449,6 +457,26 @@ def policy_table(ctx: Context) -> Decomposition:
     )
 
 
+def world_trade(ctx: Context) -> Decomposition:
+    """World goods trade and industrial output in volume: whether weak orders or strong export
+    receipts in one country are the world's story, and how much of the receipts is price."""
+    rows: list[list[object]] = []
+    for key, label in (("xc_trade", "世界商品贸易量"), ("xc_production", "世界工业产量"),
+                       ("xc_trade_price", "世界贸易单价（美元）")):
+        obs = ctx.obs(key)
+        yoy = obs.pct(12)
+        rows.append([label, *(one_decimal(x.values.iloc[-1]) for x in (
+            obs, obs.pct(1), obs.rolling(3).pct(3), yoy)), *three_year_range(yoy)])
+    month = f"{obs.values.index[-1]:%Y-%m}"
+    return Decomposition(
+        "xc_world_trade", f"全球商品贸易和工业产量（荷兰经济政策分析局 CPB，{month}）",
+        ["季调指数", "2021 = 100", "环比 %", "近三个月比前三个月 %", "同比 %", "同比近三年最高", "同比近三年最低"],
+        rows,
+        note=f"约晚两个月公布，每期都会回修前几个月。这里是 {month} 的数，PMI 通常已经到下一个月，并排写时注明月份，不能写成同期背离。"
+             "只含货物，不含服务；工业产量按各国工业产出加权，不含建筑。出口金额 = 货量 × 单价，金额高不等于货量多。只列读数，不投票。",
+    )
+
+
 PILLARS: dict[str, Pillar] = {
     "ea_pol": Pillar("ea_pol", "政策与利率", "checklist", "偏紧", "偏松", region="ea"),
     "ea_inf": Pillar("ea_inf", "通胀", "checklist", "偏热", "偏冷", region="ea"),
@@ -470,7 +498,7 @@ FACTOR_SET = FactorSet(
     factors=FACTORS,
     checks=CHECKS,
     alerts=ALERTS,
-    decompositions=(policy_table,),
+    decompositions=(policy_table, world_trade),
     pillars=PILLARS,
     loaders=LOADERS,
 )
