@@ -35,6 +35,7 @@ TOPICS = {
     "topic:cn_employment": "就业",
     "topic:cn_income": "收入与消费",
     "topic:cn_property": "房地产",
+    "topic:cn_industry": "工业企业",
     "topic:cn_trade": "外贸",
 }
 
@@ -61,7 +62,10 @@ FIELDS = {
         "gov_bonds_yoy",
         "interbank_rate",
         "repo_rate",
+        "gov_bond_net_ytd",
+        "real_rmb_loans_ytd",
     ),
+    "pbc_household": ("hh_ml_consumer",),
     "mof_fiscal": (
         "fiscal_revenue",
         "fiscal_spending",
@@ -121,7 +125,11 @@ FIELDS = {
         "property_investment_yoy",
         "home_sales_yoy",
         "home_sales_area_yoy",
+        "new_starts_yoy",
+        "unsold_area_yoy",
     ),
+    "nbs_property": ("property_deposits_yoy",),
+    "nbs_profit": ("profit_ytd_yoy", "finished_inventory_yoy"),
     "nbs_quarter": ("gdp_yoy", "income", "income_median", "consumption"),
     "customs_trade": ("exports_yoy", "imports_yoy", "trade_balance", "trade_balance_ytd"),
 }
@@ -136,6 +144,22 @@ SINGLE_MONTHS = {
     "cn:pbc_money.household_loans_ytd": "household_loans_ytd",
     "cn:nbs_month.investment_yoy": "investment",
     "cn:nbs_month.home_sales_yoy": "home_sales",
+}
+# Spending one month at a time, both budgets side by side, against the last two months together.
+_SPENDING = {
+    "budget_spending_month": ("一般公共预算支出单月同比", "fiscal_spending"),
+    "fund_spending_month": ("政府性基金支出单月同比", "fund_spending"),
+}
+# Later rows, for reading only. The China report has each release in full.
+_REFERENCE = _SPENDING.keys() | {
+    "cn:pbc_money.gov_bond_net_ytd",
+    "cn:pbc_money.real_rmb_loans_ytd",
+    "cn:pbc_household.hh_ml_consumer",
+    "cn:nbs_month.new_starts_yoy",
+    "cn:nbs_month.unsold_area_yoy",
+    "cn:nbs_property.property_deposits_yoy",
+    "cn:nbs_profit.profit_ytd_yoy",
+    "cn:nbs_profit.finished_inventory_yoy",
 }
 
 
@@ -222,7 +246,7 @@ _LOCAL = {
     "uk_10y": Market("英国国债 10 年即期", mi.UK_GILT10),
 }
 MARKETS = _REGULAR | _CASH | _LOCAL
-READ_ONLY = _CASH.keys() | _LOCAL.keys()
+READ_ONLY = _CASH.keys() | _LOCAL.keys() | _REFERENCE
 INPUTS = tuple(dict.fromkeys(
     raw for spec in (_REGULAR | _CASH).values() for raw in spec.inputs
 ))
@@ -384,7 +408,7 @@ def _context(feed: str, records: dict, when: datetime) -> dict:
 
 
 def official_topic(feed: str, field: str) -> str:
-    if feed == "pbc_money":
+    if feed in ("pbc_money", "pbc_household"):  # not local government debt
         return RATES if field in ("interbank_rate", "repo_rate") else MONEY
     return "topic:cn_" + FEEDS[feed]["fields"][field][2]
 
@@ -440,6 +464,57 @@ def _latest_month(records: dict, period: str, key: str, unit: str) -> dict:
     return dict(result, estimated=rate is not None) if "value" in result else {}
 
 
+def _spent(records: dict, amount: str, last: str, before: str) -> tuple[float | None, str]:
+    """Growth of the spending after `before` up to `last`, or why there is none.
+
+    Same rule as the China report: each year-to-date total must reproduce the announced growth,
+    since the ministry restates last year's base without printing it."""
+    pairs = []
+    for p in (last, before):
+        values = records.get(p, {}).get("values", {})
+        total, announced = values.get(amount), values.get(amount + "_yoy")
+        base = records.get(_year_ago(p), {}).get("values", {}).get(amount)
+        if None in (total, announced, base):
+            return None, "尚未取得"
+        growth = percent_change(total, base)
+        if growth is None or abs(growth - announced) > 0.1 + 1e-9:
+            return None, "基数与公报同比对不上"
+        pairs.append((total, base))
+    (total, base), (total_before, base_before) = pairs
+    return percent_change(total - total_before, base - base_before), "基数非正"
+
+
+def _spending(records: dict, common: dict, rows: dict) -> None:
+    period = common.get("period")
+    month = int(period[5:]) if period else 0
+    for code, (label, amount) in _SPENDING.items():
+        row = dict(
+            common,
+            topic=FISCAL,
+            label=label,
+            unit="%",
+            comparison="近两月合计同比（%）",
+            subjects=[f"cn:mof_fiscal.{amount}"],
+        )
+        rows[code] = row
+        value, note = None, "尚未取得"
+        if month > 2:
+            before = _previous(period, "M")
+            value, note = _spent(records, amount, period, before)
+            if month > 3:
+                two, why = _spent(records, amount, period, _previous(before, "M"))
+            else:
+                two, why = None, "2 月未单独公布"
+            row.update({"change": two} if two is not None else {"note": why})
+        elif month:
+            note = "1 至 2 月合并公布，不拆"
+        if value is None:
+            row.pop("change", None)
+            row.update(status="missing", note=note)
+        else:
+            row["value"] = value
+
+
 def _official(data: dict, when: datetime, rows: dict) -> None:
     for feed, fields in FIELDS.items():
         records = data.get(feed, {})
@@ -462,6 +537,8 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
             rows[key] = row
             if field not in latest:
                 row["status"] = "missing"
+                if key in _REFERENCE:
+                    row["note"] = "尚未取得"
                 continue
             value = latest[field]
             row["value"] = value
@@ -492,7 +569,16 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
                 if field in prior:
                     row["change"] = value - prior[field]
                     _base(row, records[previous], prior[field])
-            elif field in ("household_loans_ytd", "trade_balance", "trade_balance_ytd"):
+            elif field == "gov_bond_net_ytd":
+                row["comparison"] = "公报同比增减（亿元）"
+                if (announced := latest.get("gov_bond_net_yoy_diff")) is not None:
+                    row["change"] = announced
+            elif field in (
+                "household_loans_ytd",
+                "real_rmb_loans_ytd",
+                "trade_balance",
+                "trade_balance_ytd",
+            ):
                 row["comparison"] = f"较上年同期（{unit}）"
                 if field in year:
                     row["change"] = value - year[field]
@@ -531,6 +617,8 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
             if prior_value is not None:
                 row["change"] = value - prior_value
                 _base(row, records[annual if ytd else previous], prior_value)
+        if feed == "mof_fiscal":
+            _spending(records, common, rows)
 
 
 # Each calculation takes both legs from one release with the same statistical period.

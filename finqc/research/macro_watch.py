@@ -59,7 +59,13 @@ HEADLINES = {
         "cn:pbc_money.household_loans_ytd",
     ),
     indicators.RATES: ("cn_10y", "cn_us", "us_curve", "hk_hibor"),
-    indicators.FISCAL: ("gap", "interest_share", "cn:mof_fiscal.land_revenue"),
+    indicators.FISCAL: (
+        "gap",
+        "interest_share",
+        "cn:mof_fiscal.land_revenue",
+        "budget_spending_month",
+        "fund_spending_month",
+    ),
     indicators.TAX: (
         "cn:mof_fiscal.tax_revenue",
         "cn:mof_fiscal.vat",
@@ -81,6 +87,11 @@ HEADLINES = {
     "topic:cn_property": (
         "cn:nbs_month.home_sales_yoy",
         "cn:nbs_month.home_sales_area_yoy",
+        "cn:nbs_month.new_starts_yoy",
+    ),
+    "topic:cn_industry": (
+        "cn:nbs_profit.profit_ytd_yoy",
+        "cn:nbs_profit.finished_inventory_yoy",
     ),
     "topic:cn_trade": (
         "cn:customs_trade.exports_yoy",
@@ -490,7 +501,7 @@ def comparison(row: dict, brief: bool = False) -> str:
         return "，".join(parts) or "无可比报价"
     value = row.get("change")
     if value is None:
-        text = "缺可比基期"
+        text = row.get("note", "缺可比基期")
     elif row["comparison"] == "原值同比（%）":
         text = f"同比 {value:+.2f}%"
     else:
@@ -501,6 +512,8 @@ def comparison(row: dict, brief: bool = False) -> str:
 
 def _status(row: dict) -> str:
     state = STATE[row["state"]]
+    if row["state"] == "missing":
+        state = row.get("note", state)
     if row.get("waiting"):
         pending = "待 " + row["waiting"]
         return state + "，" + pending if row["status"] != "ok" else pending
@@ -579,11 +592,15 @@ def render(panel: dict, *, compact: bool = False, preview: bool = False) -> str:
             )
         if preview:
             status = f"{sum('value' in rows[k] for k in grouped[topic])}/{len(grouped[topic])}"
-        lines.append(f"|{title}|{'<br>'.join(summary) or '缺数据'}|{status}|")
+        empty = rows[HEADLINES[topic][0]].get("note", "缺数据")
+        lines.append(f"|{title}|{'<br>'.join(summary) or empty}|{status}|")
     lines.extend([
         "",
         "美国核心 CPI、德国和日本 10 年国债收益率没有定期抓取，仅随位置图取数更新。"
         + "美欧日英其余通胀与就业数据例行月检时取一次，官网可能已有新一期。",
+        "",
+        "两本预算的单月支出由累计数相减，累计同比与公报相差超过 0.1 个百分点时不列。"
+        + "政府性基金支出可能含银行注资。工业企业的行业拆分、价格与利润率见中国公报报告“工业企业”一章。",
         "", *_yuan_table(panel["yuan"]), *_hk_notes(rows),
         *_spread_table(rows, panel["spreads"]),
     ])

@@ -586,3 +586,87 @@ def test_pending_yuan_rate_explains_why_only_the_cash_table_reuses_it(tmp_path):
     assert "break_even" in panel["yuan"]["rows"][0]
     assert "spread_bp" not in next(s for s in panel["spreads"] if s["currency"] == "人民币")
     assert "现金表沿用未过期值，利差表暂停计算人民币利差" in review.render(panel)
+
+
+def _fiscal(spending, growth):
+    """Year-to-date totals of both budgets, with the announced growth of each."""
+    values = {"fiscal_spending": spending, "fund_spending": spending / 10}
+    return values if growth is None else values | {f"{k}_yoy": growth for k in values}
+
+
+def test_spending_months_stand_side_by_side_and_skip_unusable_bases(tmp_path):
+    records = {
+        "2025-09": _fiscal(1000, None),
+        "2025-10": _fiscal(1100, None),
+        "2025-11": _fiscal(1200, None),
+        "2026-09": _fiscal(1000, 0.0),
+        "2026-10": _fiscal(1120, 1.8),
+        "2026-11": _fiscal(1212, 1.0),
+    }
+    bulletin(tmp_path, "mof_fiscal", records)
+    packet = review.build(NOW, tmp_path)
+    for key in ("budget_spending_month", "fund_spending_month"):
+        row = packet["rows"][key]
+        assert row["value"] == pytest.approx(-8) and row["change"] == pytest.approx(6)
+        assert review.comparison(row) == "近两月合计同比 +6.00 %"
+    text = review.render(packet, preview=True)
+    first, second = "一般公共预算支出单月同比 -8%", "政府性基金支出单月同比 -8%"
+    assert text.index(first) < text.index(second)
+
+    # The ministry restated last year's base: no growth of its own is made up.
+    records["2026-10"] = _fiscal(1120, 3.0)
+    bulletin(tmp_path, "mof_fiscal", records, NOW)
+    row = review.build(NOW, tmp_path)["rows"]["fund_spending_month"]
+    assert "value" not in row and row["note"] == "基数与公报同比对不上"
+
+
+@pytest.mark.parametrize(
+    ("last", "value", "note"),
+    [("2026-02", None, "1 至 2 月合并公布，不拆"), ("2026-03", 20.0, "2 月未单独公布")],
+)
+def test_combined_months_are_never_split(tmp_path, last, value, note):
+    records = {
+        "2025-02": _fiscal(200, None),
+        "2025-03": _fiscal(300, None),
+        "2026-02": _fiscal(200, 0.0),
+        "2026-03": _fiscal(320, 6.7),
+    }
+    bulletin(tmp_path, "mof_fiscal", {p: v for p, v in records.items() if p <= last})
+    row = review.build(NOW, tmp_path)["rows"]["budget_spending_month"]
+    assert row.get("value") == (value and pytest.approx(value))
+    assert row["note"] == note and "change" not in row
+
+
+def test_reference_rows_inform_without_reminders(tmp_path):
+    added = watch._REFERENCE
+    assert len(added) == 10
+    empty = review.build(NOW, tmp_path)
+    assert {empty["rows"][k]["note"] for k in added} == {"尚未取得"}
+    # Rows that were here before keep their wording.
+    assert not [k for k, row in empty["rows"].items() if "note" in row and k not in added]
+    text = review.render(empty)
+    assert "|工业企业|尚未取得|—|" in text and "房地产（尚未取得、缺数）" in text
+
+    year = {"gov_bond_net_ytd": 12.0, "real_rmb_loans_ytd": 15.0}
+    feeds = {
+        "pbc_money": ({"gov_bond_net_ytd": 11.6, "gov_bond_net_yoy_diff": -3692.0,
+                       "real_rmb_loans_ytd": 14.2}, year),
+        "pbc_household": ({"hh_ml_consumer": 98.0}, {"hh_ml_consumer": 100.0}),
+        "nbs_month": ({"new_starts_yoy": -24.8, "unsold_area_yoy": -1.0}, {}),
+        "nbs_property": ({"property_deposits_yoy": -17.0}, {}),
+        "nbs_profit": ({"profit_ytd_yoy": 3.0, "finished_inventory_yoy": 4.0}, {}),
+    }
+    for feed, (latest, before) in feeds.items():
+        records = {"2025-10": before, "2026-10": latest}
+        bulletin(tmp_path, feed, {p: v for p, v in records.items() if v}, EARLIER)
+    prior = review.build(EARLIER, tmp_path)
+    rows = prior["rows"]
+    assert rows["cn:pbc_money.gov_bond_net_ytd"]["change"] == -3692
+    assert rows["cn:pbc_money.real_rmb_loans_ytd"]["change"] == pytest.approx(-0.8)
+    household = rows["cn:pbc_household.hh_ml_consumer"]
+    assert household["change"] == pytest.approx(-2) and household["topic"] == watch.MONEY
+    for feed, (latest, _) in feeds.items():
+        bulletin(tmp_path, feed, {"2026-10": {k: v + 1 for k, v in latest.items()}}, NOW)
+    current = review.build(NOW, tmp_path, prior)
+    changed = {k for k, row in current["rows"].items() if row["state"] == "revision"}
+    assert changed and changed <= added and not current["alerts"]

@@ -422,7 +422,7 @@ def china_tables(panel: dict, *, checks_only: bool = False) -> list[str]:
         "|---|---|---|---:|---|",
     ]
     if checks_only:
-        lines = ["## 中国官方公报核对", "", "各项读数见宏观跟踪。下列为缺失公报及与其他来源的差异。"]
+        lines = ["## 中国官方公报核对", "", "多数读数见宏观跟踪，其余在快照 `china_macro` 和中国公报报告。下列为缺失公报及与其他来源的差异。"]
     for feed, fields in official.MONTHLY.items():
         row = panel["releases"].get(feed)
         if not row:

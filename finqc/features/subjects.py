@@ -208,12 +208,9 @@ def _generated() -> dict[str, dict[str, Any]]:
     for market in macro_watch.MARKETS.values():
         for raw in market.inputs:
             _link(cat, market.topic, raw_id(raw.source, raw.series, raw.column))
-    for field in macro_watch.FIELDS["pbc_money"]:
-        _link(
-            cat,
-            macro_watch.official_topic("pbc_money", field),
-            china_id("pbc_money", field),
-        )
+    for feed in ("pbc_money", "pbc_household"):
+        for field in macro_watch.FIELDS[feed]:
+            _link(cat, macro_watch.official_topic(feed, field), china_id(feed, field))
     for feed, definitions in macro_watch.CALCULATIONS.items():
         for _, _, topic, left, right, _ in definitions:
             for field in (left, right):
