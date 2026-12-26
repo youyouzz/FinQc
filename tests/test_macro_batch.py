@@ -228,3 +228,38 @@ def test_position_refresh_keeps_a_large_file_for_days(tmp_path, monkeypatch):
     assert not refresh().get("reused") and len(reads) == 3
     next((tmp_path / "macro/bea/fixed_investment").glob("*.parquet")).unlink()
     assert not refresh().get("reused") and len(reads) == 4
+
+
+@pytest.mark.parametrize("tail", [b"\xff", b'{"source": "bea", "ser'])
+def test_a_damaged_log_only_costs_a_new_download(tmp_path, monkeypatch, capsys, tail):
+    """The large file is looked up before anything is fetched: nothing there may stop the rest."""
+    reads = []
+
+    def source(name: str, series: str) -> macro.Source:
+        columns = macro.SOURCES[name].columns
+
+        def fetch(_: str) -> macro.Fetched:
+            reads.append(name)
+            row = {"date": [datetime(2026, 7, 1).date()], **{c: [1.0] for c in columns}}
+            return f"fake:{name}", pd.DataFrame(row)
+
+        return macro.Source(columns, (series,), fetch)
+
+    fake = {"bea": source("bea", "fixed_investment"), "fred": source("fred", "DGS10")}
+    monkeypatch.setattr(macro, "SOURCES", fake)
+    monkeypatch.delenv(macro_batch.ENV, raising=False)
+
+    def refresh() -> list[str]:
+        reads.clear()
+        assert [r for r in macro_position.fetch(["us"], tmp_path) if r["ok"]]
+        return sorted(reads)
+
+    assert refresh() == ["bea", "fred"] and refresh() == ["fred"]
+    log_path = tmp_path / "macro/bea/fixed_investment/fetch.jsonl"
+    log_path.write_bytes(log_path.read_bytes() + tail)
+    capsys.readouterr()
+    assert refresh() == ["bea", "fred"]
+    assert "unreadable last line in the fetch log of bea/fixed_investment" in capsys.readouterr().err
+    # The new line stands by itself, so the next run can use it.
+    assert refresh() == ["fred"]
+    assert json.loads(log_path.read_bytes().splitlines()[-1])["series"] == "fixed_investment"

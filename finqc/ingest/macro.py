@@ -549,8 +549,11 @@ def store(
         record["lost"] = sorted(losses)
     if batch:
         record["batch"] = batch
-    with (directory / "fetch.jsonl").open("a") as log:
-        log.write(json.dumps(record) + "\n")
+    log_path = directory / "fetch.jsonl"
+    # A line cut short by a crash must not swallow this one.
+    whole = not log_path.exists() or log_path.read_bytes()[-1:] in (b"", b"\n")
+    with log_path.open("a") as log:
+        log.write(("" if whole else "\n") + json.dumps(record) + "\n")
     return record
 
 

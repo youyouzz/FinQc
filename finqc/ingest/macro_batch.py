@@ -72,16 +72,20 @@ def current(now: datetime, environ: Mapping[str, str] = os.environ) -> Batch | N
 
 
 def last_record(directory: Path) -> dict[str, Any] | None:
-    """The last fetch log line of a series, or None if missing or unreadable."""
+    """The last fetch log line of a series, or None if missing or unreadable.
+
+    A damaged line, in its text or its encoding, only means that the series is fetched again."""
     try:
-        lines = (directory / "fetch.jsonl").read_text().splitlines()
+        lines = (directory / "fetch.jsonl").read_bytes().splitlines()
     except OSError:
         return None
     if not lines:
         return None
     try:
-        record = json.loads(lines[-1])
-    except ValueError:
+        record = json.loads(lines[-1].decode())  # UnicodeDecodeError is a ValueError too
+    except ValueError as error:
+        name = f"{directory.parent.name}/{directory.name}"
+        print(f"macro: unreadable last line in the fetch log of {name}: {error}", file=sys.stderr)
         return None
     return record if isinstance(record, dict) else None
 
