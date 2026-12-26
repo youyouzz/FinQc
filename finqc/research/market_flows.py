@@ -82,6 +82,12 @@ def refresh(root: Path, selection: str) -> dict[str, str]:
     return failed
 
 
+def _one_day(window: dict) -> bool:
+    """The largest day alone makes up most of the net amount."""
+    day = window["net"] - window["excluding_largest"]
+    return abs(day) >= ONE_DAY * abs(window["net"])
+
+
 def _change(old: dict, new: dict) -> str | None:
     if "net" not in old or old["end"] > new.get("end", old["end"]):
         return None
@@ -91,11 +97,13 @@ def _change(old: dict, new: dict) -> str | None:
         return "同一窗口净额修订" if old["net"] != new["net"] else None
     if old["flips"] or new["flips"]:
         return None
+    # The table marks these windows as unfit for a direction, so the reminder says so too.
+    note = "，但集中于一日，不作方向判断" if _one_day(old) or _one_day(new) else ""
     if old["net"] * new["net"] < 0 and abs(new["intensity"]) >= MIN_TURN:
-        return "20 日净额转正" if new["net"] > 0 else "20 日净额转负"
+        return ("20 日净额转正" if new["net"] > 0 else "20 日净额转负") + note
     delta = new["intensity"] - old["intensity"]
     if abs(delta) >= INTENSITY_MOVE:
-        return f"20 日净创设强度变化 {delta * 100:+.2f} 个百分点"
+        return f"20 日净创设强度变化 {delta * 100:+.2f} 个百分点{note}"
     return None
 
 
@@ -187,6 +195,39 @@ def _failures(packet: dict) -> str:
     return "未更新：" + "；".join(parts) + "。" if parts else ""
 
 
+def calendar_notes(packet: dict) -> dict[str, str]:
+    """By market, a trading calendar that ended before the cutoff, so later days have no window.
+
+    The mainland one is stored to the end of a year. The others come with the market update and
+    can end just before a holiday, so they count only when a product is waiting for them."""
+    when = datetime.fromisoformat(packet["as_of"])
+    notes = {}
+    for market, currency, name, remedy in (
+        ("cn", "CNY", "A 股", "需更新日历"),
+        ("hk", "HKD", "港股", "随港股行情一起更新"),
+        ("us", "USD", "美股", "随美股行情一起更新"),
+    ):
+        last = packet.get("calendars", {}).get(market, "9999")
+        if last and last >= str(pit.closed_day(market, when)):
+            continue
+        waiting = any(
+            item.get("status") == "calendar"
+            for row in packet["groups"].values()
+            if row["currency"] == currency
+            for item in (
+                row["quote"],
+                *row.get("other_quotes", {}).values(),
+                *row.get("sources", {}).values(),
+            )
+        )
+        if market == "cn" or waiting:
+            until = f"只到 {last}" if last else "缺失"
+            notes[market] = (
+                f"{name}交易日历{until}，此后的报价和份额无法核对窗口，{remedy}。"
+            )
+    return notes
+
+
 def _state(row: dict, symbol: str) -> str:
     item = row.get("20", {}).get("products", {}).get(symbol, {})
     flag = item.get("status", row["sources"][symbol]["status"])
@@ -208,7 +249,7 @@ def _group_line(row: dict, products: list[str], price_day: str, cash_day: str) -
     net, largest = "、".join(sorted({_state(row, s) for s in products})), "—"
     if "net" in full:
         day = full["net"] - full["excluding_largest"]
-        star = "＊" if abs(day) >= ONE_DAY * abs(full["net"]) else ""
+        star = "＊" if _one_day(full) else ""
         net = _money(full) + star + _dated(full["end"], cash_day)
         largest = f"{full['largest_day'][5:]} {day / 1e8:+,.1f}"
     counts = [
@@ -342,6 +383,8 @@ def render(packet: dict, *, compact: bool = False) -> str:
     ]
     if failures := _failures(packet):
         lines += [failures, ""]
+    if notes := calendar_notes(packet):
+        lines += ["".join(notes.values()), ""]
     ici = packet["ici"]
     if ici["status"] == "ok":
         lines += [

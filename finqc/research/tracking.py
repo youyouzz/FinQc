@@ -7,8 +7,11 @@ Rules:
 - A note without ``follows`` opens an independent question (a thread) on its instrument; one
   instrument may carry several open threads. ``follows`` continues ("followup") or corrects
   ("correction") the latest note of a thread. Threads never fork and never change instrument.
-- The current judgement of a thread is its latest note at the cutoff. ``due`` lists current
-  "open" notes whose ``next_review`` has come, or which wait for ``next_event`` without a date.
+- The current judgement of a thread is its latest note at the cutoff. An "open" one is due when its
+  ``next_review`` has come or, without a date, after ``IDLE_DAYS`` without a new record. The local
+  universe file may set another number as ``idle_days``. The weekly brief and ``due`` share this rule.
+  ``due --as-of`` takes the number that was known then, from that file or from the packet of the time.
+  ``due`` also lists what waits for a ``next_event`` without a date, marked as not due yet.
 - ``created_at`` is the real clock at writing time and cannot be supplied. Reads keep only packets
   and notes made by the cutoff, through ``archive.records`` and ``pit.local_record``.
 """
@@ -31,7 +34,7 @@ from finqc.features import pit, subjects
 from finqc.research import archive, evidence, report_index
 from finqc.research.archive import LOCAL
 
-VERSION = "research-tracking@2"
+VERSION = "research-tracking@2"  # the stored record; the due rule belongs to reviews.VERSION
 READABLE = {VERSION, "research-tracking@1"}
 KIND = "research"
 STATUSES = ("open", "confirmed", "refuted", "closed")
@@ -54,6 +57,8 @@ FIELDS |= {*TEXTS, *LISTS}
 PACKET = re.compile(r"\d{8}T\d{6}-research")
 IDENT = re.compile(r"[A-Za-z0-9][^\s/\\]*")
 LIMIT, ITEMS = 4000, 50
+IDLE_DAYS = 28
+UNIVERSE = "universe.private.json"
 
 
 def _now() -> datetime:
@@ -111,33 +116,86 @@ def _notes(folder: Path, when: datetime) -> list[dict[str, Any]]:
 def history(
     folder: Path, when: datetime, instrument_id: str | None = None
 ) -> list[dict[str, Any]]:
-    """Notes visible at ``when``, newest first; ``current`` marks the latest note of each thread."""
+    """Notes visible at ``when``, newest first; ``current`` marks the latest note of each thread.
+
+    With ``instrument_id``, whole threads on that subject or watching it in any of their notes."""
     seen: set[str] = set()
     result = []
     for note in _notes(folder, when):
-        current = note["thread"] not in seen
+        result.append(dict(note, current=note["thread"] not in seen))
         seen.add(note["thread"])
-        if instrument_id is None or note["instrument_id"] == instrument_id:
-            result.append(dict(note, current=current))
-    return result
+    if instrument_id is None:
+        return result
+    threads = {
+        n["thread"]
+        for n in result
+        if instrument_id in (n["instrument_id"], *n.get("watch", []))
+    }
+    return [n for n in result if n["thread"] in threads]
 
 
-def due(folder: Path, when: datetime, day: date | None = None) -> list[dict[str, Any]]:
-    """Open current notes to check by ``day``: dated reviews first, then undated events."""
+def idle_limit(universe: dict[str, Any]) -> int:
+    """Days without a record after which an undated question comes due."""
+    value = universe.get("idle_days", IDLE_DAYS)
+    if type(value) is not int or value < 1:
+        raise ValueError("idle_days must be a positive whole number")
+    return value
+
+
+def limit_at(folder: Path, when: datetime) -> tuple[int, str | None]:
+    """The idle limit as known at the cutoff, and a note where nothing recorded it.
+
+    The local file counts if it already stood then. Later, only the packets can tell."""
+    local = folder / UNIVERSE
+    if not local.exists():
+        return IDLE_DAYS, None
+    if local.stat().st_mtime <= when.timestamp():
+        return idle_limit(pit.local_record(local, when)), None
+    packet = archive.previous(folder, KIND, when) or {}
+    if limit := packet.get("tracking", {}).get("idle_limit"):
+        return limit, None
+    return IDLE_DAYS, (
+        f"no idle limit on record at the cutoff, using the default of {IDLE_DAYS} days"
+    )
+
+
+def standing(
+    note: dict[str, Any], notes: list[dict[str, Any]], day: date, limit: int
+) -> dict[str, Any]:
+    """Whether a current note is due, how long it has been idle, and whether nothing in its
+    thread ever said what would prove it wrong."""
+    made, review = note.get("created_at"), note.get("next_review")
+    idle = (day - _time(made).astimezone(LOCAL).date()).days if made else 0
+    return {
+        "due": date.fromisoformat(review) <= day if review else idle >= limit,
+        "idle_days": idle,
+        "untestable": not any(
+            n.get("counter_evidence") for n in notes if n["thread"] == note["thread"]
+        ),
+    }
+
+
+def due(
+    folder: Path, when: datetime, day: date | None = None, limit: int = IDLE_DAYS
+) -> list[dict[str, Any]]:
+    """Open current notes to check by ``day``: dated reviews first, then the undated ones."""
     day = day or when.astimezone(LOCAL).date()
-    items = [
-        n
-        for n in history(folder, when)
-        if n["current"]
-        and n["status"] == "open"
-        and (
-            date.fromisoformat(n["next_review"]) <= day
-            if n["next_review"]
-            else bool(n["next_event"])
-        )
-    ]
+    notes = history(folder, when)
+    items = []
+    for note in notes:
+        if not note["current"] or note["status"] != "open":
+            continue
+        state = standing(note, notes, day, limit)
+        if state["due"] or (note["next_event"] and not note["next_review"]):
+            items.append(note | state)
     return sorted(
-        items, key=lambda n: (n["next_review"] is None, n["next_review"] or "")
+        items,
+        key=lambda n: (
+            n["next_review"] is None,
+            n["next_review"] or "",
+            not n["due"],
+            n["created_at"],
+        ),
     )
 
 
@@ -352,7 +410,9 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("history", "due"):
         command = commands.add_parser(name)
         command.add_argument("--as-of", help="cutoff time, ISO; default now")
-    commands.choices["history"].add_argument("--instrument", "--subject")
+    commands.choices["history"].add_argument(
+        "--instrument", "--subject", help="threads on this subject or watching it"
+    )
     commands.choices["due"].add_argument(
         "--on", help="review date, ISO; default cutoff date"
     )
@@ -370,7 +430,11 @@ def main(argv: list[str] | None = None) -> int:
             result = history(folder, _cutoff(args.as_of), args.instrument)
         else:
             day = date.fromisoformat(args.on) if args.on else None
-            result = due(folder, _cutoff(args.as_of), day)
+            when = _cutoff(args.as_of)
+            limit, note = limit_at(folder, when)
+            if note:
+                print(f"note: {note}", file=sys.stderr)
+            result = due(folder, when, day, limit)
     except json.JSONDecodeError:
         return _fail("invalid JSON")
     except PermissionError as exc:

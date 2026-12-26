@@ -14,7 +14,8 @@ import pandas as pd
 from finqc.features import instruments, monitor, pit
 from finqc.features import macro_inputs as mi
 
-VERSION = "market_flows@2"
+#: @3: a quote past the end of the trading calendar says so, instead of an incomplete window.
+VERSION = "market_flows@3"
 WINDOWS = (5, 20)
 YEAR = 252  # sessions
 CURRENCY = {"cn": "CNY", "us": "USD", "hk": "HKD"}
@@ -162,7 +163,8 @@ def _quote(
     if _stale(day, closed, calendar):
         return {k: quote[k] for k in ("day", "source", "vintage")} | {"status": "stale"}
     # A suspension or a missing row must not lengthen one leg of a comparison.
-    if calendar is not None and len(calendar):
+    # An empty calendar is one that should be there: it cannot vouch for any window.
+    if calendar is not None:
         sessions = calendar[calendar <= pd.Timestamp(quote["day"])]
         for n, key in zip(WINDOWS, ("week", "twenty")):
             if (
@@ -172,6 +174,8 @@ def _quote(
             ):
                 quote.pop(key, None)
                 quote.pop(key + "_start", None)
+        if calendar.empty or day > calendar[-1].date():
+            return dict(quote, status="calendar")
     return dict(quote, status="ok" if "twenty" in quote else "gap")
 
 
@@ -354,6 +358,10 @@ def panel(
         "version": VERSION,
         "instruments_version": instruments.version(),
         "as_of": when.isoformat(),
+        "calendars": {
+            market: str(days[-1].date()) if len(days) else None
+            for market, days in calendars.items()
+        },
         "groups": rows,
         "comparisons": comparisons(rows),
         "ici": _ici(when, root),

@@ -483,7 +483,7 @@ def test_pink_sheet_keeps_missing_months_and_publication_lag(
         6: {"A": "2024M11", "B": "20", "E": "100"},
         7: {"A": "2025M09", "B": "21", "E": "101"},
         8: {"A": "2025M10", "B": "22", "E": "..."},
-        9: {"A": "2025M11", "B": "23", "E": "110"},
+        9: {"A": "2025M11", "B": "23", "C": "9000", "D": "70", "E": "110"},
         10: {"A": "2025M12", "B": "99", "E": "999"},
     }
     monkeypatch.setattr(macro, "xlsx_grid", lambda *_: grid)

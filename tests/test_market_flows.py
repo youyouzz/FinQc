@@ -207,6 +207,25 @@ def test_exchange_refresh_reports_why_a_fund_or_the_batch_failed(tmp_path, monke
     )
 
 
+def test_exchange_refresh_names_weaker_columns_beside_a_failed_nav(tmp_path, monkeypatch):
+    raw = history().assign(aum=lambda f: f.shares * f.nav)
+    raw["split"] = cn_etf.split_flags(raw)
+    store(tmp_path, "etf", "510300.SH", raw)
+    # Revised net asset values, so the stored fund sizes do not fit them any more.
+    incoming = raw.reset_index().assign(aum=float("nan"))
+    incoming["nav"] = incoming["nav"] * 1.01
+    incoming.attrs.update(source="exchange", nav_error="tushare: HTTP 503")
+    monkeypatch.setattr(cn_etf, "nav_client", lambda: None)
+    monkeypatch.setattr(cn_etf, "fetch_cn", lambda *a, **kw: {"510300.SH": incoming})
+    lost = []
+    failed = etf.update_cn(tmp_path / "macro", {"510300.SH"}, lost)
+    assert failed == {"nav/510300.SH": "tushare: HTTP 503"} and lost == ["etf/510300.SH"]
+    # The same table again is no worse than the last one.
+    lost.clear()
+    etf.update_cn(tmp_path / "macro", {"510300.SH"}, lost)
+    assert not lost
+
+
 def test_quote_and_tic_survive_failed_fetch_without_leaking_local_labels(
     tmp_path, calendar
 ):
@@ -312,6 +331,59 @@ def test_channels_sum_flows_and_scale_positions_by_open_interest(tmp_path):
     assert "（手）|2026-12-21|黄金 -20；" in text and "+25.0（前期 +24.0）" in text
 
 
+def test_a_calendar_that_ran_out_is_named(tmp_path, monkeypatch):
+    days = pd.bdate_range(end="2026-12-23", periods=25)
+    ends = {"cn": "2026-12-22", "us": "2026-12-23"}
+    monkeypatch.setattr(
+        pit,
+        "sessions",
+        lambda market, *, root: days[days <= ends.get(market, "2026-12-23")],
+    )
+    closes = pd.Series(100.0, index=days.rename("date"))
+    store(tmp_path, "csindex", "H00300", closes.to_frame("close"))
+    store(tmp_path, "etf", "510300.SH", history())
+    store(tmp_path, "etf", "SPY.US", history())
+    packet = report.build(NOW, tmp_path, prices={})
+    json.dumps(packet, allow_nan=False)
+    assert packet["calendars"].items() >= ends.items()
+    row = packet["groups"]["csi300"]
+    # The index did close that day. Only the local calendar cannot place it.
+    assert row["quote"]["status"] == "calendar" and "week" not in row["quote"]
+    assert row["sources"]["510300.SH"]["status"] == "calendar"
+    text = report.render(packet, compact=True)
+    note = "A 股交易日历只到 2026-12-22，此后的报价和份额无法核对窗口，需更新日历。"
+    assert note in text and "缺交易日历" in text
+    assert report.calendar_notes(packet) == {"cn": note}  # the US one covers its last session
+    # The US calendar ending before a holiday matters only once a product waits for it.
+    ends["us"] = "2026-12-22"
+    us = report.calendar_notes(report.build(NOW, tmp_path, prices={}))["us"]
+    assert us.startswith("美股交易日历只到 2026-12-22") and "随美股行情一起更新" in us
+    monkeypatch.setattr(pit, "sessions", Mock(side_effect=FileNotFoundError))
+    missing = report.calendar_notes(report.build(NOW, tmp_path, prices={}))
+    assert missing["cn"].startswith("A 股交易日历缺失")
+    assert not report.calendar_notes({"as_of": NOW.isoformat(), "groups": {}})  # older
+
+
+def test_a_missing_calendar_vouches_for_no_window(tmp_path, monkeypatch):
+    days = pd.bdate_range(end="2026-12-23", periods=25)
+    monkeypatch.setattr(pit, "sessions", Mock(side_effect=FileNotFoundError))
+    closes = pd.Series(range(100, 125), index=days.rename("date"), dtype=float)
+    store(tmp_path, "csindex", "H00300", closes.to_frame("close"))
+    row = {"day": "2026-12-23", "clean": "2026-12-24T00:00:00+00:00", "week": 0.2, "twenty": 0.3}
+    row |= {"week_start": "2026-12-16", "twenty_start": "2026-11-25"}
+    packet = report.build(NOW, tmp_path, prices={"SPY.US": row})
+    for key in ("csi300", "sp500"):
+        quote = packet["groups"][key]["quote"]
+        # The last close stands. How many sessions a return spans cannot be told.
+        assert (quote["status"], quote["day"]) == ("calendar", "2026-12-23")
+        assert not {"week", "week_start", "twenty", "twenty_start"} & set(quote)
+        assert f"benchmark:{key}" not in report.covered_benchmarks(packet)
+    s = {"instruments": {}, "prices": {}, "monthly": False, "quarterly": False}
+    agenda = reviews.agenda(s | {"market_flows": packet}, {}, [], NOW)
+    assert not agenda["alerts"]
+    assert set(report.calendar_notes(packet)) == {"cn", "us"}
+
+
 def test_shanghai_holiday_counts_closed_sessions():
     sessions = pd.DatetimeIndex(["2025-09-30", "2025-10-09"])
     assert not flows._stale(date(2025, 9, 30), date(2025, 10, 8), sessions)
@@ -325,14 +397,44 @@ def test_change_distinguishes_revision_sample_turn_and_unstable_direction():
         "end": "2026-12-20",
         "members": ["a"],
         "flips": False,
+        "excluding_largest": 0.5,
     }
-    new = dict(old, net=-2, intensity=-0.02, end="2026-12-21")
+    new = dict(old, net=-2, intensity=-0.02, end="2026-12-21", excluding_largest=-1)
     assert not report._change(old, old)
     assert "转负" in report._change(old, new)
     assert not report._change(old, dict(new, flips=True))
     assert "修订" in report._change(old, dict(new, end=old["end"]))
     assert "暂停" in report._change(old, {})
     assert "强度" in report._change(old, dict(new, net=4, intensity=0.04))
+
+
+def test_change_repeats_the_one_day_warning_of_the_table():
+    old = {
+        "net": 10.0,
+        "intensity": 0.01,
+        "end": "2026-12-20",
+        "members": ["a"],
+        "flips": False,
+        "excluding_largest": 5.0,
+    }
+    # One day supplied 80% of the net amount, exactly where the table puts its star.
+    single = dict(
+        old, net=-10.0, intensity=-0.03, end="2026-12-21", excluding_largest=-2.0
+    )
+    warning = "，但集中于一日，不作方向判断"
+    assert report._change(old, single) == "20 日净额转负" + warning
+    spread = dict(single, excluding_largest=-2.1)
+    assert report._change(old, spread) == "20 日净额转负"
+    # The earlier window counts as well: its direction is what the turn is measured from.
+    assert report._change(dict(single, end="2026-12-19"), old).endswith(warning)
+    stronger = dict(single, net=10.0, intensity=0.04, excluding_largest=1.0)
+    assert (
+        report._change(old, stronger)
+        == "20 日净创设强度变化 +3.00 个百分点" + warning
+    )
+    # Neither a revision nor a different sample claims a direction.
+    assert warning not in report._change(old, dict(single, end=old["end"]))
+    assert warning not in report._change(old, dict(single, members=["b"]))
 
 
 def test_ici_is_not_available_before_its_vintage_or_publication(tmp_path):
@@ -435,7 +537,7 @@ def test_weekly_fetch_shares_one_plan_and_checks_official_once(tmp_path, monkeyp
     calls = []
     monkeypatch.setattr(macro, "run_plan", lambda root, plan: calls.append(plan) or [])
     monkeypatch.setattr(
-        etf, "update_cn", lambda root, symbols: calls.append(symbols) or []
+        etf, "update_cn", lambda root, symbols, lost=None: calls.append(symbols) or []
     )
     monkeypatch.setattr(
         macro_position.china_macro,
