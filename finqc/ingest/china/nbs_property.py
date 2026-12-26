@@ -1,8 +1,8 @@
 """统计局每月两份房地产稿：“全国房地产市场基本情况”和“70 个大中城市商品住宅销售价格”。
 
 两份稿不在经济运行发布会栏目，从“最新发布”目录按标题查找。取初次发布值，按统计期末筛选。
-目录重复、不再往前、返回空页或改了版面就报错，只停当前这一组。网站拒绝访问（403、429 或验证页）后，
-一小时内不再请求这个目录和其中的稿件。
+目录重复、不再往前、返回空页或改了版面就报错，只停当前这一组。网站拒绝访问（403、429 等或验证页）后，
+一小时内不再请求这个目录和其中的稿件。分不清是改版还是拒绝时，按拒绝处理。
 
 到位资金是年初至当月累计，1—2 月合并发布，没有单独 1 月。同比取公布的可比口径。二手房网签首期是
 2026 年 1—8 月，2026 年 9 月 15 日公布，更早各期一律留空，不拼接其他来源。施工、新开工、竣工、待售和
@@ -92,11 +92,24 @@ _refused: list[tuple[float, str]] = []
 REFUSAL = 3600.0
 
 
-def _own(page: str) -> bool:
-    """Whether a page without the usual marks is still the bureau's, and not a verification page."""
-    title = re.search(r"<title>(.*?)</title>", page, re.DOTALL | re.IGNORECASE)
-    named = (title and "国家统计局" in title[1]) or re.search("""name=["']ColumnName""", page)
-    return bool(named) and not re.search("验证|频繁|拒绝|captcha|challenge", page, re.IGNORECASE)
+#: Words of a refusal, anywhere on a page and in its title. 无人机 is a product in the releases.
+_REFUSED = (
+    "验证码|滑块|人机(?:验证|校验|识别)|安全(?:验证|校验)|正在进行[^<>。]{0,6}(?:验证|校验|检查)"
+    "|请[^<>。]{0,8}(?:验证|校验)|访问(?:受限|异常|被拒|过于频繁|频繁)|(?:拒绝|禁止|限制)访问"
+    "|请求(?:过于)?频繁|captcha|challenge|access denied|forbidden"
+)
+_REFUSED_TITLE = "验证|校验|访问|受限|拒绝|禁止|频繁|稍候|denied|error"
+
+
+def _refusal(page: str) -> bool:
+    """Whether the site asks for a check or turns the request away, whatever else is on the page."""
+    titles = re.findall(r"<title[^>]*>(.*?)</title>", page, re.DOTALL | re.IGNORECASE)
+    for tag in re.findall(r"<meta\b[^>]*ArticleTitle[^>]*>", page, re.IGNORECASE):
+        titles += re.findall("""content=["']([^"']*)""", tag, re.IGNORECASE)
+    return bool(
+        re.search(_REFUSED, page, re.IGNORECASE)
+        or any(re.search(_REFUSED_TITLE, title, re.IGNORECASE) for title in titles)
+    )
 
 
 def read(get: Callable[[str], str], url: str) -> str:
@@ -104,7 +117,8 @@ def read(get: Callable[[str], str], url: str) -> str:
 
     A refusal, a rate limit or a verification page ends the reading of this list and its
     releases for the rest of the run, for the bulletins and the ten-day prices alike. An empty
-    page or a new layout only fails the group that asked for it."""
+    page or a new layout only fails the group that asked for it. In doubt it is a refusal: a new
+    layout needs the site's own marks, and its name in the title is not one."""
     if _refused and time.monotonic() - _refused[0][0] >= REFUSAL:
         _refused.clear()
     if _refused:
@@ -118,20 +132,21 @@ def read(get: Callable[[str], str], url: str) -> str:
     except Exception as error:
         response = getattr(error, "response", None)
         status = getattr(error, "code", None) or getattr(response, "status_code", None)
-        if status in (403, 429):
+        if status and (status == 503 or 400 <= status < 500 and status not in (404, 410)):
             _refused.append((time.monotonic(), f"HTTP {status}"))
         raise
     finally:
         if before is None or getattr(get, "requests", None) != before:
             time.sleep(PAUSE)
-    known = r"""name=["'](?:PubDate|ArticleTitle)["']|href=["']\./\d{6}/t\d{8}_"""
     if not page.strip():
         raise ValueError(f"统计局返回空页：{url}")
-    if not re.search(known, page, re.IGNORECASE):
-        if _own(page):
-            raise ValueError(f"统计局页面结构变化，不是认得的目录或稿件：{url}")
+    known = r"""name=["'](?:PubDate|ArticleTitle)["']|href=["']\./\d{6}/t\d{8}_"""
+    own = r"""name=["']ColumnName["']|/t\d{8}_\d+\.html"""
+    if _refusal(page) or not re.search(f"{known}|{own}", page, re.IGNORECASE):
         _refused.append((time.monotonic(), "返回的不是目录或稿件"))
         raise ValueError(f"统计局返回的不是目录或稿件，可能要求验证：{url}")
+    if not re.search(known, page, re.IGNORECASE):
+        raise ValueError(f"统计局页面结构变化，不是认得的目录或稿件：{url}")
     return page
 
 

@@ -520,7 +520,7 @@ def test_pauses_follow_requests_and_not_cache_hits(site, pauses) -> None:
     assert get.requests == 3 and pauses == [prop.PAUSE] * 3
 
 
-@pytest.mark.parametrize("status", [403, 429, None, 404])
+@pytest.mark.parametrize("status", [403, 429, 405, 412, 503, None, 404, 500])
 def test_a_refusal_ends_the_run_for_every_group(status, site) -> None:
     def answer(url: str) -> str:
         if status is None:
@@ -532,7 +532,7 @@ def test_a_refusal_ends_the_run_for_every_group(status, site) -> None:
     with pytest.raises((ValueError, HTTPError)):
         list(prop.fetch("nbs_property", *span, first))
     assert first.requests == 1
-    if status == 404:  # one missing page says nothing about the others
+    if status in (404, 500):  # one missing page says nothing about the others
         assert list(prop.fetch("nbs_home_prices", *span, second))
         return
     with pytest.raises(ValueError, match="不再请求"):
@@ -552,7 +552,17 @@ def test_a_refusal_wears_off_in_a_process_that_stays_up(site, monkeypatch) -> No
     assert prop.read(site.__getitem__, prop.URL) == site[prop.URL]
 
 
-CHANGED = "<html><title>数据发布 - 国家统计局</title><ul><li>新版目录</li></ul></html>"
+def test_a_release_about_drones_is_not_a_check(site) -> None:
+    words = "民用无人机产量增长，受煤矿安全检查影响，原煤产量下降。"
+    page = site[prop.URL + NOV] + words
+    assert prop.read(lambda url: page, prop.URL + NOV) == page
+
+
+CHANGED = (
+    "<html><title>数据发布 - 国家统计局</title><ul><li>新版目录</li></ul>"
+    '<a href="/wzgl/202306/t20230613_1940500.html">网站地图</a></html>'
+)
+BARE = "<html><title>{}</title><p>{}</p></html>"
 
 
 @pytest.mark.parametrize(
@@ -564,6 +574,19 @@ CHANGED = "<html><title>数据发布 - 国家统计局</title><ul><li>新版目�
         ('<meta name="ColumnName" content="数据发布"><p>改版</p>', "页面结构变化", False),
         # The bureau's name on a verification page does not make it a release.
         (CHANGED.replace("新版目录", "访问过于频繁，请完成验证"), "可能要求验证", True),
+        (BARE.format("访问受限 - 国家统计局", "请拖动滑块完成人机校验"), "可能要求验证", True),
+        (BARE.format("国家统计局", "请稍候，正在进行安全检查"), "可能要求验证", True),
+        (CHANGED.replace("数据发布 -", "访问受限 -"), "可能要求验证", True),
+        # The marks of a release do not help either, nor does a page nobody can place.
+        ('<meta name="ArticleTitle" content="安全验证">请完成验证', "可能要求验证", True),
+        ('<meta content="安全校验" name="ArticleTitle">请稍等', "可能要求验证", True),
+        (
+            '<meta name="ArticleTitle" content="国家统计局"><meta name="PubDate" content="2026/11/16">'
+            "<div>拖动滑块继续</div>",
+            "可能要求验证",
+            True,
+        ),
+        (BARE.format("数据发布 - 国家统计局", "新版目录"), "可能要求验证", True),
         ("<html>请稍候</html>", "可能要求验证", True),
     ],
 )

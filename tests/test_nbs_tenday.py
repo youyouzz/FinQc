@@ -247,6 +247,23 @@ def test_a_rate_limit_is_not_retried_and_stops_the_bulletins_too(monkeypatch) ->
     assert calls == [nbs_tenday.URL]
 
 
+def test_a_check_under_the_bureaus_name_stops_the_bulletins_too(monkeypatch) -> None:
+    page = "<title>访问受限 - 国家统计局</title>请拖动滑块完成人机校验"
+    calls = []
+
+    def answer(url: str, *, retry) -> SimpleNamespace:
+        calls.append(url)
+        return SimpleNamespace(content=page.encode())
+
+    monkeypatch.setattr(nbs_tenday, "http_request", answer)
+    with pytest.raises(ValueError, match="可能要求验证"):
+        nbs_tenday.fetch("prices")
+    span = date(2026, 11, 30), date(2026, 11, 30)
+    with pytest.raises(ValueError, match="不再请求"):
+        list(nbs_property.fetch("nbs_property", *span, calls.append))
+    assert calls == [nbs_tenday.URL]
+
+
 def test_short_list_is_an_error(site) -> None:
     short = site[nbs_tenday.URL].split("</li>")
     old = '<li><a href="./202608/t20260801_1.html" title="旧稿">x</a><span>2026-08-01</span></li>'
