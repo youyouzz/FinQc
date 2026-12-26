@@ -14,7 +14,7 @@ from finqc.features import macro_inputs as mi
 from finqc.features import pit
 from finqc.features.basic_stats import percent_change
 from finqc.ingest.china import FEEDS, storage
-from finqc.ingest.china.comparison import UNREAD
+from finqc.ingest.china.comparison import gap
 
 VERSION = "macro-watch@4"
 FX, MONEY, RATES = "topic:cn_forex", "topic:cn_money", "topic:global_rates"
@@ -486,8 +486,7 @@ def _spent(records: dict, amount: str, last: str, before: str) -> tuple[float | 
         if total is None:
             gaps.append(f"{p} {'金额' if record else ''}尚未取得")
         elif announced is None:
-            unread = amount + "_yoy" in record.get("unread", ())
-            gaps.append(f"{p} {UNREAD if unread else '缺公布的同比'}")
+            gaps.append(f"{p} {gap(record, amount + '_yoy') or '缺公布的同比'}")
         if base is None:
             gaps.append(f"{year} 金额尚未取得")
         if None in (total, announced, base):
@@ -562,6 +561,8 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
             rows[key] = row
             if field not in latest:
                 row["status"] = "missing"
+                if why := gap(records.get(period, {}), field, _ANNOUNCED.get(field)):
+                    row["note"] = why
                 continue
             value = latest[field]
             row["value"] = value
@@ -597,8 +598,8 @@ def _official(data: dict, when: datetime, rows: dict) -> None:
                 row["comparison"] = "公报同比增减（亿元）"
                 if (announced := latest.get(_ANNOUNCED[field])) is not None:
                     row["change"] = announced
-                elif _ANNOUNCED[field] in records[period].get("unread", ()):
-                    row["note"] = UNREAD
+                elif why := gap(records[period], _ANNOUNCED[field]):
+                    row["note"] = why
             elif field in (
                 "household_loans_ytd",
                 "trade_balance",

@@ -19,12 +19,16 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from finqc.ingest.china import comparison
 from finqc.ingest.china.web import official
 
 LOCAL = ZoneInfo("Asia/Shanghai")
 DEFAULT_ROOT = Path(__file__).resolve().parents[3] / "data"
 SOURCE = "cn_official"
 VERSION = "china_releases@1"
+#: Fields a release prints that were not taken: in words the parser does not know, or at odds
+#: with last year's stored amount. Text columns, there only when a row needs them.
+GAPS = ("unread", "mismatch")
 
 
 def folder(root: Path) -> Path:
@@ -198,17 +202,15 @@ def coverage(feeds, data, now, errors):
         latest = max(rows, default=None)
         missing = sorted(expected.keys() - rows.keys())
         absent = missing_fields(spec, latest, rows[latest]["values"] if latest else {})
-        unread = rows[latest].get("unread", []) if latest else []
+        gaps = {k: rows[latest][k] for k in GAPS if rows[latest].get(k)} if latest else {}
         item = {
             "first": min(rows, default=None),
             "latest": latest,
             "periods": len(rows),
             "observations": sum(len(r["values"]) for r in rows.values()),
-            "missing_fields": [k for k in absent if k not in unread],
+            "missing_fields": [k for k in absent if not any(k in v for v in gaps.values())],
             "error": errors.get(name),
-        }
-        if unread:
-            item["unread"] = unread
+        } | gaps
         if spec["freq"] == "D":
             item["unquoted_weekdays"] = len(missing)
             item["unconfirmed_dates"] = missing
@@ -246,8 +248,9 @@ def validate(feed: str, spec: dict, rec: dict, when: datetime) -> None:
         type(v) not in (int, float) or not math.isfinite(v) for v in values.values()
     ):
         raise ValueError(f"{feed} 指标非有限数值")
-    if set(rec.get("unread", ())) - (spec["fields"].keys() - values.keys()):
-        raise ValueError(f"{feed} 未能识别的指标与读数或定义冲突")
+    for column in GAPS:
+        if set(rec.get(column, ())) - (spec["fields"].keys() - values.keys()):
+            raise ValueError(f"{feed} 未采用的指标与读数或定义冲突")
 
 
 def revised_fields(before: dict, after: dict) -> list[str]:
@@ -259,10 +262,7 @@ def revised_fields(before: dict, after: dict) -> list[str]:
 def write_vintage(
     root: Path, feed: str, spec: dict, rows: dict, when: datetime
 ) -> Path:
-    """Full period-indexed snapshot. Preserve first-seen stamps on unchanged rows.
-
-    `unread` lists the fields a release prints in words the parser did not recognise. The column
-    is there only when a row needs it."""
+    """Full period-indexed snapshot. Preserve first-seen stamps on unchanged rows."""
     if when.utcoffset() is None or not rows:
         raise ValueError("expected nonempty, timestamped vintage")
     directory = folder(root) / feed
@@ -279,8 +279,8 @@ def write_vintage(
         ("url", pa.string()),
         *((key, pa.float64()) for key in spec["fields"]),
     ]
-    if any(row.get("unread") for row in rows.values()):
-        columns.append(("unread", pa.string()))
+    gaps = [k for k in GAPS if any(row.get(k) for row in rows.values())]
+    columns += [(k, pa.string()) for k in gaps]
     entries = []
     for label, row in sorted(rows.items()):
         seen = datetime.fromisoformat(row["seen"])
@@ -297,7 +297,7 @@ def write_vintage(
                 date=period_start(label, spec["freq"]),
                 **{k: row[k] for k in ("id", "period", "published", "seen", "url")},
                 **row["values"],
-                unread=",".join(row.get("unread", ())) or None,
+                **{k: ",".join(row.get(k, ())) or None for k in gaps},
             )
         )
     table = pa.Table.from_pylist(
@@ -311,7 +311,7 @@ def write_vintage(
 
 
 def _content(rec: dict) -> tuple:
-    return rec["values"], sorted(rec.get("unread", ()))
+    return rec["values"], *(sorted(rec.get(k, ())) for k in GAPS)
 
 
 def _changed(feed, spec, group, records, known, now):
@@ -340,13 +340,51 @@ def _changed(feed, spec, group, records, known, now):
     return updates, stale
 
 
+def _refuse_mismatches(spec, existing, updates) -> None:
+    """Drop the figures of a period that do not lead back to the amount stored a year before.
+
+    Over all periods, oldest first: a year that has just come in is the first check of the year
+    after it, and a figure given up is no measure for the next."""
+    rows = {p: r["values"] for p, r in (existing | updates).items()}
+    for period in sorted(rows):
+        prior = rows.get(f"{int(period[:4]) - 1}{period[4:]}", {})
+        bad = comparison.mismatched(spec, rows[period], prior)
+        if not bad:
+            continue
+        rec = updates.get(period) or existing[period]
+        rows[period] = {k: v for k, v in rec["values"].items() if k not in bad}
+        updates[period] = {
+            k: rec[k] for k in ("period", "published", "url", "unread") if k in rec
+        } | {"values": rows[period], "mismatch": sorted({*bad, *rec.get("mismatch", ())})}
+
+
+def _untaken(spec, rows) -> str:
+    """The printed figures that were left out, by reason, for the reader to look up."""
+    found: dict[tuple[str, str], list[str]] = {}
+    pairs = spec.get("announced", {})
+    for period, row in sorted(rows.items()):
+        for field in (f for k in GAPS for f in row.get(k, ())):
+            level = pairs.get(field)
+            if level and comparison.gap(row, level):
+                continue  # named with its amount
+            changes = [change for change, amount in pairs.items() if amount == field]
+            why = comparison.gap(row, field, *changes)
+            found.setdefault((spec["fields"][field][0], why), []).append(period)
+    return "；".join(
+        f"{name} {periods[-1]}{f' 等 {len(periods)} 期' * (len(periods) > 1)}：{why}"
+        for (name, why), periods in found.items()
+    )
+
+
 def update(
     root, feeds, known, state, now, get, *, force=False, retry=False, clock=None
 ):
     """Caller holds the lock and supplies a PIT snapshot. Save good pages even on partial failure.
 
     `new` counts figures of new periods, `filled` first figures of a field at a known period and
-    `revised` changed figures. A filled row still gets a new id and its true acquisition time."""
+    `revised` changed figures. A filled row still gets a new id and its true acquisition time.
+    `gaps` tells which printed figures of the checked periods were left out. They are errors of
+    this run only: the rest is stored and each row keeps its own list."""
     result = {
         "new": 0,
         "filled": 0,
@@ -355,6 +393,7 @@ def update(
         "checked": [],
         "skipped": [],
         "errors": {},
+        "gaps": {},
     }
     problems = (
         OSError,
@@ -396,6 +435,7 @@ def update(
             continue
         result["checked"].append(feed)
         updates = {}
+        fetched = set()
         error = None
         for group in groups:
             records = []
@@ -412,6 +452,7 @@ def update(
                     group = {r["period"]: group[r["period"]] for r in records}
                 changed, stale = _changed(feed, spec, group, records, existing, now)
                 updates.update(changed)
+                fetched |= {r["period"] for r in records} - stale
                 if stale and error is None:
                     error = ValueError(
                         f"{feed} {','.join(sorted(stale))} 返回旧稿或字段缺失，保留原版本"
@@ -431,6 +472,16 @@ def update(
             failures[feed] = {"checked": now.isoformat(), "detail": detail}
         else:
             failures.pop(feed, None)
+        _refuse_mismatches(spec, existing, updates)
+        same = [
+            p for p, r in updates.items() if p in existing and _content(existing[p]) == _content(r)
+        ]
+        latest = existing | updates
+        for period in same:
+            del updates[period]
+        if gaps := _untaken(spec, {p: latest[p] for p in {*fetched, *updates}}):
+            result["gaps"][feed] = gaps
+            result["errors"][feed] = "；".join(filter(None, (result["errors"].get(feed), gaps)))
         if updates:
             # Stamp after the fetch; no observation can be used at the start of the request.
             when = clock() if clock else now

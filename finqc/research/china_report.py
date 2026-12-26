@@ -24,7 +24,7 @@ import re
 from datetime import date
 
 from finqc.ingest.china import mof, nbs_industry
-from finqc.ingest.china.comparison import UNREAD
+from finqc.ingest.china.comparison import MISMATCH, UNREAD, UNREAD_ITEM, gap
 from finqc.models import china_macro, cohort_factors, demography
 from finqc.models.china_macro import baselines, forward, fx_stats, growth
 
@@ -66,7 +66,7 @@ LIMITS = (
     "表中“变动”标“公布”的取公报同比，其余按两期原公布值计算，不含基期修订。"
     "货币与信用的年内累计增减可正可负，变动列差额，不算百分比。"
     "标“自算”的没有取得公布值，由两期已舍入的数算出，末位可能差 1。"
-    f"标“{UNREAD}”的留空，不用自算值代替。"
+    f"标“{UNREAD}”“{UNREAD_ITEM}”或“{MISMATCH}”的留空，不用自算值代替。"
     "月度是自然月，累计从年初起算。金额同比按原值重算时可能受修订、舍入及口径调整影响。"
     "未取得的值不填零。汇率变化取基准日或之前最近报价，超过十天不使用。"
 )
@@ -139,6 +139,7 @@ DIFFERENCES = {
     "corp_bond_net_ytd": "corp_bond_net_yoy_diff",
     "equity_ytd": "equity_yoy_diff",
 }
+_LEVEL = {change: level for level, change in (PUBLISHED | DIFFERENCES).items()}
 # Read for the change column of their level alone, without a row of their own.
 _CHANGE_ONLY = frozenset(DIFFERENCES.values()) | {k + "_yoy" for k in mof.SPENDING_ITEMS}
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -182,8 +183,8 @@ def _change_cell(feed: str, key: str, unit: str, row: dict, old: float | None) -
     """The printed comparison. Without one, the difference of two releases, marked as such where
     the release usually prints it. Never a calculation in the place of a figure left unread."""
     v = row["values"][key]
-    if DIFFERENCES.get(key, PUBLISHED.get(key)) in row.get("unread", ()):
-        return UNREAD
+    if why := gap(row, DIFFERENCES.get(key, PUBLISHED.get(key))):
+        return why
     # Signed credit flows need absolute differences even with a positive base.
     if feed == "pbc_money" and key.endswith("_ytd"):
         reported = row["values"].get(DIFFERENCES.get(key, ""))
@@ -859,14 +860,15 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
     prior = rows.get(forward(p, -1), {}).get("values", {})
     for key, (name, unit, _) in spec["fields"].items():
         v = row["values"].get(key)
-        if not _number(v) or key in _CHANGE_ONLY:
+        why = gap(row, key, DIFFERENCES.get(key, PUBLISHED.get(key)))
+        if key in _CHANGE_ONLY or not (_number(v) or why):
             continue
         old = prior.get(key)
         if not _number(old):
             old = None
-        delta = _change_cell(feed, key, unit, row, old)
-        shown = fmt(old) if old is not None else "—"
-        table.append(f"|{name}（{unit}）|{fmt(v)}|{shown}|{delta}|")
+        delta = _change_cell(feed, key, unit, row, old) if _number(v) else why
+        now, shown = (fmt(x) if _number(x) else "—" for x in (v, old))
+        table.append(f"|{name}（{unit}）|{now}|{shown}|{delta}|")
     lines.append("\n".join(table))
     if feed == "nbs_year":
         lines.append(demography.analysis(rows, day))
@@ -1059,9 +1061,14 @@ def _warnings(coverage: dict, fields: dict):
         if c.get("latest") and c.get("missing_fields"):
             names = (fields[f][0] if f in fields else f for f in c["missing_fields"])
             yield f"{title}最新一期未列出 " + "、".join(names) + "。"
-        if c.get("unread"):
-            names = (fields[f][0] if f in fields else f for f in c["unread"])
-            yield f"{title}最新一期{UNREAD}：" + "、".join(names) + "。变动留空，不用两期原值代替。"
+        refused = [*c.get("unread", ()), *c.get("mismatch", ())]
+        reasons: dict[str, list[str]] = {}
+        for f in refused:
+            if _LEVEL.get(f) not in refused:  # else named with its amount
+                why = gap(c, f, DIFFERENCES.get(f, PUBLISHED.get(f)))
+                reasons.setdefault(why, []).append(fields[f][0] if f in fields else f)
+        for why, names in reasons.items():
+            yield f"{title}最新一期{why}：" + "、".join(names) + "。留空，不用两期原值代替。"
 
 
 def _baseline_block(data: dict, fields: dict, scores) -> list[str]:

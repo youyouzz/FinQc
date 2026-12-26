@@ -160,13 +160,19 @@ def calculate_fx(args, data):
 
 
 def refresh_due(root: Path) -> list[str]:
-    """Refresh all due releases once, without publishing a report or forecast."""
+    """Refresh all due releases once, without publishing a report or forecast.
+
+    A release that was stored without some of its figures is not a failed one: its row tells."""
     try:
         with storage.lock(root):
             result = refresh(root, FEEDS, datetime.now(LOCAL), clock=lambda: datetime.now(LOCAL))
     except (OSError, ValueError):
         return ["cn_official"]
-    return [f"cn_official/{feed}" for feed in sorted(result["errors"])]
+    return [
+        f"cn_official/{feed}"
+        for feed, detail in sorted(result["errors"].items())
+        if detail != result.get("gaps", {}).get(feed)
+    ]
 
 
 def refresh(

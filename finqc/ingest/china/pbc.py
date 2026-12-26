@@ -23,6 +23,10 @@ FEEDS: dict[str, dict[str, Any]] = {
         "lag": 8,
         "freq": "M",
         "optional": {f"{i:02}": ("fx_reserves",) for i in range(1, 13) if i % 3},
+        "announced": {
+            f"{key}_yoy_diff": f"{key}_ytd"
+            for key in ("tsf_flow", "real_rmb_loans", "corp_bond_net", "gov_bond_net", "equity")
+        },
         "fields": {
             "m0": ("M0余额", "万亿元", "money"),
             "m0_yoy": ("M0余额同比", "%", "money"),
@@ -104,6 +108,36 @@ FEEDS: dict[str, dict[str, Any]] = {
 _MONTHS = {"一季度": 3, "第一季度": 3, "上半年": 6, "前三季度": 9, "全年": 12, "": 12}
 _NUMBER = r"(\d+(?:\.\d+)?)"
 _LOWER = frozenset({"减少", "-", "−"})
+_AMOUNT = rf"(?P<amount>{comparison.NUMBER})(?P<unit>万?亿元)"
+_RISE = "(?P<sign>增加|减少)"
+_NET = "净融资为?(?P<sign>[-−+]?)"
+#: The flows with an announced difference: words that betray the item, name up to the amount.
+#: The name of the total has the span of the release in front.
+_FLOWS = {
+    "tsf_flow": ("社会融资规模增量", "为(?P<sign>[-−+]?)"),
+    "real_rmb_loans": (
+        "对实体经济发放的人民币贷款",
+        "对实体经济发放的人民币贷款" + _RISE,
+    ),
+    "corp_bond_net": ("企业债券", "企业债券" + _NET),
+    "gov_bond_net": ("政府债券", "政府债券" + _NET),
+    "equity": ("企业境内股票", "非金融企业境内股票融资为?(?P<sign>[-−+]?)"),
+}
+_DEPOSITS = {"hh_deposits_ytd": "住户存款", "nonbank_deposits_ytd": "非银行业金融机构存款"}
+#: Loans by borrower, the total first, then the kinds listed below it.
+_DEPARTMENTS = {
+    "住户贷款": {
+        "household_loans_ytd": "住户贷款",
+        "hh_short_ytd": "短期贷款",
+        "hh_ml_ytd": "中长期贷款",
+    },
+    "企(事)业单位贷款": {
+        "corp_loans_ytd": "企(事)业单位贷款",
+        "corp_short_ytd": "短期贷款",
+        "corp_ml_ytd": "中长期贷款",
+        "bills_ytd": "票据融资",
+    },
+}
 
 
 def _report(title: str) -> date | None:
@@ -163,6 +197,23 @@ def _url(path: str) -> str:
     return url
 
 
+def _amount(match: re.Match) -> float:
+    value = float(match["amount"]) / (1 if match["unit"] == "万亿元" else 10000)
+    return -value if match["sign"] in _LOWER else value
+
+
+def _parts(sentence: str, names: dict[str, str]) -> tuple[dict[str, float], list[str]]:
+    """The changes in a list such as 短期贷款减少1亿元,中长期贷款增加2亿元, and the keys in it
+    that were not taken. One part in another form leaves the whole list unread: its amount may
+    speak of the names around it."""
+    parts = [p for p in sentence.split(",") if p not in ("", "其中")]
+    found = [re.fullmatch(f"(?P<name>[^、和及与\\d]+?){_RISE}{_AMOUNT}", p) for p in parts]
+    read = {m["name"]: _amount(m) for m in found if m}
+    if len(read) < len(parts):
+        return {}, [key for key, name in names.items() if name in sentence]
+    return {key: read[name] for key, name in names.items() if name in read}, []
+
+
 def _flows(text: str, when: date, unread: list[str] | None = None) -> dict[str, float]:
     # Only January's monthly figure is also a year-to-date figure.
     months = (*"一二三四五六七八九十", "十一", "十二")
@@ -174,65 +225,53 @@ def _flows(text: str, when: date, unread: list[str] | None = None) -> dict[str, 
         spans.append("前两个月")
     span = "(?:" + "|".join(spans) + ")"
     values: dict[str, float] = {}
-
-    def amount(match) -> float:
-        value = float(match[2]) / (1 if match[3] == "万亿元" else 10000)
-        return -value if match[1] in _LOWER else value
-
-    def read(key, section, label):
-        match = re.search(label + "(增加|减少)" + _NUMBER + "(万?亿元)", section)
-        if match:
-            values[key] = amount(match)
+    gaps: list[str] = []
 
     cumulative = "(?:累计)?" if when.month == 1 else "累计"
-    flow = re.search(
-        f"{when.year}年"
-        + span
-        + "社会融资规模增量"
-        + cumulative
-        + r"为([\d.]+万?亿元[^。]*。其中,[^。]+)",
-        text,
-    )
-    if flow:
-        rise = "(增加|减少)"
-        for key, label, sign in (
-            ("tsf_flow", "(?<=为)", "([-−+]?)"),
-            ("real_rmb_loans", comparison.START + "对实体经济发放的人民币贷款", rise),
-            ("corp_bond_net", comparison.START + "企业债券净融资为?", "([-−+]?)"),
-            ("gov_bond_net", comparison.START + "政府债券净融资为?", "([-−+]?)"),
-            ("equity", comparison.START + "非金融企业境内股票融资为?", "([-−+]?)"),
-        ):
-            pattern = re.compile(label + sign + _NUMBER + "(万?亿元)")
-            match = pattern.search(text, *flow.span(1))
-            if not match:
+    total = f"{when.year}年{span}社会融资规模增量{cumulative}"
+    # Up to the next heading, since a comparison may follow in a sentence of its own.
+    if flow := re.search(rf"{total}为[-−+]?\d.*?(?=[一二三四五六七八九十]+、|$)", text):
+        items = {
+            key: (words, (total if key == "tsf_flow" else "") + name + _AMOUNT)
+            for key, (words, name) in _FLOWS.items()
+        }
+        for key, match in comparison.read(flow[0], items, comparison.DIFFERENCE).items():
+            # Of an amount that is itself a decrease, 多 alone can mean a larger fall.
+            if not isinstance(match, str) and match["sign"] == "减少" and match["verb"] in ("多", "少"):
+                match = comparison.UNREAD
+            if isinstance(match, str):
+                gaps.append(key + "_ytd")
+                if match == comparison.UNREAD:
+                    gaps.append(key + "_yoy_diff")
                 continue
-            values[key + "_ytd"] = amount(match)
-            # Use the announced difference: subtracting rounded totals loses precision.
-            announced = comparison.difference(
-                text, match, falling=match[1] == "减少"
-            )
-            if announced is not None:
-                values[key + "_yoy_diff"] = announced
-            elif unread is not None and comparison.visible(text, match):
-                unread.append(key + "_yoy_diff")
+            values[key + "_ytd"] = _amount(match)
+            if match["since"]:
+                # Use the announced difference: subtracting rounded totals loses precision.
+                values[key + "_yoy_diff"] = comparison.difference(match)
 
     # A department paragraph may omit the year, but must not describe last year.
     span = rf"(?<!\d)(?<!\d{{4}}年)(?:{when.year}年)?" + span
     change = r"(?:增加|减少)[\d.]+万?亿元。"
-    loans = re.search(span + "人民币贷款" + change + r"分部门看,(住户贷款[^。]+)", text)
-    if loans:
-        household, _, corporate = loans[1].partition("企(事)业单位贷款")
-        read("household_loans_ytd", household, "^住户贷款")
-        corporate = corporate.partition(";")[0]
-        read("corp_loans_ytd", corporate, "^")
-        read("bills_ytd", corporate, "票据融资")
-        for key, section in (("hh", household.partition(";")[0]), ("corp", corporate)):
-            read(key + "_short_ytd", section, "短期贷款")
-            read(key + "_ml_ytd", section, "中长期贷款")
-    deposits = re.search(span + "人民币存款" + change + r"其中,([^。]+)", text)
-    if deposits:
-        read("hh_deposits_ytd", deposits[1], "住户存款")
-        read("nonbank_deposits_ytd", deposits[1], "非银行业金融机构存款")
+    lists: list[tuple[str, dict[str, str]]] = []
+    if loans := re.search(span + "人民币贷款" + change + r"分部门看,(住户贷款[^。]+)", text):
+        for sentence in loans[1].split(";"):
+            named = [d for d in _DEPARTMENTS if d in sentence]
+            for department in named:
+                names = _DEPARTMENTS[department]
+                if len(named) > 1 or not sentence.startswith(department):
+                    gaps += names  # no telling whose maturities these are
+                    continue
+                own, _, terms = sentence.partition(",")
+                key = next(iter(names))
+                lists += [(own, {key: names[key]}), (terms, names)]
+    if deposits := re.search(span + "人民币存款" + change + r"其中,([^。]+)", text):
+        lists.append((deposits[1], _DEPOSITS))
+    for sentence, names in lists:
+        read, missed = _parts(sentence, names)
+        values |= read
+        gaps += missed
+    if unread is not None:
+        unread += [key for key in dict.fromkeys(gaps) if key not in values]
     return values
 
 
@@ -257,12 +296,17 @@ def _values(
         labels["m1"] = r"\(M1\)余额"
     for key, label in labels.items():
         match = re.search(label + "为?" + _NUMBER + "万亿元", text)
-        if match:
-            values[key] = float(match[1])
-            if (rate := comparison.growth(text, match)) is not None:
-                values[key + "_yoy"] = rate
-            elif unread is not None and comparison.visible(text, match):
-                unread.append(key + "_yoy")
+        if not match:
+            continue
+        if comparison.shared(text, match):
+            if unread is not None:
+                unread.append(key)
+            continue
+        values[key] = float(match[1])
+        if (rate := comparison.growth(text, match)) is not None:
+            values[key + "_yoy"] = rate
+        elif unread is not None and comparison.visible(text, match):
+            unread.append(key + "_yoy")
     if "m2" not in values:
         raise ValueError("央行金融统计报告未找到M2余额")
     values.update(_flows(text, when, unread))

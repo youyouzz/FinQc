@@ -1,6 +1,7 @@
-"""The announced change of an item is the printed one or missing, never another number.
+"""A figure read from a sentence is the printed one or missing, never another number.
 
-Wordings are combined rather than listed, and checked down to the cell a reader sees."""
+Wordings are combined rather than listed, and checked down to the cells a reader sees. An amount
+and the comparison beside it are taken together or not at all."""
 
 from __future__ import annotations
 
@@ -25,6 +26,8 @@ UNITS = ("亿元", "万亿元")
 SIGNS = {"多增": 1, "少增": -1, "多减": -1, "少减": 1, "增长": 1, "下降": -1}
 FLAT = ("持平", "零增长")
 UNREAD = comparison.UNREAD
+#: What a reader sees of an item that was not taken: no amount either, and the reason.
+GAP = ("—", UNREAD)
 
 FLOWS = {
     "tsf_flow": "社会融资规模增量累计为",
@@ -33,6 +36,7 @@ FLOWS = {
     "gov_bond_net": "政府债券净融资",
     "equity": "非金融企业境内股票融资",
 }
+ITEMS = [k for k in FLOWS if k != "tsf_flow"]
 
 
 def _row(values: dict, unread: list[str], period: str = "2026-11") -> dict:
@@ -47,35 +51,36 @@ def _row(values: dict, unread: list[str], period: str = "2026-11") -> dict:
     return row | ({"unread": unread} if unread else {})
 
 
-def _cell(feed: str, key: str, now: dict, before: dict) -> str | None:
-    """The change column of one item, with last year's amount there to be misused."""
+def _cells(feed: str, key: str, now: dict, before: dict) -> tuple[str, str] | None:
+    """An item's amount and change in the report, with last year's amount there to be misused."""
     body = cr.section(feed, FEEDS[feed], {"2026-11": now, "2025-11": before}, "2026-12-26")
     name = FEEDS[feed]["fields"][key][0]
-    match = re.search(rf"^\|{re.escape(name)}（[^|]*\|[^|]*\|[^|]*\|(.*)\|$", body, re.MULTILINE)
-    return match and match[1]
+    match = re.search(rf"^\|{re.escape(name)}（[^|]*\|([^|]*)\|[^|]*\|(.*)\|$", body, re.MULTILINE)
+    return match and match.groups()
 
 
 def _money(first: str, second: str = "") -> tuple[dict, list[str]]:
     """A PBC release with one passage in place of an item. `first` replaces the total's own."""
     total = first or "社会融资规模增量累计为30.21万亿元，比上年同期少3.18万亿元"
     text = (
-        f"(M2)余额100万亿元。2026年前十一个月{total}。其中，委托贷款增加1875亿元，"
+        f"(M2)余额100万亿元。二、前十一个月增量2026年前十一个月{total}。其中，委托贷款增加1875亿元，"
         f"同比多增777亿元；{second or '信托贷款减少1950亿元，同比多减4953亿元'}；"
-        "未贴现的银行承兑汇票减少759亿元，同比多减2364亿元。"
+        "未贴现的银行承兑汇票减少759亿元，同比多减2364亿元。三、广义货币增长7.1%"
     )
     unread: list[str] = []
     return pbc._values(pbc._Page(text), DAY, unread), unread
 
 
-def _shown(key: str, phrase: str) -> tuple[str | None, str]:
+def _shown(key: str, phrase: str) -> tuple[tuple[str, str] | None, str]:
+    """The cells of the report, and the comparison or the reason in the tracking table."""
     values, unread = _money(phrase, "") if key == "tsf_flow" else _money("", phrase)
     now = _row(values, unread)
     before = _row({f"{k}_ytd": 1.5 for k in FLOWS}, [], "2025-11")
     rows: dict = {}
     macro_watch._official({"pbc_money": {"2026-11": now, "2025-11": before}}, NOW, rows)
-    row = rows.get(f"cn:pbc_money.{key}_ytd")
-    watch = review.comparison(row) if row and "value" in row else ""
-    return _cell("pbc_money", f"{key}_ytd", now, before), watch
+    row = rows.get(f"cn:pbc_money.{key}_ytd", {})
+    watch = review.comparison(row) if "value" in row else row.get("note", "")
+    return _cells("pbc_money", f"{key}_ytd", now, before), watch
 
 
 def _amounts():
@@ -86,43 +91,40 @@ def _amounts():
         yield verb, 0.0
 
 
+def _announced(words: str, value: float) -> tuple[str, str]:
+    """A flow is compared by an amount: 增长345亿元 is not a form of the release."""
+    return GAP if words[:2] in ("增长", "下降") else ("2.5", f"{cr.credit_change(value)}（公布）")
+
+
 @pytest.mark.parametrize("joint", JOINTS)
 @pytest.mark.parametrize("key", FLOWS)
 def test_a_credit_change_is_the_printed_one_or_missing(key, joint) -> None:
-    read = 0
     for since, (words, value) in product(SINCE, _amounts()):
-        cell, watch = _shown(key, f"{FLOWS[key]}2.5万亿元{joint}{since}{words}")
-        right = cr.credit_change(value)
-        # A total ends with its sentence, and then the whole passage stays unread.
-        cut = key == "tsf_flow" and joint == "。"
-        assert cell in ((None,) if cut else (f"{right}（公布）", UNREAD)), (since, words, cell)
-        assert watch in (f"公报同比增减 {right}", UNREAD, ""), (since, words, watch)
-        read += cell == f"{right}（公布）"
-    assert read == (len(SINCE) * 10 if joint in ("，", "") else 0)
+        cells, watch = _shown(key, f"{FLOWS[key]}2.5万亿元{joint}{since}{words}")
+        right = _announced(words, value) if joint in ("，", "") else GAP
+        assert cells == right, (since, words)
+        told = UNREAD if right == GAP else f"公报同比增减 {cr.credit_change(value)}"
+        assert watch in ("", told), (since, words)
 
 
 @pytest.mark.parametrize("joint", JOINTS)
-@pytest.mark.parametrize("key", [k for k in FLOWS if k != "tsf_flow"])
+@pytest.mark.parametrize("key", ITEMS)
 def test_the_next_items_credit_change_is_never_taken(key, joint) -> None:
     after = "对实体经济发放的外币贷款折合人民币增加2589亿元，"
     for since, (words, _) in product(SINCE, _amounts()):
-        cell, watch = _shown(key, f"{FLOWS[key]}2.5万亿元{joint}{after}{since}{words}")
+        cells, watch = _shown(key, f"{FLOWS[key]}2.5万亿元{joint}{after}{since}{words}")
         apart = joint in ("；", "。")
-        own = {"+1.00 万亿元（自算）"} if apart else {UNREAD}
-        assert cell in own, (since, words, cell)
-        assert watch in ("", "缺公布的同比增减" if apart else UNREAD), (since, words, watch)
+        assert cells == (("2.5", "+1.00 万亿元（自算）") if apart else GAP), (since, words)
+        assert watch in ("", "缺公布的同比增减" if apart else UNREAD), (since, words)
 
 
 @pytest.mark.parametrize("joint", JOINTS)
-@pytest.mark.parametrize("key", [k for k in FLOWS if k != "tsf_flow"])
+@pytest.mark.parametrize("key", ITEMS)
 def test_a_credit_change_after_a_joined_item_stays_with_its_own(key, joint) -> None:
     before = "对实体经济发放的外币贷款折合人民币增加2589亿元"
     for since, (words, value) in product(SINCE, _amounts()):
-        cell, _ = _shown(key, f"{before}{joint}{FLOWS[key]}2.5万亿元，{since}{words}")
-        # Without any mark the name is part of a longer one. The passage ends with its sentence.
-        kept = joint not in ("", "。")
-        right = {f"{cr.credit_change(value)}（公布）", UNREAD} if kept else {None}
-        assert cell in right, (since, words, cell)
+        cells, _ = _shown(key, f"{before}{joint}{FLOWS[key]}2.5万亿元，{since}{words}")
+        assert cells == (_announced(words, value) if joint in ("；", "。") else GAP), (since, words)
 
 
 def _budget(phrase: str) -> tuple[dict, list[str]]:
@@ -137,46 +139,129 @@ def _budget(phrase: str) -> tuple[dict, list[str]]:
     return mof._fiscal(text, DAY, unread), unread
 
 
-def _spending(key: str, phrase: str) -> str | None:
+def _spending(key: str, phrase: str) -> tuple[str, str] | None:
     values, unread = _budget(phrase)
     before = _row(dict.fromkeys(mof.SPENDING_ITEMS, 8.0), [], "2025-11")
-    return _cell("mof_fiscal", key, _row(values, unread), before)
+    return _cells("mof_fiscal", key, _row(values, unread), before)
 
 
 def _rates():
     for verb, unit in product(SIGNS, UNITS):
-        yield f"{verb}1.2{unit}", None  # an amount is not a growth rate
+        yield f"{verb}1.2{unit}", GAP  # an amount is not a growth rate
     for verb in ("增长", "下降"):
-        yield f"{verb}1.5%", SIGNS[verb] * 1.5
+        yield f"{verb}1.5%", ("10", f"{SIGNS[verb] * 1.5:+g}%（公布）")
     for verb in FLAT:
-        yield verb, 0.0
+        yield verb, ("10", "+0%（公布）")
 
 
 @pytest.mark.parametrize("joint", JOINTS)
 @pytest.mark.parametrize("key", mof.SPENDING_ITEMS)
 def test_spending_growth_is_the_printed_one_or_missing(key, joint) -> None:
-    name, read = mof.SPENDING_ITEMS[key], 0
-    for amount, since, (words, value) in product(("10亿元", "0.001万亿元"), SINCE, _rates()):
-        cell = _spending(key, f"{name}{amount}{joint}{since}{words}")
-        right = None if value is None else f"{value:+g}%（公布）"
+    name = mof.SPENDING_ITEMS[key]
+    for amount, since, (words, right) in product(("10亿元", "0.001万亿元"), SINCE, _rates()):
+        cells = _spending(key, f"{name}{amount}{joint}{since}{words}")
         # The ministry prints 亿元. An item in another unit is not read at all.
-        allowed = (right, UNREAD) if amount == "10亿元" else (None,)
-        assert cell in allowed, (amount, since, words, cell)
-        read += cell is not None and cell == right
-    assert read == (len(SINCE) * 4 if joint in ("，", "") else 0)
+        read = amount == "10亿元" and joint in ("，", "")
+        assert cells == (right if read else GAP), (amount, since, words)
 
 
 @pytest.mark.parametrize("joint", JOINTS)
 @pytest.mark.parametrize("key", mof.SPENDING_ITEMS)
 def test_the_next_items_growth_is_never_taken(key, joint) -> None:
-    name = mof.SPENDING_ITEMS[key]
-    for since, (words, value) in product(SINCE, _rates()):
-        cell = _spending(key, f"{name}10亿元{joint}其他支出9亿元，{since}{words}")
-        own = "+25.00%（自算）" if joint in ("；", "。") else UNREAD
-        assert cell == own, (since, words, cell)
-        cell = _spending(key, f"其他支出9亿元{joint}{name}10亿元，{since}{words}")
-        right = {UNREAD if value is None else f"{value:+g}%（公布）", UNREAD}
-        assert cell in (right if joint else {None}), (since, words, cell)
+    name, apart = mof.SPENDING_ITEMS[key], joint in ("；", "。")
+    for since, (words, right) in product(SINCE, _rates()):
+        cells = _spending(key, f"{name}10亿元{joint}其他支出9亿元，{since}{words}")
+        assert cells == (("10", "+25.00%（自算）") if apart else GAP), (since, words)
+        cells = _spending(key, f"其他支出9亿元{joint}{name}10亿元，{since}{words}")
+        assert cells == (right if apart else GAP), (since, words)
+
+
+@pytest.mark.parametrize("joint", ["和", "及", "与", "、", "以及", "，"])
+@pytest.mark.parametrize("since", ["同比", "比上年同期", "较去年同期", "按可比口径"])
+def test_names_that_share_an_amount_leave_both_items_missing(joint, since) -> None:
+    for one, other in (("corp_bond_net", "gov_bond_net"), ("gov_bond_net", "corp_bond_net")):
+        first, second = (FLOWS[k].removesuffix("净融资") for k in (one, other))
+        for left in (first, first + "净融资"):
+            phrase = f"{left}{joint}{second}净融资为15.85万亿元，{since}多4594亿元"
+            values, unread = _money("", phrase)
+            assert not {f"{one}_ytd", f"{other}_ytd"} & values.keys(), phrase
+            assert {f"{k}_{end}" for k in (one, other) for end in ("ytd", "yoy_diff")} <= {*unread}
+            assert _shown(one, phrase) == (GAP, _shown(one, phrase)[1])
+            assert _shown(other, phrase)[0] == GAP
+    for one, other in (("science", "education"), ("education", "science")):
+        first, second = mof.SPENDING_ITEMS[one], mof.SPENDING_ITEMS[other]
+        for left in (first, first.removesuffix("支出")):
+            phrase = f"{left}{joint}{second}20亿元，{since}增长1.5%"
+            assert _spending(one, phrase) == _spending(other, phrase) == GAP, phrase
+
+
+#: A comparison with a year before in words the release does not use today.
+WHEN = ["上年同期", "去年同期", "2025年同期", "2025年前十一个月", "2025年"]
+OTHER_WORDS = [
+    "，较{}少约{}",
+    "，较{}增加{}",
+    "，比{}减少{}",
+    "，相当于{}的{}",
+    "，为{}的0.74倍",
+    "，为{}的101.5%",
+    "，{}为{}",
+    "（{}为{}）",
+    "。上述项目较{}均有增加",
+]
+
+
+@pytest.mark.parametrize("words", OTHER_WORDS)
+def test_a_comparison_in_other_words_is_never_worked_out(words) -> None:
+    for when in WHEN:
+        tail = words.format(when, "3.95万亿元")
+        cells, watch = _shown("real_rmb_loans", f"{FLOWS['real_rmb_loans']}2.5万亿元{tail}")
+        assert (cells, watch) == (GAP, UNREAD), tail
+        for figure in ("1.5%", "9亿元"):
+            tail = words.format(when, figure)
+            assert _spending("education", "教育支出10亿元" + tail) == GAP, tail
+    for when in WHEN:
+        phrase = f"与{when}相比，{FLOWS['real_rmb_loans']}2.5万亿元，少3.95万亿元"
+        assert _shown("real_rmb_loans", phrase) == (GAP, UNREAD)
+        assert _spending("education", f"与{when}相比，教育支出10亿元，增长1.5%") == GAP
+        assert _spending("education", f"与{when}相比：教育支出10亿元") == GAP
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "（其中短期贷款1.5万亿元，同比多增900亿元），同比少增3.95万亿元",
+        "，其中短期贷款1.5万亿元，同比多增900亿元",
+        "，同比由负转正",
+        "，增幅由负转正",
+        "，上年同期为零",
+        "，同比少增3.95万亿元（可比口径少增4万亿元）",
+        "，同比少增3.95万亿元，同口径少增4万亿元",
+        "，同比少增约3.95万亿元",
+        "，同比少增3.95万亿元左右",
+        "、1.2万亿元，同比分别少增3.95万亿元、多增2万亿元",
+    ],
+)
+def test_anything_beside_one_amount_and_one_comparison_is_a_gap(tail) -> None:
+    assert _shown("real_rmb_loans", f"{FLOWS['real_rmb_loans']}2.5万亿元{tail}") == (GAP, UNREAD)
+    tail = tail.replace("万亿元", "亿元").replace("少增3.95亿元", "增长1.5%")
+    assert _spending("education", f"教育支出10亿元{tail}") == GAP
+
+
+def test_full_width_figures_and_line_breaks_read_the_same() -> None:
+    phrase = "对实体经济发放的人民币贷款增加２．５ 万亿元\n， 比上 年同期 少增３．９５ 万亿元"
+    assert _shown("real_rmb_loans", phrase)[0] == ("2.5", "-3.95 万亿元（公布）")
+    assert _spending("education", "教育支出１０亿元，同比增长１．５％") == ("10", "+1.5%（公布）")
+
+
+def test_an_item_in_another_form_says_so_without_a_comparison() -> None:
+    values, unread = _money("", "政府债券净融资约2.5万亿元")
+    assert unread == ["gov_bond_net_ytd"] and "gov_bond_net_ytd" not in values
+    assert _shown("gov_bond_net", "政府债券净融资约2.5万亿元") == (
+        ("—", comparison.UNREAD_ITEM),
+        comparison.UNREAD_ITEM,
+    )
+    # An item the release leaves out is a plain gap, without a row.
+    assert _shown("gov_bond_net", "其他融资2亿元")[0] is None
 
 
 @pytest.mark.parametrize(
@@ -193,17 +278,28 @@ def test_the_next_items_growth_is_never_taken(key, joint) -> None:
         ("、其他支出9亿元；两项同比分别增长1.5%、3%", None, True),
         ("，增长1.5%", None, True),
         ("（上年同期8亿元）", None, True),
+        ("，较2025年同期增加1.5%", None, True),
+        ("，为2025年的101.5%", None, True),
         ("，环比增长1.5%", None, False),
         ("，比上年末增长1.5%", None, False),
+        ("。前十一个月贷款增加2亿元", None, False),
         ("。其他支出9亿元，同比增长3%", None, False),
         ("", None, False),
     ],
 )
-def test_only_a_plain_comparison_is_read(after, rate, seen) -> None:
-    text = "教育支出10亿元" + after
-    item = re.match("教育支出10亿元", text)
+def test_the_growth_of_a_total_is_plain_or_unread(after, rate, seen) -> None:
+    text = "预算支出10亿元" + after
+    item = re.search("预算支出10亿元", text)
     assert comparison.growth(text, item) == rate
     assert comparison.visible(text, item) == seen
+
+
+def test_a_balance_shared_with_another_item_is_not_read() -> None:
+    page = "(M2)余额100万亿元，同比增长8%。{}政府债券余额144万亿元，同比增长12%。"
+    unread: list[str] = []
+    assert pbc._values(pbc._Page(page.format("")), DAY, unread)["gov_bonds"] == 144
+    values = pbc._values(pbc._Page(page.format("企业债券和")), DAY, unread)
+    assert not {"gov_bonds", "gov_bonds_yoy"} & values.keys() and unread == ["gov_bonds"]
 
 
 def test_a_longer_name_is_another_item() -> None:
@@ -215,45 +311,212 @@ def test_a_longer_name_is_another_item() -> None:
 
 def test_more_of_a_falling_amount_is_not_guessed() -> None:
     values, unread = _money("", "对实体经济发放的人民币贷款减少200亿元，同比多90亿元")
-    assert "real_rmb_loans_yoy_diff" not in values and unread == ["real_rmb_loans_yoy_diff"]
+    assert not {"real_rmb_loans_ytd", "real_rmb_loans_yoy_diff"} & values.keys()
+    assert unread == ["real_rmb_loans_ytd", "real_rmb_loans_yoy_diff"]
 
 
-def _release(words: str) -> dict:
-    values, unread = _budget("教育支出10亿元" + words)
+LOANS = (
+    "住户贷款减少1.8万亿元，其中，短期贷款减少1.64万亿元，中长期贷款减少1658亿元；"
+    "企(事)业单位贷款增加12.8万亿元，其中，短期贷款增加4.6万亿元，中长期贷款增加7.15万亿元，"
+    "票据融资增加9366亿元；非银行业金融机构贷款减少1531亿元"
+)
+DEPOSITS = "住户存款增加10.13万亿元，财政性存款增加3.06万亿元，非银行业金融机构存款增加5.25万亿元"
+SECTORS = {
+    "household_loans_ytd": -1.8,
+    "hh_short_ytd": -1.64,
+    "hh_ml_ytd": -0.1658,
+    "corp_loans_ytd": 12.8,
+    "corp_short_ytd": 4.6,
+    "corp_ml_ytd": 7.15,
+    "bills_ytd": 0.9366,
+    "hh_deposits_ytd": 10.13,
+    "nonbank_deposits_ytd": 5.25,
+}
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "lost"),
+    [
+        ("", "", set()),
+        ("短期贷款减少1.64万亿元，中长", "短期贷款和中长", {"hh_short_ytd", "hh_ml_ytd"}),
+        ("短期贷款减少1.64万亿元，中长", "短期贷款，中长", {"hh_short_ytd", "hh_ml_ytd"}),
+        ("减少1658亿元；", "减少1658亿元，", {k for k in SECTORS if "deposits" not in k}),
+        ("短期贷款增加4.6万亿元，中长", "短期和中长", {"corp_ml_ytd", "bills_ytd"}),
+        ("财政性存款", "单位存款及财政性存款", {"hh_deposits_ytd", "nonbank_deposits_ytd"}),
+        ("住户存款增加10.13", "住户存款和单位存款增加10.13", {"hh_deposits_ytd", "nonbank_deposits_ytd"}),
+    ],
+)
+def test_a_list_of_loans_or_deposits_is_read_whole_or_not(old, new, lost) -> None:
+    text = (
+        "(M2)余额100万亿元。前十一个月人民币存款增加23.03万亿元。其中，" + DEPOSITS
+        + "。前十一个月人民币贷款增加11.64万亿元。分部门看，" + LOANS + "。"
+    ).replace(old, new, 1)
+    unread: list[str] = []
+    values = pbc._values(pbc._Page(text), DAY, unread)
+    assert set(unread) == lost
+    # One that is not even named in full is missing without a note.
+    absent = {"corp_short_ytd"} if "短期和" in new else set()
+    assert {k: v for k, v in values.items() if k != "m2"} == {
+        k: v for k, v in SECTORS.items() if k not in lost | absent
+    }
+
+
+def _release(words: str, *, year: int = 2026, amount: str = "10", **values) -> dict:
+    read, unread = _budget(f"教育支出{amount}亿元" + words)
     url = "https://gks.mof.gov.cn/tongjishuju/x.htm"
-    record = {"period": "2026-11", "published": "2026-12-18", "url": url, "values": values}
+    record = {
+        "period": f"{year}-11", "published": f"{year}-12-18", "url": url, "values": read | values
+    }
     return record | ({"unread": unread} if unread else {})
 
 
-def test_an_unread_comparison_is_kept_and_named_until_it_is_read(tmp_path) -> None:
+def _store(root, feed: str, when: datetime, *records) -> dict:
     get = type("Get", (), {"requests": 0})()
-    spec = dict(FEEDS["mof_fiscal"], history=1)
-    feeds = {"mof_fiscal": spec}
+    spec = dict(FEEDS[feed], history=13, fetch=lambda *_: iter(records))
+    # Only the periods given: the rest of the calendar is not what is tested.
+    known = pit.china_releases([feed], when, root=root)
+    with storage.lock(root):
+        state = storage.check_state(root)
+        return storage.update(root, {feed: spec}, known, state, when, get, force=True)
 
-    def store(words, when):
-        spec["fetch"] = lambda *_: iter([_release(words)])
-        known = pit.china_releases(feeds, when, root=tmp_path)
-        with storage.lock(tmp_path):
-            state = storage.check_state(tmp_path)
-            return storage.update(tmp_path, feeds, known, state, when, get, force=True)
 
-    first = store("，同比增长约1.5%", NOW)
-    row = pit.china_releases(feeds, NOW, root=tmp_path)["mof_fiscal"]["2026-11"]
-    assert not first["errors"] and row["unread"] == ["education_yoy"]
+def _stored(root, feed: str, when: datetime) -> dict:
+    return pit.china_releases([feed], when, root=root).get(feed, {})
+
+
+def test_an_unread_item_is_kept_and_named_until_it_is_read(tmp_path) -> None:
+    first = _store(tmp_path, "mof_fiscal", NOW, _release("，同比增长约1.5%"))
+    row = _stored(tmp_path, "mof_fiscal", NOW)["2026-11"]
+    assert first["errors"] == {"mof_fiscal": f"教育支出（累计） 2026-11：{UNREAD}"}
+    assert row["unread"] == ["education", "education_yoy"] and "education" not in row["values"]
     assert all(isinstance(v, float) for v in row["values"].values())
-    assert pit.china_fields(NOW, root=tmp_path)["mof_fiscal"] == spec["fields"].keys()
+    fields = FEEDS["mof_fiscal"]["fields"]
+    assert pit.china_fields(NOW, root=tmp_path)["mof_fiscal"] == fields.keys()
     result = cli.execute(cli.parse(["status", "--module", "fiscal", "--data-dir", str(tmp_path)]), NOW)
     cover = result["coverage"]["mof_fiscal"]
-    assert cover["unread"] == ["education_yoy"] and "education_yoy" not in cover["missing_fields"]
-    warning = "\n".join(cr._warnings(result["coverage"], spec["fields"]))
-    assert f"{UNREAD}：教育支出累计同比" in warning
+    assert cover["unread"] == row["unread"] and "education" not in cover["missing_fields"]
+    # The error was of that run. What stays is the note on the row.
+    assert not result["errors"]
+    warning = "\n".join(cr._warnings(result["coverage"], fields))
+    assert f"{UNREAD}：教育支出（累计）。" in warning
 
     # The same page again is no new edition. One the parser can read is, and is not stale.
     later = NOW.replace(hour=13)
-    again = store("，同比增长约1.5%", later)
-    assert not again["filled"] and not again["errors"]
+    again = _store(tmp_path, "mof_fiscal", later, _release("，同比增长约1.5%"))
+    assert not again["filled"] and again["errors"] == first["errors"]
     later = NOW.replace(hour=14)
-    third = store("，同比增长1.5%", later)
-    row = pit.china_releases(feeds, later, root=tmp_path)["mof_fiscal"]["2026-11"]
-    assert (third["filled"], third["revised"], third["errors"]) == (1, 0, {})
+    third = _store(tmp_path, "mof_fiscal", later, _release("，同比增长1.5%"))
+    row = _stored(tmp_path, "mof_fiscal", later)["2026-11"]
+    assert (third["filled"], third["revised"], third["errors"]) == (2, 0, {})
     assert "unread" not in row and row["values"]["education_yoy"] == 1.5
+
+
+@pytest.mark.parametrize(
+    ("now", "old", "printed", "right"),
+    [
+        (10.99, 14.93, -39_500, True),  # 2026-11 as printed, 0.01 万亿元 apart
+        (10.99, 14.93, -39_600, False),
+        (0.5895, 0.4204, 1691, True),  # all three in whole 亿元
+        (0.5895, 0.4204, 1692, True),
+        (0.5895, 0.4204, 1693, False),
+        (1.07, 0.9123, 1627, True),  # one of them in 0.01 万亿元
+        (1.07, 0.9123, 1629, False),
+        (15.85, 13.15, 4594, False),  # two items in one
+        (-0.02, 0.05, -700, True),
+        (-0.02, 0.05, 700, False),
+    ],
+)
+def test_a_credit_difference_leads_back_to_last_years_amount(now, old, printed, right) -> None:
+    spec, change = FEEDS["pbc_money"], "gov_bond_net_yoy_diff"
+    values, prior = {"gov_bond_net_ytd": now, change: printed}, {"gov_bond_net_ytd": old}
+    bad = [] if right else ["gov_bond_net_ytd", change]
+    assert comparison.mismatched(spec, values, prior) == bad
+    assert comparison.mismatched(spec, values, {}) == []
+    assert comparison.mismatched(spec, {"gov_bond_net_ytd": now}, prior) == []
+
+
+@pytest.mark.parametrize(
+    ("now", "old", "printed", "right"),
+    [
+        (38_430, 37_862, 1.5, True),
+        (38_430, 37_862, 2.0, True),
+        (38_430, 37_862, 2.1, False),
+        (38_430, 37_862, 0.1, False),  # the growth of the next item
+        (47_334, 37_862, 1.2, False),  # two items in one
+        (38_430, 0, 1.5, False),
+    ],
+)
+def test_a_spending_growth_leads_back_to_last_years_amount(now, old, printed, right) -> None:
+    values, prior = {"education": now, "education_yoy": printed}, {"education": old}
+    bad = [] if right else ["education", "education_yoy"]
+    assert comparison.mismatched(FEEDS["mof_fiscal"], values, prior) == bad
+
+
+def test_a_figure_at_odds_with_the_store_is_a_gap_with_its_reason(tmp_path) -> None:
+    """Whatever the parser took. Here the sentence itself has the wrong amount."""
+    feed, told = "mof_fiscal", f"教育支出（累计） 2026-11：{comparison.MISMATCH}"
+    before = _release("，同比增长2%", year=2025, amount="8")
+    wrong = _release("，同比增长1.5%")
+    result = _store(tmp_path, feed, NOW, before, wrong)
+    rows = _stored(tmp_path, feed, NOW)
+    assert result["errors"] == {feed: told}
+    assert rows["2026-11"]["mismatch"] == ["education", "education_yoy"]
+    assert not {"education", "education_yoy"} & rows["2026-11"]["values"].keys()
+    assert rows["2026-11"]["values"]["fiscal_spending"] == 150
+    assert _cells(feed, "education", rows["2026-11"], rows["2025-11"]) == ("—", comparison.MISMATCH)
+    status = cli.parse(["status", "--module", "fiscal", "--data-dir", str(tmp_path)])
+    cover = cli.execute(status, NOW)["coverage"]
+    warning = "\n".join(cr._warnings(cover, FEEDS[feed]["fields"]))
+    assert f"{comparison.MISMATCH}：教育支出（累计）。" in warning
+    assert "education" not in cover[feed]["missing_fields"]
+
+    # The same page again: told again, stored once.
+    later = NOW.replace(hour=13)
+    again = _store(tmp_path, feed, later, before, wrong)
+    assert again["errors"] == {feed: told} and not again["filled"] + again["revised"]
+    assert _stored(tmp_path, feed, later)["2026-11"]["id"] == rows["2026-11"]["id"]
+    # The release corrected, the figures come in.
+    later = NOW.replace(hour=14)
+    right = _release("，同比增长1.5%", amount="8.12")
+    assert not _store(tmp_path, feed, later, before, right)["errors"]
+    row = _stored(tmp_path, feed, later)["2026-11"]
+    assert row["values"]["education"] == 8.12 and "mismatch" not in row
+
+
+def test_last_years_amount_checks_what_was_stored_before_it(tmp_path) -> None:
+    feed = "mof_fiscal"
+    assert not _store(tmp_path, feed, NOW, _release("，同比增长1.5%"))["errors"]
+    assert _stored(tmp_path, feed, NOW)["2026-11"]["values"]["education"] == 10
+    later = NOW.replace(hour=13)
+    before = _release("，同比增长2%", year=2025, amount="8")
+    result = _store(tmp_path, feed, later, before)
+    row = _stored(tmp_path, feed, later)["2026-11"]
+    assert comparison.MISMATCH in result["errors"][feed]
+    assert row["mismatch"] == ["education", "education_yoy"] and "education" not in row["values"]
+    # As it was known at the time.
+    assert _stored(tmp_path, feed, NOW)["2026-11"]["values"]["education"] == 10
+
+
+def test_a_figure_given_up_is_no_measure_for_the_next_year() -> None:
+    spec = FEEDS["mof_fiscal"]
+    rows = {
+        r["period"]: r
+        for r in (
+            _release("，同比增长2%", year=2024, amount="8"),
+            _release("，同比增长1.5%", year=2025, amount="10"),
+            _release("，同比增长1.5%", amount="8.3"),
+        )
+    }
+    updates = dict(rows)
+    storage._refuse_mismatches(spec, {}, updates)
+    assert {p for p, r in updates.items() if "mismatch" in r} == {"2025-11"}
+    assert updates["2026-11"] == rows["2026-11"]
+
+
+def test_a_release_with_a_gap_is_not_a_failed_download(tmp_path, monkeypatch) -> None:
+    result = {
+        "errors": {"mof_fiscal": "gap", "pbc_money": "HTTP 403；gap", "mof_debt": "HTTP 403"},
+        "gaps": {"mof_fiscal": "gap", "pbc_money": "gap"},
+    }
+    monkeypatch.setattr(cli, "refresh", lambda *_, **__: result)
+    assert cli.refresh_due(tmp_path) == ["cn_official/mof_debt", "cn_official/pbc_money"]

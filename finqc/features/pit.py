@@ -815,8 +815,8 @@ def china_versions(
     """Official bulletin versions available by an exact instant, in acquisition order.
 
     Each Parquet vintage has the full history, including its publication and observation
-    metadata. A row copied unchanged into a later vintage is not another release. `unread` is
-    there when the release prints figures the parser did not recognise, with their fields.
+    metadata. A row copied unchanged into a later vintage is not another release. `unread` and
+    `mismatch` are there when the release prints figures that were not taken, with their fields.
     """
     cutoff = _utc(when)
     today = cutoff.astimezone(ZoneInfo("Asia/Shanghai")).date()
@@ -846,8 +846,9 @@ def china_versions(
             metadata = {
                 k: record.pop(k) for k in ("id", "period", "published", "seen", "url")
             }
-            if unread := record.pop("unread", None):
-                metadata["unread"] = unread.split(",")
+            for column in ("unread", "mismatch"):
+                if gaps := record.pop(column, None):
+                    metadata[column] = gaps.split(",")
             yield dict(
                 metadata,
                 feed=feed,
@@ -869,7 +870,7 @@ def china_releases(
 
 
 _CHINA_METADATA = frozenset(
-    {"date", "id", "period", "published", "seen", "url", "unread"}
+    {"date", "id", "period", "published", "seen", "url", "unread", "mismatch"}
 )
 
 

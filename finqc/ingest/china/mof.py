@@ -44,12 +44,8 @@ SPENDING_ITEMS = {
     "transport": "交通运输支出",
 }
 #: Spending whose announced growth is kept too, for restated bases.
-SPENDING_YOY = (
-    "fiscal_spending",
-    "fund_spending",
-    "local_fund_spending",
-    *SPENDING_ITEMS,
-)
+_TOTALS_YOY = ("fiscal_spending", "fund_spending", "local_fund_spending")
+SPENDING_YOY = (*_TOTALS_YOY, *SPENDING_ITEMS)
 _TAX = {
     "tax_revenue": "税收收入",
     "vat": "国内增值税",
@@ -91,6 +87,9 @@ FEEDS: dict[str, dict[str, Any]] = {
         "freq": "M",
         "history": 24,
         "skip_months": (1,),
+        # Not the totals: a growth of theirs that the amounts do not reproduce marks a restated
+        # base, and the reports then leave out what they would have worked out from it.
+        "announced": {key + "_yoy": key for key in SPENDING_ITEMS},
         "fields": {
             key: (name + "（累计）", "亿元", group)
             for group, fields in (
@@ -157,22 +156,29 @@ def _fiscal(
         match = re.search(r"(?<!证券交易)" + name + _AMOUNT, text)
         if match:
             values[key] = float(match[1])
+    gaps: list[str] = []
+    for key in _TOTALS_YOY:
+        if match := re.search(_FISCAL[key] + _AMOUNT, text):
+            if (rate := comparison.growth(text, match)) is not None:
+                values[key + "_yoy"] = rate
+            elif comparison.visible(text, match):
+                gaps.append(key + "_yoy")
     # Limit spending functions to the general budget, before the fund budget.
-    start = text.find("全国一般公共预算支出")
-    fund = text.find("全国政府性基金预算", start)
-    for key in SPENDING_YOY:
-        if key in SPENDING_ITEMS:
-            name, end = comparison.START + SPENDING_ITEMS[key], fund if fund > 0 else len(text)
-            match = re.compile(name + _AMOUNT).search(text, start, end)
-        else:
-            match = re.search(_FISCAL[key] + _AMOUNT, text)
-        if not match:
+    general = text.partition("全国一般公共预算支出")
+    general = (general[1] + general[2]).partition("全国政府性基金预算")[0]
+    items = {
+        key: (name.removesuffix("支出"), f"{name}(?P<amount>{comparison.NUMBER})亿元")
+        for key, name in SPENDING_ITEMS.items()
+    }
+    for key, match in comparison.read(general, items, comparison.GROWTH).items():
+        if isinstance(match, str):
+            gaps += [key, key + "_yoy"] if match == comparison.UNREAD else [key]
             continue
-        values[key] = float(match[1])
-        if (rate := comparison.growth(text, match)) is not None:
-            values[key + "_yoy"] = rate
-        elif unread is not None and comparison.visible(text, match):
-            unread.append(key + "_yoy")
+        values[key] = float(match["amount"])
+        if match["since"]:
+            values[key + "_yoy"] = comparison.rate(match)
+    if unread is not None:
+        unread += gaps
     if not {"fiscal_revenue", "fiscal_spending", "tax_revenue"} <= values.keys():
         raise ValueError("财政收支主要金额或单位缺失")
     return values
@@ -193,12 +199,6 @@ def _debt(text: str, period: date) -> dict[str, float]:
     patterns = {
         "local_issuance": (issue, "全国发行地方政府债券(?:合计)?"),
         "local_new": (issue, "^新增(?:地方政府)?债券"),
-        "new_special": (
-            issue,
-            r"^新增(?:地方政府)?债券[\d.]+亿元，其中一般债券[\d.]+亿元、专项债券",
-        ),
-        "principal_refinanced_ytd": (service, "发行再融资债券偿还本金"),
-        "principal_fiscal_ytd": (service, "安排财政资金等偿还本金"),
         "local_refinancing": (issue, "全国发行再融资债券"),
         "local_principal": (text, paid + "到期偿还本金"),
         "local_interest": (text, paid + "(?:地方政府债券)?支付利息"),
@@ -210,16 +210,33 @@ def _debt(text: str, period: date) -> dict[str, float]:
         match = re.search(pattern + _AMOUNT, section)
         if match:
             values[key] = float(match[1])
+    # These come in twos that add up to the total in front of them, or not at all.
+    for section, pattern, keys in (
+        (
+            issue,
+            f"新增(?:地方政府)?债券{_AMOUNT}，其中一般债券{_AMOUNT}、专项债券{_AMOUNT}。",
+            (None, "new_special"),
+        ),
+        (
+            service,
+            f"{_AMOUNT}，其中发行再融资债券偿还本金{_AMOUNT}、安排财政资金等偿还本金{_AMOUNT}$",
+            ("principal_refinanced_ytd", "principal_fiscal_ytd"),
+        ),
+    ):
+        if match := re.match(pattern, section):
+            total, *parts = map(float, match.groups())
+            if abs(total - sum(parts)) <= 1.5:  # 亿元取整
+                values |= {k: v for k, v in zip(keys, parts, strict=True) if k}
     # Repeated issuance statistics later in the bulletin cover the whole year to date.
     stock = balance.partition(f"截至{month}末，地方政府债券")[2].partition("。")[0]
     for key, section, label, unit in (
         ("issue_rate", text, month + "，地方政府债券平均发行利率", "%"),
         ("issue_term", text, month + "，地方政府债券平均发行期限", "年"),
-        ("stock_rate", stock, "平均利率", "%"),
-        ("stock_term", stock, "剩余平均年限", "年"),
+        ("stock_rate", stock, "(?:^|；)平均利率", "%"),
+        ("stock_term", stock, "(?:^|；)剩余平均年限", "年"),
     ):
         match = re.search(
-            label + r"(\d+(?:\.\d+)?)" + unit,
+            label + r"(\d+(?:\.\d+)?)" + unit + "(?=[，。；]|$)",
             section,
         )
         if match:

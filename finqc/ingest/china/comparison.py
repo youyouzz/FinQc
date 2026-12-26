@@ -1,74 +1,133 @@
-"""The year-on-year comparison printed right after an item's own amount in a release.
+"""Figures printed in the sentences of a release, each with the comparison beside it.
 
-One rule for the central bank and the finance ministry. A figure is taken only when the item, its
-amount and the comparison follow each other in one clause, with no other item or amount between.
-When the text does compare with a year before in some other way, the item is unread: nothing is
-guessed, and a report must not put its own calculation in the place of a printed figure.
+One rule for the central bank and the finance ministry: the right figure or none.
 
-`item` is the match of a name with its amount in `text`, so that both sides of it can be read.
+`read` takes the items that have an amount and a comparison of their own. The whole clause must
+be the name, one amount and one comparison. A second name, a second amount, a bracket or any
+other word leaves both figures unread. `growth` serves balances and totals whose amount is read
+elsewhere.
+
+A report may work out a change itself only when the release prints none. So an amount without a
+comparison is taken only if no comparison is left over anywhere in the passage. What counts as
+one is wide on purpose: a gap that names the release to look at costs little.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from unicodedata import normalize
 
-#: Shown in the place of a figure that is printed but was not read.
+#: Shown in the place of a figure that is printed but was not taken.
 UNREAD = "原文有同比，未能识别"
-#: Where an item's name may start, so that 高等教育支出 or 地方政府债券净融资 is not taken for
-#: the shorter name inside it.
-START = r"(?:(?<![\u4e00-\u9fff])|(?<=其中)|(?<=[和及与]))"
+UNREAD_ITEM = "原文有此项，句式不同，未能识别"
+MISMATCH = "公布值与库内上年值不符，未采用，请核对原文"
+
+#: Percentage points by which an announced growth may miss the one worked out from the two
+#: stored amounts. In the six fiscal releases on file (2025-03 to 2026-11) the total, the central
+#: and local parts and the interest of the general budget miss by 0.07 at most, which is rounding.
+#: The limit is about seven times that. Two lines of the fund budget with a restated base, in
+#: 2025-12, miss by 0.33 and 4.75. The eight items themselves could not be measured, since no two
+#: of those releases are a year apart.
+GROWTH_GAP = 0.5
+
+NUMBER = r"\d+(?:\.\d+)?"
 _YEAR = "(?:同比|[比较](?:上年|去年)(?:同期)?|[与和](?:上年|去年)(?:同期)?(?=持平))"
 _BASIS = "(?:按?(?:同|可比)口径)"
-_SINCE = f"^,?(?:{_BASIS}?{_YEAR}{_BASIS}?|{_BASIS})"
-_NUMBER = r"(\d+(?:\.\d+)?)"
-#: What may follow. "1.5%左右", "1.5%和3%" or "1.5%、3%" is not one plain figure.
-_END = r"(?=[,;。(]|、(?!\d)|$)"
-_GROWTH = re.compile(f"{_SINCE}(?:增长{_NUMBER}(%|倍)|下降{_NUMBER}%|持平|零增长){_END}")
-_CHANGE = re.compile(
-    f"{_SINCE}(?:(多增|少增|多减|少减|多|少){_NUMBER}(万?)亿元|持平|零增长){_END}"
+_SINCE = f"(?:{_BASIS}?{_YEAR}{_BASIS}?|{_BASIS})"
+#: The two printed forms, 同比增长1.5% and 同比多增345亿元.
+GROWTH = (
+    f"(?P<since>{_SINCE})(?:增长(?P<up>{NUMBER})(?P<times>%|倍)|下降(?P<down>{NUMBER})%"
+    "|持平|零增长)"
 )
-#: Any sign of a comparison with a year before, once those with another period are taken out.
-_VISIBLE = re.compile(
-    "同比|(?:上年|去年)(?![末底])|(?:同|可比)口径|持平|增长|下降|多增|少增|多减|少减"
+DIFFERENCE = (
+    f"(?P<since>{_SINCE})(?:(?P<verb>[多少][增减]?)(?P<by>{NUMBER})(?P<wan>万?)亿元"
+    "|持平|零增长)"
+)
+_LEAD = r"(?:其中,|\d+\.|分中央和地方看,|1-\d+月,)*"
+_WAY = "(?:增长|下降|增加|减少|[多少][增减]?)"
+#: Any sign of a comparison, once those with another period are taken out. A flow such as
+#: 贷款增加2亿元 is an amount.
+_SIGN = (
+    r"同比|同期|口径|可比|(?:上|去|前)年(?![末底])|持平|增长|下降|增加|减少"
+    r"|[多少高低](?=[增减\d])|\d(?:%|倍)|转[正负增减]|[增降]幅|增速|翻番"
 )
 _OTHER = re.compile(
     "(?:环比|[比较与和](?:上[月季]末?|年初|(?:上年|去年)[末底]))"
-    "(?:持平|零?增长|下降|[多少][增减])"
+    f"(?:持平|零增长|{_WAY}(?:{NUMBER}(?:%|倍|个百分点|万?亿元))?)"
+    f"|(?:增加|减少){NUMBER}万?亿元"
 )
+#: One item with one amount and at most one comparison. What it compares is its own.
+_PLAIN = re.compile(
+    rf"{_LEAD}(?:\d{{4}}年)?(?:\d+月份?)?(?:(?!{_SIGN})[^\d,])+(?:增加|减少)?[-−+]?{NUMBER}万?亿元"
+    f"(?:,?{_SINCE}(?:{_WAY}{NUMBER}(?:%|倍|万?亿元)|持平|零增长))?"
+)
+
+
+def _compares(text: str) -> bool:
+    return re.search(_SIGN, _OTHER.sub("", text)) is not None
+
+
+def _odd(clause: str) -> bool:
+    """Whether a clause in another form may compare. There a year named outright does too."""
+    return _compares(clause) or re.search(r"\d{4}年", clause) is not None
+
+
+def read(
+    passage: str, items: Mapping[str, tuple[str, str]], change: str
+) -> dict[str, re.Match | str]:
+    """Each named item's own clause, or the reason why it was not taken.
+
+    `items` maps a key to the words that betray the item anywhere, and to the pattern of its
+    name and amount. An item the passage does not name is left out."""
+    clauses = [c for c in re.split("[;。:]", normalize("NFKC", passage)) if c]
+    left = any(_odd(c) for c in clauses if not _PLAIN.fullmatch(c))
+    found: dict[str, re.Match | str] = {}
+    for key, (words, own) in items.items():
+        named = [c for c in clauses if words in c]
+        if not named:
+            continue
+        match = re.fullmatch(f"{_LEAD}{own}(?:,?{change})?", named[0])
+        if match and len(named) == 1 and (match["since"] or not left):
+            found[key] = match
+        else:
+            found[key] = UNREAD if left or any(map(_odd, named)) else UNREAD_ITEM
+    return found
+
+
+def rate(match: re.Match) -> float:
+    """The growth in % of a match of `GROWTH`."""
+    if match["down"]:
+        return -float(match["down"])
+    return float(match["up"] or 0) * (100 if match["times"] == "倍" else 1)
+
+
+def difference(match: re.Match) -> float:
+    """The difference in 亿元 of a match of `DIFFERENCE`."""
+    value = round(float(match["by"] or 0) * (10_000 if match["wan"] else 1), 6)
+    return -value if match["verb"] in ("少增", "多减", "少") else value
 
 
 def _after(text: str, item: re.Match) -> str:
     return normalize("NFKC", text[item.end() :])
 
 
-def _shared(text: str, item: re.Match) -> bool:
-    """Whether the amount before is joined to this one without a comparison of its own. What
-    follows may then speak of both, or of their sum."""
+def shared(text: str, item: re.Match) -> bool:
+    """Whether the name or the amount is joined to the one before it, without a comparison
+    between. Then the figures may speak of both, or of their sum."""
     before = normalize("NFKC", text[max(0, item.start() - 200) : item.start()])
-    joined = re.search("([^,;。、]*元)[、和及与]$", before)
-    return joined is not None and not _VISIBLE.search(_OTHER.sub("", joined[1]))
+    joined = re.search("([^,;。:、]*)[、和及与]$", before)
+    if joined is None:
+        return False
+    name_only = not re.search(r"\d", joined[1])
+    return name_only or (joined[1].endswith("元") and not _compares(joined[1]))
 
 
 def growth(text: str, item: re.Match) -> float | None:
-    """Announced growth in %, None when it is not certain."""
-    match = _GROWTH.match(_after(text, item))
-    if not match or _shared(text, item):
-        return None
-    if match[3]:
-        return -float(match[3])
-    return float(match[1] or 0) * (100 if match[2] == "倍" else 1)
-
-
-def difference(text: str, item: re.Match, *, falling: bool = False) -> float | None:
-    """Announced difference from a year before in 亿元, None when it is not certain.
-
-    `falling` says that the amount itself is a decrease. There 多 alone can mean a larger fall."""
-    match = _CHANGE.match(_after(text, item))
-    if not match or _shared(text, item) or (falling and match[1] in ("多", "少")):
-        return None
-    value = round(float(match[2] or 0) * (10_000 if match[3] else 1), 6)
-    return -value if match[1] in ("少增", "多减", "少") else value
+    """Announced growth in % right after an amount, None when it is not certain."""
+    # "1.5%左右", "1.5%和3%" or "1.5%、3%" is not one plain figure.
+    match = re.match(rf",?{GROWTH}(?=[,;。(]|、(?!\d)|$)", _after(text, item))
+    return rate(match) if match and not shared(text, item) else None
 
 
 def visible(text: str, item: re.Match) -> bool:
@@ -77,10 +136,44 @@ def visible(text: str, item: re.Match) -> bool:
     Reads on to the end of the clause, across other items, and into the next one when that has a
     comparison but no amount before it: 两项同比分别增长 speaks of the items just named."""
     first, *rest = re.split("[;。]", _OTHER.sub("", _after(text, item)))
-    if _VISIBLE.search(first):
+    if re.search(_SIGN, first):
         return True
     following = next(filter(None, rest), "")
-    found = _VISIBLE.search(following)
+    found = re.search(_SIGN, following)
     return found is not None and not re.search(
         r"\d万?亿元", following[: found.start()]
     )
+
+
+def gap(row: Mapping, *fields: str | None) -> str | None:
+    """Why a stored release lacks one of these fields, None when it simply has no such figure."""
+    if not set(row.get("mismatch", ())).isdisjoint(fields):
+        return MISMATCH
+    unread = set(row.get("unread", ())).intersection(fields)
+    return (UNREAD if any("_yoy" in f for f in unread) else UNREAD_ITEM) if unread else None
+
+
+def _half_unit(amount: float) -> float:
+    """Rounding of a printed amount in 亿元: 0.01万亿元 from one 万亿元 on, else 1亿元."""
+    return 50 if abs(amount) >= 10_000 else 0.5
+
+
+def mismatched(spec: Mapping, values: Mapping, prior: Mapping) -> list[str]:
+    """Fields whose announced change does not lead back to last year's stored amount.
+
+    `spec["announced"]` maps a change to its amount. Which of the two is wrong cannot be told,
+    or whether last year's was restated, so both are given up."""
+    bad = []
+    for change, level in spec.get("announced", {}).items():
+        if change not in values or level not in values or level not in prior:
+            continue
+        now, old, printed = values[level], prior[level], values[change]
+        if spec["fields"][change][1] == "%":
+            right = old > 0 and abs(100 * (now / old - 1) - printed) <= GROWTH_GAP
+        else:
+            now, old = 10_000 * now, 10_000 * old
+            limit = sum(map(_half_unit, (now, old, printed)))
+            right = abs(now - old - printed) <= limit + 1e-6
+        if not right:
+            bad += [level, change]
+    return bad

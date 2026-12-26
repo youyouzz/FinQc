@@ -213,3 +213,14 @@ def test_debt_monthly_issuance_and_stock_are_distinct_from_ytd_service(
     assert values["principal_fiscal_ytd"] == 15
     assert values["local_principal"] == (60 if m == 1 else 5)
     assert "issue_rate" not in mof._debt(body.replace("1.9%", "190基点"), day)
+    # A figure for two names, a loose one or parts that miss their total leave a gap.
+    for old, new, lost in (
+        ("利率1.9%", "利率1.9%左右", {"issue_rate"}),
+        ("；平均利率2.7%", "；其中一般债券平均利率2.7%", {"stock_rate"}),
+        ("30亿元、专项债券20亿元", "和专项债券50亿元", {"new_special"}),
+        ("专项债券20亿元", "专项债券23亿元", {"new_special"}),
+        ("偿还本金45亿元、", "和", {"principal_refinanced_ytd", "principal_fiscal_ytd"}),
+        ("偿还本金15亿元", "偿还本金17亿元", {"principal_refinanced_ytd", "principal_fiscal_ytd"}),
+    ):
+        assert body.count(old) >= 1
+        assert values.keys() - mof._debt(body.replace(old, new, 1), day).keys() == lost, new
