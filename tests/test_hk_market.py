@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 import pandas as pd
 import pytest
 
+from finqc.features import macro_position as mp
+from finqc.features import macro_position_cnhk as cnhk
 from finqc.features import pit
 from finqc.ingest import fundamentals
 from finqc.research import market_flows
@@ -52,6 +54,18 @@ def store(root, daily, types):
     return clean
 
 
+def pillar(root):
+    def constant(asof):
+        days = DAYS[DAYS <= asof]
+        return mp.Obs(pd.Series(1.0, index=days), pd.Series(days, index=days), "D")
+
+    loaders = cnhk.LOADERS | {"hk_southbound": constant, "cn_circ_mv": constant}
+    ctx = mp.Context((), DAYS[-1], root=root, loaders=loaders, start="2026-01-01")
+    return pd.DataFrame(
+        {f.id: f.compute(ctx).v for f in cnhk.FACTORS if f.pillar == "hk_mkt"}
+    )
+
+
 def test_fund_does_not_set_month_end_rank_or_totals_and_remains_quotable(tmp_path):
     stocks = pd.concat(
         [
@@ -64,6 +78,8 @@ def test_fund_does_not_set_month_end_rank_or_totals_and_remains_quotable(tmp_pat
     names = [("a", "Common Stock"), ("b", "REIT"), ("c", "Equity")]
     store(tmp_path, stocks, names)
     before = pit.hk_market_daily(root=tmp_path, top=2)
+    factors = pillar(tmp_path)
+    assert factors.iloc[-1].notna().sum() == 3
     assert before.iloc[-1].to_dict() == {
         "breadth200": 0.5,
         "market_cap": 12000,
@@ -75,6 +91,7 @@ def test_fund_does_not_set_month_end_rank_or_totals_and_remains_quotable(tmp_pat
     store(tmp_path, pd.concat([stocks, fund]), [*names, ("f", "Mutual Fund")])
     after = pit.hk_market_daily(root=tmp_path, top=2)
     pd.testing.assert_frame_equal(before, after, check_exact=True)
+    pd.testing.assert_frame_equal(factors, pillar(tmp_path), check_exact=True)
     assert fundamentals.security_ids("hk", tmp_path) == ["a"]
     frame = pit.watch_prices("hk", ["2800.HK"], NOW, root=tmp_path)
     assert frame.session.tolist() == DAYS[3:].tolist()

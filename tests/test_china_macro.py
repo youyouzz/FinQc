@@ -371,8 +371,8 @@ def test_long_term_refresh_fills_all_china_feeds_but_shows_monthly_panel(
     assert reader.call_count == 2 and set(reader.call_args.args[1]) == set(FEEDS)
     assert full["fetch_failed"] == ["cn_official/mof_debt"]
     assert "中国官方公报" in text and "cn_official/mof_debt" in text
-    rows = [line for line in text.splitlines() if "未取得" in line]
-    assert len(rows) == len(panel.MONTHLY)
+    rows = [line for line in text.splitlines() if line.endswith(" 未取得")]
+    assert sorted(rows) == sorted(f"- {feed} 未取得" for feed in panel.MONTHLY)
 
     # Another writer holds the bulletin lock: report the source, keep the packet.
     with storage.lock(Path("data")):
