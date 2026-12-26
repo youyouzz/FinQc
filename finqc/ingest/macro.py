@@ -441,6 +441,7 @@ def _register(module: str, label: str) -> None:
 
 _register("macro_cnhk", "China/HK")
 _register("macro_intl", "euro area / Japan / UK")
+_register("macro_agencies", "CPB, Federal Reserve survey and BEA")
 _register("shfe", "SHFE weekly futures and warehouse reports")
 _register("us_etf", "State Street ETF histories")
 _register("flow_sources", "cash, cross-border securities, custody and futures")
