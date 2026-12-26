@@ -549,11 +549,11 @@ def _releases(feed: str, start: date, get: Callable[..., Any]):
     for number in range(32):
         if number not in directory:
             url = URL + (f"index_{number}.html" if number else "")
-            # A refusal or verification page should stop all four scans in this run.
+            # A page that could not be read stops all four scans in this run.
             directory[number] = None
             directory[number] = _listing(nbs_property.read(get, url))
         if directory[number] is None:
-            raise ValueError("统计局数据发布目录本次访问受阻")
+            raise ValueError(f"统计局数据发布目录第 {number + 1} 页本次没有读到，不再请求")
         oldest, entries = directory[number]
         if oldest >= previous:
             raise ValueError("统计局数据发布目录未向前翻页")
@@ -606,7 +606,7 @@ class ReleaseClient:
             self.pages[url] = None
             self.pages[url] = self.get(url, *args, **kwargs)
         if self.pages[url] is None:
-            raise ValueError("统计局数据发布目录本次访问受阻")
+            raise ValueError("统计局数据发布目录本次没有读到，不再请求")
         return self.pages[url]
 
     def cooling(self, feed, day):

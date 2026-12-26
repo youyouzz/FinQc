@@ -1,7 +1,8 @@
 """统计局每月两份房地产稿：“全国房地产市场基本情况”和“70 个大中城市商品住宅销售价格”。
 
 两份稿不在经济运行发布会栏目，从“最新发布”目录按标题查找。取初次发布值，按统计期末筛选。
-目录重复、不再往前或翻过 `MAX_PAGES` 页就报错。网站拒绝访问后，本轮不再请求这个目录和其中的稿件。
+目录重复、不再往前、返回空页或改了版面就报错，只停当前这一组。网站拒绝访问（403、429 或验证页）后，
+一小时内不再请求这个目录和其中的稿件。
 
 到位资金是年初至当月累计，1—2 月合并发布，没有单独 1 月。同比取公布的可比口径。二手房网签首期是
 2026 年 1—8 月，2026 年 9 月 15 日公布，更早各期一律留空，不拼接其他来源。施工、新开工、竣工、待售和
@@ -85,17 +86,29 @@ FEEDS: dict[str, dict[str, Any]] = {
 # ---- the release list, shared with nbs_industry and finqc.ingest.nbs_tenday --------------
 
 
-#: Why the site turned this run away, if it did.
-_refused: list[str] = []
+#: When and why the site turned a request away. It holds for `REFUSAL` seconds, longer than a
+#: run takes, so a process that stays up asks again later.
+_refused: list[tuple[float, str]] = []
+REFUSAL = 3600.0
+
+
+def _own(page: str) -> bool:
+    """Whether a page without the usual marks is still the bureau's, and not a verification page."""
+    title = re.search(r"<title>(.*?)</title>", page, re.DOTALL | re.IGNORECASE)
+    named = (title and "国家统计局" in title[1]) or re.search("""name=["']ColumnName""", page)
+    return bool(named) and not re.search("验证|频繁|拒绝|captcha|challenge", page, re.IGNORECASE)
 
 
 def read(get: Callable[[str], str], url: str) -> str:
     """One page of the site, with a pause after each request that was not a cache hit.
 
     A refusal, a rate limit or a verification page ends the reading of this list and its
-    releases for the rest of the run, for the bulletins and the ten-day prices alike."""
+    releases for the rest of the run, for the bulletins and the ten-day prices alike. An empty
+    page or a new layout only fails the group that asked for it."""
+    if _refused and time.monotonic() - _refused[0][0] >= REFUSAL:
+        _refused.clear()
     if _refused:
-        raise ValueError(f"统计局本轮已拒绝访问，不再请求（{_refused[0]}）")
+        raise ValueError(f"统计局本轮已拒绝访问，不再请求（{_refused[0][1]}）")
     before = getattr(get, "requests", None)
     try:
         page = get(url)
@@ -106,14 +119,18 @@ def read(get: Callable[[str], str], url: str) -> str:
         response = getattr(error, "response", None)
         status = getattr(error, "code", None) or getattr(response, "status_code", None)
         if status in (403, 429):
-            _refused.append(f"HTTP {status}")
+            _refused.append((time.monotonic(), f"HTTP {status}"))
         raise
     finally:
         if before is None or getattr(get, "requests", None) != before:
             time.sleep(PAUSE)
     known = r"""name=["'](?:PubDate|ArticleTitle)["']|href=["']\./\d{6}/t\d{8}_"""
+    if not page.strip():
+        raise ValueError(f"统计局返回空页：{url}")
     if not re.search(known, page, re.IGNORECASE):
-        _refused.append("返回的不是目录或稿件")
+        if _own(page):
+            raise ValueError(f"统计局页面结构变化，不是认得的目录或稿件：{url}")
+        _refused.append((time.monotonic(), "返回的不是目录或稿件"))
         raise ValueError(f"统计局返回的不是目录或稿件，可能要求验证：{url}")
     return page
 

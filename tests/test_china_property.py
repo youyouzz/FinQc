@@ -10,8 +10,9 @@ from urllib.error import HTTPError
 import pytest
 
 from finqc.features import pit
-from finqc.ingest.china import FEEDS, nbs, storage
+from finqc.ingest.china import FEEDS, nbs, storage, web
 from finqc.ingest.china import nbs_property as prop
+from finqc.research import china_macro as cli
 from finqc.research import china_report as report
 
 FUNDS = [
@@ -382,7 +383,7 @@ def daily(page: int) -> str:
             "没有往前推进",
             2,
         ),
-        (lambda url: "" if "index_1" in url else daily(0), "不是目录或稿件", 2),
+        (lambda url: "" if "index_1" in url else daily(0), "返回空页", 2),
     ],
     ids=["repeated", "endless", "backwards", "empty"],
 )
@@ -537,6 +538,55 @@ def test_a_refusal_ends_the_run_for_every_group(status, site) -> None:
     with pytest.raises(ValueError, match="不再请求"):
         list(prop.fetch("nbs_home_prices", *span, second))
     assert second.requests == 0
+
+
+def test_a_refusal_wears_off_in_a_process_that_stays_up(site, monkeypatch) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(prop.time, "monotonic", lambda: clock[0])
+    with pytest.raises(ValueError, match="要求验证"):
+        prop.read(lambda url: "请完成验证", prop.URL)
+    clock[0] += prop.REFUSAL - 1
+    with pytest.raises(ValueError, match="不再请求"):
+        prop.read(site.__getitem__, prop.URL)
+    clock[0] += 1
+    assert prop.read(site.__getitem__, prop.URL) == site[prop.URL]
+
+
+CHANGED = "<html><title>数据发布 - 国家统计局</title><ul><li>新版目录</li></ul></html>"
+
+
+@pytest.mark.parametrize(
+    ("body", "message", "shared"),
+    [
+        ("", "返回空页", False),
+        (" \n", "返回空页", False),
+        (CHANGED, "页面结构变化", False),
+        ('<meta name="ColumnName" content="数据发布"><p>改版</p>', "页面结构变化", False),
+        # The bureau's name on a verification page does not make it a release.
+        (CHANGED.replace("新版目录", "访问过于频繁，请完成验证"), "可能要求验证", True),
+        ("<html>请稍候</html>", "可能要求验证", True),
+    ],
+)
+def test_only_a_verification_page_costs_the_other_groups(
+    body, message, shared, site, tmp_path, monkeypatch, pauses
+) -> None:
+    """The funds need the second list page, the home prices of November only the first."""
+    site[prop.URL + "index_1.html"] = body
+    client = Site(site.__getitem__)
+    monkeypatch.setattr(web, "Client", lambda: client)
+    feeds = {
+        "nbs_property": dict(FEEDS["nbs_property"], history=2),
+        "nbs_home_prices": dict(FEEDS["nbs_home_prices"], history=1),
+    }
+    now = datetime(2026, 12, 26, 12, tzinfo=storage.LOCAL)
+    result = cli.refresh(tmp_path, feeds, now)
+    assert message in result["errors"]["nbs_property"]
+    assert ("nbs_home_prices" in result["errors"]) == shared
+    data = pit.china_releases(feeds, now, root=tmp_path)
+    # What was read before the bad page is kept either way.
+    assert "2026-11" in data["nbs_property"]
+    assert ("nbs_home_prices" in data) == (not shared)
+    assert pauses == [prop.PAUSE] * client.requests
 
 
 def test_release_tables_are_read_without_the_shared_row_reader(
