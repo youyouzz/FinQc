@@ -100,6 +100,24 @@ def test_rates_same_day_basis_points_and_quarterly_levels(tmp_path):
     assert rows["us_m2"]["status"] == "missing"
 
 
+def test_new_mof_fields_do_not_expand_watch_rows_or_alerts(tmp_path):
+    from finqc.ingest.china.sqlite_v1 import SCHEMA
+
+    earlier = NOW - timedelta(days=28)
+    expected = []
+    for feed in ("mof_fiscal", "mof_debt"):
+        values = dict.fromkeys(FEEDS[feed]["fields"], 100.0)
+        # The original watch covered exactly the legacy fiscal and debt fields.
+        expected.extend(f"cn:{feed}.{key}" for key in values if key in SCHEMA[feed][1])
+        bulletin(tmp_path, feed, {"2026-10": values}, earlier)
+        bulletin(tmp_path, feed, {"2026-10": values, "2026-11": values}, NOW)
+    prior = review.build(earlier, tmp_path)
+    current = review.build(NOW, tmp_path, prior)
+    assert len(expected) == 36 + 8
+    assert [k for k in current["rows"] if k.startswith("cn:mof_")] == expected
+    assert [k for k in current["alerts"] if k.startswith("cn:mof_")] == expected
+
+
 def test_tax_money_and_debt_comparators(tmp_path):
     bulletin(
         tmp_path,
