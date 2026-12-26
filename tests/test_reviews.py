@@ -499,3 +499,30 @@ def test_a_cited_alert_stays_cited_when_its_id_loses_the_date() -> None:
 
     assert triggers() == triggers("alert:x@1:other:2026-02-01") == [event]
     assert triggers("alert:x@1:rule") == triggers("alert:x@1:rule:2026-02-01") == []
+
+
+def test_a_cited_release_stays_read_when_it_is_stored_again_with_more_fields() -> None:
+    old, new = "cn:mof_fiscal.fiscal_revenue", "cn:mof_fiscal.education"
+    s = packet()
+    s["instruments"]["shfe:al"]["related"] = [old]
+    event = {
+        "id": "release:mof_fiscal:9",
+        "subjects": [old, new],
+        "since": {old: 4},
+        "edition": 9,
+        "period": "2026-01",
+        "ref": "r",
+    }
+    report = {"ref": "r", "created_at": "2026-02-28T00:00:00+00:00"}
+    s["research"] = {"events": [event], "reports": [report]}
+
+    def subjects(cited: int) -> list[list[str]]:
+        note = question("shfe:al", cited_events=[f"release:mof_fiscal:{cited}"])
+        (item,) = reviews.agenda(s, packet(), [note], NOW)["pending"]
+        return [e["subjects"] for e in item["triggers"]]
+
+    assert subjects(3) == [[old, new]]
+    assert subjects(4) == subjects(9) == []
+    # The new field still reaches a question that follows it.
+    s["instruments"]["shfe:al"]["related"] = [old, new]
+    assert subjects(4) == [[new]]

@@ -248,7 +248,7 @@ def _filled(root: Path, data: dict, previous: dict, when: datetime) -> dict[str,
             continue
         editions: dict[str, dict] = {}
         reported: set[str] = set()
-        gained: set[str] = set()
+        again: set[str] = set()
         changed: set[str] = set()
         for row in pit.china_versions(feed, when, root=root):
             period, values = row["period"], row["values"]
@@ -257,11 +257,10 @@ def _filled(root: Path, data: dict, previous: dict, when: datetime) -> dict[str,
             if row["id"] <= cursor:
                 reported.add(period)
                 continue
-            if values.keys() - before.keys():
-                gained.add(period)
+            again.add(period)
             if storage.revised_fields(before, values):
                 changed.add(period)
-        counts[feed] = len(reported & gained - changed)
+        counts[feed] = len(reported & again - changed)
     return counts
 
 
@@ -381,7 +380,13 @@ def make_report(root, feeds, data, coverage, when, *, historical=False, preview=
         # Keep the existing latest.md pointers. A citation always targets a fixed pair.
         run = f"{when:%Y%m%d-%H%M%S-%f}-{secrets.token_hex(4)}"
         archive = archive_dir / f"{run}.md"
-        ids, events = evidence.china(feeds, data, coverage, report.TITLES)
+        ids, events = evidence.china(
+            feeds,
+            data,
+            coverage,
+            report.TITLES,
+            lambda feed, period: pit.china_versions(feed, when, root=root, period=period),
+        )
         meta = report_index.manifest(
             report_index.CHINA,
             run,

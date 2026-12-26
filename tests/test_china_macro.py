@@ -237,6 +237,26 @@ def test_partial_failure_cooldown_and_retry_only_missing(tmp_path):
     assert not storage.check_state(tmp_path)["failures"]
 
 
+def test_a_period_marked_unread_later_is_not_a_revision(tmp_path):
+    both = [release("2026-11", 6), release("2026-10", 1)]
+    full = dict(SPEC, fields={**SPEC["fields"], "interest": ("利息", "亿元", "fiscal")})
+
+    def update(records, when):
+        spec = dict(full, fetch=Mock(return_value=records))
+        with storage.lock(tmp_path):
+            return cli.refresh(tmp_path, {FEED: spec}, when, force=True)
+
+    update(both, NOW)
+    run(tmp_path, "analysis", "--no-forecast")
+    later = NOW + timedelta(hours=1)
+    result = update([dict(both[0], unread=["interest"]), both[1]], later)
+    assert (result["new"], result["filled"], result["revised"]) == (0, 0, 0)
+    after = pit.china_releases([FEED], later, root=tmp_path)[FEED]
+    assert after["2026-11"]["unread"] == ["interest"] and "unread" not in after["2026-10"]
+    report = run(tmp_path, "analysis", "--preview", now=later)["report"]["markdown"]
+    assert "旧值未变：财政与税收 1 期。" in report and "修订：" not in report
+
+
 def test_retry_says_that_it_does_not_resume_a_forced_check(tmp_path):
     both = [release("2026-11", 3), release("2026-10", 1)]
     assert not fetch(tmp_path, Mock(return_value=both))["errors"]

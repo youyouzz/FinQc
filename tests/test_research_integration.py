@@ -437,3 +437,85 @@ def test_a_reference_row_is_silent_and_leaves_the_release_to_the_report(clock, k
     assert [(t["edition"], t["subjects"]) for t in item["triggers"]] == [(2, [subject])]
     *_, item = weekly()
     assert item["triggers"] == []
+
+
+REVENUE, SPENDING = SUBJECT, "cn:mof_fiscal.fiscal_spending"
+EDUCATION, TOPIC = "cn:mof_fiscal.education", "topic:cn_fiscal"
+
+
+@pytest.mark.parametrize(
+    ("steps", "changes", "told", "about"),
+    [
+        # A release told about, then stored again with a field the parser has learned to read.
+        ("report weekly", {}, {EDUCATION, TOPIC}, {EDUCATION}),
+        # A real revision is news, and about that figure alone.
+        (
+            "report weekly",
+            {"fiscal_spending": 51.0},
+            {EDUCATION, TOPIC, SPENDING},
+            {EDUCATION, SPENDING},
+        ),
+        # The last packet had no report, but its table had shown both figures.
+        ("weekly", {}, {EDUCATION, TOPIC}, {EDUCATION, REVENUE, SPENDING}),
+        # Nobody had read the first report. Nothing may get lost with it.
+        (
+            "report",
+            {},
+            {EDUCATION, TOPIC, REVENUE, SPENDING},
+            {EDUCATION, REVENUE, SPENDING},
+        ),
+    ],
+)
+def test_a_backfill_tells_again_only_what_is_new(clock, steps, changes, told, about):
+    folder = archive.private_dir("research")
+    (folder / "universe.private.json").write_text('{"as_of":"2020-01-01"}')
+    month = (clock.stamp.date().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    values = {"fiscal_revenue": 100.0, "fiscal_spending": 50.0}
+
+    def store(edition, values):
+        clock.stamp += timedelta(seconds=1)
+        row = {
+            "id": edition,
+            "period": month,
+            "feed": "mof_fiscal",
+            "published": clock.stamp.date().isoformat(),
+            "seen": clock.stamp.isoformat(),
+            "url": "https://www.mof.gov.cn/example",
+            "values": values,
+        }
+        storage.write_vintage(ROOT, "mof_fiscal", FEEDS["mof_fiscal"], {month: row}, clock.stamp)
+
+    def weekly():
+        clock.stamp += timedelta(seconds=1)
+        path = long_term.run(False, None)
+        snap = pit.local_record(path.with_name("snapshot.private.json"), clock.stamp)
+        triggers = {
+            item["instrument_id"]: [(t["edition"], set(t["subjects"])) for t in item["triggers"]]
+            for item in snap["tracking"]["pending"]
+        }
+        return path.parent.name, {k: v for k, v in triggers.items() if v}
+
+    first, _ = weekly()
+    for subject in (REVENUE, SPENDING, EDUCATION, TOPIC):
+        clock.stamp += timedelta(seconds=1)
+        note = {"subject_id": subject, "snapshot": first, "thesis": "复核"}
+        tracking.append(folder, note, write=True)
+    store(1, values)
+    for step in steps.split():
+        clock.stamp += timedelta(seconds=1)
+        if step == "report":
+            china(clock.stamp)
+        else:
+            weekly()
+
+    store(2, values | {"education": 9.0} | changes)
+    clock.stamp += timedelta(seconds=1)
+    china(clock.stamp)
+    (event,) = index.query(ROOT, clock.stamp, skill=index.CHINA)[0]["events"]
+    kept = {REVENUE, SPENDING} - {f"cn:mof_fiscal.{k}" for k in changes}
+    assert event["edition"] == 2 and event["since"] == dict.fromkeys(kept, 1)
+    # Once, to the questions it is new to, and naming only what the reader has not been told.
+    _, triggers = weekly()
+    assert triggers == {subject: [(2, about)] for subject in told}
+    _, triggers = weekly()
+    assert triggers == {}

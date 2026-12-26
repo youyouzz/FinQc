@@ -11,6 +11,7 @@ import pytest
 
 from finqc.ai.briefs import long_term
 from finqc.features import subjects
+from finqc.ingest.china import FEEDS
 from finqc.research import evidence
 from finqc.research import report_index as index
 
@@ -339,6 +340,36 @@ def test_china_releases_expire_on_their_own_schedule(monkeypatch, tmp_path):
     reports[:] = [row(3, START.date() + timedelta(days=42))]
     packet = look(42, packet)
     assert not packet["events"] and list(packet["memory"]) == ["release:mof_fiscal:4"]
+
+
+def test_a_release_names_since_when_each_unchanged_figure_is_there():
+    feed, day = "mof_fiscal", "2025-02"
+
+    def edition(number, **values):
+        return {"id": number, "url": "u", "published": "p", "values": values}
+
+    stored = [
+        edition(3, fiscal_revenue=1.0, interest=5.0, vat=7.0),
+        edition(6, fiscal_revenue=2.0, interest=5.0, vat=8.0),
+        # Revenue goes back to its first figure. That is a change too.
+        edition(9, fiscal_revenue=1.0, interest=5.0, vat=8.0, tariff=4.0),
+    ]
+    feeds = {feed: FEEDS[feed]}
+    args = feeds, {feed: {day: stored[-1]}}, {feed: {}}, {}
+    _, (event,) = evidence.china(*args, lambda *key: stored if key == (feed, day) else [])
+    revenue, interest, vat, tariff = (
+        f"cn:mof_fiscal.{k}" for k in ("fiscal_revenue", "interest", "vat", "tariff")
+    )
+    assert event["since"] == {interest: 3, vat: 6}
+    assert evidence.news(event, {}) == [revenue, interest, vat, tariff]
+    assert evidence.news(event, {feed: 3}) == [revenue, vat, tariff]
+    assert evidence.news(event, {feed: 6, "nbs_month": 9}) == [revenue, tariff]
+    assert evidence.news(event, {feed: 9}) == []
+    # A report from before, and one on a new period, count as a whole.
+    _, (plain,) = evidence.china(*args)
+    _, (new,) = evidence.china(*args, lambda *_: stored[-1:])
+    assert plain == new and "since" not in new
+    assert evidence.news(new, {feed: 6}) == new["subjects"]
 
 
 def test_brief_separates_unknown_from_over(tmp_path, first):

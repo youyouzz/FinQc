@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,8 @@ from finqc.features import pit, subjects
 from finqc.research import report_index as index
 from finqc.research.archive import LOCAL
 
-#: @3: a gap in the reports is neither the end of an alert nor, afterwards, a new one.
+#: @3: a gap in the reports is neither the end of an alert nor, afterwards, a new one. A release
+#: stored again with more fields is news about those fields alone.
 VERSION = "research-events@3"
 # Expiry of a saved interpretation, separate from freshness checks on its underlying inputs.
 MAX_DAYS = {index.POSITION: 7, index.CHINA: 35}
@@ -81,10 +83,30 @@ def position(data: dict) -> tuple[list[str], list[dict]]:
     return ids, events
 
 
+def _since(versions: Iterable[dict], edition: int) -> dict[str, int]:
+    """Fields of one period whose figure is older than its latest edition, and since which one.
+
+    A period is stored again as a whole when the parser learns a field or one figure changes."""
+    since: dict[str, int] = {}
+    before: dict[str, float] = {}
+    for row in versions:
+        values = row["values"]
+        since.update((k, row["id"]) for k, v in values.items() if before.get(k) != v)
+        before = values
+    return {k: first for k, first in since.items() if first < edition}
+
+
 def china(
-    feeds: dict, data: dict, coverage: dict, titles: dict
+    feeds: dict,
+    data: dict,
+    coverage: dict,
+    titles: dict,
+    versions: Callable[[str, str], Iterable[dict]] | None = None,
 ) -> tuple[list[str], list[dict]]:
-    """The period and edition distinguish restatements from a new reporting period."""
+    """The period and edition distinguish restatements from a new reporting period.
+
+    `versions(feed, period)` gives the stored editions of one period, oldest first. `since` then
+    names the subjects whose figure an earlier edition had, for readers who know that one."""
     ids, events = [], []
     for feed in feeds:
         rows = data.get(feed, {})
@@ -116,19 +138,33 @@ def china(
         if not affected:
             continue
         ids.extend(affected)
-        events.append(
-            {
-                "id": f"release:{feed}:{edition}",
-                "subjects": affected,
-                "label": titles.get(feed, feed),
-                "period": changed,
-                "latest_period": period,
-                "edition": edition,
-                "published": update["published"],
-                "url": update["url"],
-            }
-        )
+        event = {
+            "id": f"release:{feed}:{edition}",
+            "subjects": affected,
+            "label": titles.get(feed, feed),
+            "period": changed,
+            "latest_period": period,
+            "edition": edition,
+            "published": update["published"],
+            "url": update["url"],
+        }
+        older = _since(versions(feed, changed), edition) if versions else {}
+        since = {subjects.china_id(feed, k): first for k, first in older.items()}
+        if since := {k: since[k] for k in affected if k in since}:
+            event["since"] = since
+        events.append(event)
     return ids, events
+
+
+def news(event: dict, editions: dict[str, int]) -> list[str]:
+    """Subjects of an event that are new to a reader who knows these editions of each release.
+
+    A figure the known edition already had is not news, whichever report shows it next."""
+    kind, feed, edition = _parts(event["id"])
+    if kind != "release":
+        return event["subjects"]
+    known, since = editions.get(feed, 0), event.get("since", {})
+    return [s for s in event["subjects"] if since.get(s, int(edition)) > known]
 
 
 def _judged(root: Path, row: dict, when: datetime) -> dict[str, set[str]]:
@@ -196,8 +232,8 @@ def _parts(event: str) -> tuple[str, str, str]:
     return kind, key, rest
 
 
-def _editions(memory: dict[str, dict]) -> dict[str, int]:
-    """Latest edition seen of each China release. Editions only grow within a feed."""
+def editions(memory: Iterable[str]) -> dict[str, int]:
+    """Latest edition of each China release among event ids. Editions only grow within a feed."""
     latest: dict[str, int] = {}
     for kind, feed, edition in map(_parts, memory):
         if kind == "release":
@@ -242,21 +278,21 @@ def context(root: Path, when: datetime, previous: dict) -> dict[str, Any]:
         covered.update(row["coverage"])
 
     memory = _remembered(previous)
-    editions = _editions(memory)
+    known = editions(memory)
     before = {event_id(k) for k in previous.get("active", [])}
     catalog = subjects.catalog()
     events, again, closed, unobserved, kept = [], [], [], [], {}
     for k, event in active.items():
         kind, key, rest = _parts(k)
         if kind == "release":
-            if int(rest) > editions.get(key, 0):
-                events.append(event)
+            if fresh := news(event, known):
+                events.append(dict(event, subjects=fresh))
         elif k not in memory:
             events.append(event)
         elif k not in before:
             again.append(dict(event, seen=memory[k]["seen"]))
     for k, old in memory.items():
-        kind, key, rest = _parts(k)
+        kind, key, _ = _parts(k)
         if k in active:
             continue
         if kind == "release":
@@ -271,7 +307,7 @@ def context(root: Path, when: datetime, previous: dict) -> dict[str, Any]:
             unobserved.append(dict(entry, covered=subject in covered))
         # Otherwise the factor or this version of it is gone and nothing can answer any more.
     kept |= confirmed
-    latest = _editions(kept)
+    latest = editions(kept)
     return {
         "version": VERSION,
         "reports": refs,

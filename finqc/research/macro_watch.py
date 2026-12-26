@@ -470,7 +470,8 @@ def matching(
 
 
 def already_seen(event: dict, previous: dict, links: set[str]) -> bool:
-    """A later public report may cite a release already present in the previous packet.
+    """A later public report may cite a release already present in the previous packet, also in an
+    earlier edition when the figure has not changed since.
 
     Only a row that can remind counts. One shown for reference has told no one about the release."""
     if "edition" not in event:
@@ -481,7 +482,9 @@ def already_seen(event: dict, previous: dict, links: set[str]) -> bool:
         field not in indicators.READ_ONLY
         and (row := rows.get(field, {})).get("status") == "ok"
         and not row.get("waiting")
-        and row.get("id") == event["edition"]
+        and event.get("since", {}).get(field, event["edition"])
+        <= row.get("id", 0)
+        <= event["edition"]
         and row.get("period") == event["period"]
         for field in fields
     )

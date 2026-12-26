@@ -251,12 +251,17 @@ def agenda(
         ):
             # After the first review, the memory of confirmed events handles re-entry.
             cited.clear()
+        read = evidence.editions(cited)
+        events = [
+            dict(e, subjects=evidence.news(e, read))
+            for e in research.get("events", [])
+            if e["id"] not in cited
+        ]
         triggers = [
             e
-            for e in research.get("events", [])
+            for e in events
             if obj
             and not obj.get("retired")
-            and e["id"] not in cited
             and links.intersection(e["subjects"])
             and not macro_watch.already_seen(e, old.get("macro_watch", {}), links)
             and (
