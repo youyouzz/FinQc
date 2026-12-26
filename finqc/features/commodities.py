@@ -10,7 +10,10 @@ from finqc.ingest import shfe
 
 #: @2: the spread uses the two nearest contracts with real open interest (`shfe.ACTIVE_LEG`),
 #: not the next two calendar months.
-VERSION = "shfe_weekly@2"
+#: @3: hot-rolled coil; zinc, nickel, tin and bonded copper stocks.
+VERSION = "shfe_weekly@3"
+#: Quotes are shown in this order. Stored columns keep the order of `shfe.PRODUCTS`.
+ORDER = ("al", "ao", "cu", "zn", "ni", "sn", "rb", "hc", "au", "ag")
 
 
 def _report(source: str, series: str, when: datetime, root: Path) -> tuple[dict, dict]:
@@ -34,7 +37,8 @@ def weekly(when: datetime, root: Path) -> dict:
     """A weekly report and its inventory tables may be published on different dates."""
     meta, raw = _report("shfe", "weekly", when, root)
     quotes = {}
-    for code, (name, unit) in shfe.PRODUCTS.items():
+    for code in ORDER:
+        name, unit = shfe.PRODUCTS[code]
         row = {k: raw[f"{code}_{k}"] for k in shfe.FIELDS if f"{code}_{k}" in raw}
         for key in ("contract", "near", "far"):
             if key in row:
@@ -43,9 +47,9 @@ def weekly(when: datetime, root: Path) -> dict:
             row["spread"] = row["near_settlement"] - row["far_settlement"]
         quotes[code] = {"name": name, "unit": unit, **row}
     stocks = {}
-    for code in shfe.STOCKS:
+    for code, (name, _) in shfe.STOCKS.items():
         stamp, values = _report("shfe_stock", code, when, root)
-        stocks[code] = {"name": shfe.PRODUCTS[code][0], **stamp, **values}
+        stocks[code] = {"name": name, **stamp, **values}
     return {"report": meta, "quotes": quotes, "stocks": stocks}
 
 
@@ -101,7 +105,10 @@ def readings(panel: dict, macro_rows: dict) -> list[str]:
             f"- {row['name']} {row['contract']} 收盘 {_show(row['close'])} {row['unit']}，"
             f"{_show(week, '+.1%')}{spread}"
         )
-    lines.append("上期所交割仓库（吨），不含厂库和社会库存")
+    lines.append(
+        "上期所交割仓库（吨），不含厂库和社会库存。库存下降也可能是出口或转到库外，不等于短缺。"
+        "国际铜只是上期能源指定的保税仓库，不等于全国保税库存"
+    )
     for row in panel["stocks"].values():
         if "stock" not in row:
             continue

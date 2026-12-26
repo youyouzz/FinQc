@@ -14,7 +14,7 @@
 # - Do not add equities here without an explicit decision: this file is not a stock pool.
 
 schema = 1
-version = "instruments@3"
+version = "instruments@4"
 
 [benchmarks]
 aluminum = "铝"
@@ -35,7 +35,7 @@ maize = "玉米"
 wheat = "小麦"
 soybeans = "大豆"
 
-# SHFE weekly bulletin (shfe_weekly@2): nine products, contract chosen by the ingest rule.
+# SHFE weekly bulletin (shfe_weekly@3): ten products, contract chosen by the ingest rule.
 
 [[instruments]]
 id = "shfe:al"
@@ -116,6 +116,19 @@ name = "螺纹钢"
 kind = "future"
 market = "shfe"
 series = "shfe/weekly/rb"
+unit = "元/吨"
+benchmark = "steel"
+industry = "黑色金属"
+tags = ["黑色金属"]
+related = ["wb:iron_ore"]
+cadence = "weekly"
+
+[[instruments]]
+id = "shfe:hc"
+name = "热卷"
+kind = "future"
+market = "shfe"
+series = "shfe/weekly/hc"
 unit = "元/吨"
 benchmark = "steel"
 industry = "黑色金属"

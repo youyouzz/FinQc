@@ -28,7 +28,7 @@ UNIVERSE: dict[str, Any] = {
 def test_public_defaults_cover_existing_feeds() -> None:
     registry = instruments.resolve({})
     json.dumps(registry, allow_nan=False)
-    assert instruments.version() == "instruments@3"
+    assert instruments.version() == "instruments@4"
     futures = {k: v for k, v in registry.items() if v["kind"] == "future"}
     assert {v["series"] for v in futures.values()} == {
         f"shfe/weekly/{code}" for code in shfe.PRODUCTS

@@ -117,8 +117,8 @@ def test_price_crossings_staleness_and_filing_without_new_trade() -> None:
 def test_coverage_marks_missing_partial_and_stale_separately() -> None:
     s = packet()
     result = commodities.coverage(s["commodities"], s["macro"])
-    assert result["counts"]["shfe"] == {"total": 9, "ready": 0}
-    assert result["counts"]["shfe_stock"] == {"total": 3, "ready": 1}
+    assert result["counts"]["shfe"] == {"total": 10, "ready": 0}
+    assert result["counts"]["shfe_stock"] == {"total": 7, "ready": 1}
     assert result["counts"]["worldbank"] == {"total": 15, "ready": 0}
     assert "settlement" in result["gaps"]["al"]
     assert "过期" in result["gaps"]["stock/ao"]

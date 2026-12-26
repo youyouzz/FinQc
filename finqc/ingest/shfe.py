@@ -14,6 +14,7 @@ from lxml import html
 from finqc.ingest.macro_common import Fetched, Source, http_get
 
 BASE = "https://www.shfe.com.cn/data/tradedata/future"
+#: Stored columns follow this order, so a new product goes at the end.
 PRODUCTS = {
     "al": ("沪铝", "元/吨"),
     "ao": ("氧化铝", "元/吨"),
@@ -24,8 +25,20 @@ PRODUCTS = {
     "rb": ("螺纹钢", "元/吨"),
     "au": ("沪金", "元/克"),
     "ag": ("沪银", "元/千克"),
+    "hc": ("热卷", "元/吨"),
 }
-STOCKS = ("al", "ao", "cu")
+#: Warehouse reports in tonnes: name and the exchange folder of the page. Bonded copper trades
+#: on INE, whose warehouses are bonded ones, but SHFE serves its page. The steel pages list
+#: warrants only, without a stock total, and are not read.
+STOCKS = {
+    "al": ("沪铝", "shfe"),
+    "ao": ("氧化铝", "shfe"),
+    "cu": ("沪铜", "shfe"),
+    "zn": ("沪锌", "shfe"),
+    "ni": ("沪镍", "shfe"),
+    "sn": ("沪锡", "shfe"),
+    "bc": ("国际铜保税仓库", "ine"),
+}
 FIELDS = (
     "contract", "close", "change", "settlement",
     "near", "near_settlement", "far", "far_settlement",
@@ -42,7 +55,7 @@ def url(series: str, day: date) -> str:
         return f"{BASE}/weeklydata/{day:%Y%m%d}.dat"
     if series not in STOCKS:
         raise ValueError("unknown SHFE series")
-    return f"{BASE}/stockdata/weeklystock_{day:%Y%m%d}/ZH/shfe/{series}.html"
+    return f"{BASE}/stockdata/weeklystock_{day:%Y%m%d}/ZH/{STOCKS[series][1]}/{series}.html"
 
 
 def _number(raw: object) -> float:
@@ -115,6 +128,19 @@ def parse_quotes(data: dict[str, Any], day: date) -> pd.DataFrame:
     return pd.DataFrame([{"date": day, **result}], columns=["date", *QUOTE_COLUMNS])
 
 
+def _single_region(rows: list[list[str]]) -> list[list[str]]:
+    """The subtotal of a table without a grand total, if one region is all there is.
+
+    The bonded copper page of December 2025 lists Shanghai only and ends at 合计. The first
+    warehouse of a region has one more cell, the region's name."""
+    subtotals = [r for r in rows if r and r[0] == "合计"]
+    stores = [r for r in rows if len(r) in (10, 11) and r[0] != "合计"]
+    if len(subtotals) != 1 or sum(len(r) == 11 for r in stores) != 1:
+        return []
+    sums = [sum(_number(x) for x in column) for column in zip(*(r[-9:] for r in stores))]
+    return subtotals if sums == [_number(x) for x in subtotals[0][1:]] else []
+
+
 def parse_stock(content: bytes, day: date) -> pd.DataFrame:
     """Extract the warehouse total, excluding the separate factory warrant table."""
     page = html.fromstring(content.decode("utf-8"))
@@ -127,7 +153,7 @@ def parse_stock(content: bytes, day: date) -> pd.DataFrame:
         ["".join(c.itertext()).strip() for c in tr.xpath("./td|./th")]
         for tr in tables[0].xpath(".//tr")
     ]
-    totals = [r for r in rows if r and r[0] == "总计"]
+    totals = [r for r in rows if r and r[0] == "总计"] or _single_region(rows)
     if (
         len(totals) != 1
         or len(totals[0]) != 10
@@ -172,5 +198,5 @@ def fetch(series: str) -> Fetched:
 
 SOURCES = {
     "shfe": Source(QUOTE_COLUMNS, ("weekly",), fetch),
-    "shfe_stock": Source(STOCK_COLUMNS, STOCKS, fetch),
+    "shfe_stock": Source(STOCK_COLUMNS, tuple(STOCKS), fetch),
 }

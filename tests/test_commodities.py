@@ -19,6 +19,12 @@ DAY = date(2025, 12, 19)
 NOW = datetime(2025, 12, 20, 2, tzinfo=UTC)
 
 
+class Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz)
+
+
 def quotes() -> dict:
     def contract(month: str, oi: int, price: float, volume: int = 1) -> dict:
         return {
@@ -57,6 +63,12 @@ def stock() -> bytes:
             "</tr></table><table><tr><td>厂库</td></tr><tr><td>总计</td><td>999</td></tr></table>",
         )
     )
+
+
+def missing() -> requests.HTTPError:
+    r = requests.Response()
+    r.status_code = 404
+    return requests.HTTPError(response=r)
 
 
 def test_shfe_asof_contract_and_separate_inventory(tmp_path: Path) -> None:
@@ -132,19 +144,13 @@ def test_spread_skips_months_that_hardly_trade() -> None:
 
 
 def test_short_week_and_no_daily_job_change(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return NOW.astimezone(tz)
-
     fetched = []
 
     def get(url: str) -> requests.Response:
         fetched.append(url)
-        r = requests.Response()
         if len(fetched) == 1:
-            r.status_code = 404
-            raise requests.HTTPError(response=r)
+            raise missing()
+        r = requests.Response()
         r._content = stock().replace(b"2025-12-19", b"2025-12-18")
         return r
 
@@ -153,6 +159,50 @@ def test_short_week_and_no_daily_job_change(monkeypatch: pytest.MonkeyPatch) -> 
     assert shfe.fetch("al")[1].iloc[0]["date"] == DAY - timedelta(days=1)
     assert len(fetched) == 2
     assert not {"shfe", "shfe_stock", "worldbank"}.intersection(macro.DAILY)
+
+
+def test_new_products_leave_stored_columns_alone_and_sit_beside_their_peers() -> None:
+    assert shfe.QUOTE_COLUMNS[-8:] == tuple(f"hc_{k}" for k in shfe.FIELDS)
+    old = ("al", "ao", "cu", "zn", "ni", "sn", "rb", "au", "ag")
+    assert shfe.QUOTE_COLUMNS[:72] == tuple(f"{c}_{k}" for c in old for k in shfe.FIELDS)
+    assert set(commodities.ORDER) == set(shfe.PRODUCTS)
+    assert commodities.ORDER.index("hc") == commodities.ORDER.index("rb") + 1
+    # The spread rule reads coil like any other product.
+    data = quotes()
+    for row in data["o_cursor"]:
+        row["PRODUCTID"] = "hc_f"
+        row["INSTRUMENTID"] = row["INSTRUMENTID"].replace("al", "hc")
+    row = shfe.parse_quotes(data, DAY).iloc[0]
+    assert (row["hc_contract"], row["hc_near"], row["hc_far"]) == (2602, 2601, 2602)
+    assert pd.isna(row["al_close"])
+
+
+def test_bonded_copper_page_and_its_single_region_layout() -> None:
+    assert shfe.url("bc", DAY).endswith("/weeklystock_20251219/ZH/ine/bc.html")
+    assert shfe.url("zn", DAY).endswith("/weeklystock_20251219/ZH/shfe/zn.html")
+    with pytest.raises(ValueError):
+        shfe.url("rb", DAY)
+
+    def table(*rows: tuple) -> bytes:
+        body = "".join(
+            "<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows
+        )
+        head = stock().decode().split("<tr><td>总计</td>")[0]
+        return (head + body + "</table>").encode()
+
+    product = ("铜(BC)", "单位：吨")
+    first = ("上海", "甲库", 60, 40, 50, 44, -10, 4, 20, 21, 1)
+    second = ("乙库", 40, 0, 45, 0, 5, 0, 0, 0, 0)
+    subtotal = ("合计", 100, 40, 95, 44, -5, 4, 20, 21, 1)
+    row = shfe.parse_stock(table(product, first, second, subtotal), DAY).iloc[0]
+    assert list(row[1:]) == [95, 44, -5, 4]
+    for bad in (
+        (product, first, subtotal),  # a warehouse is missing
+        (product, first, ("广东", *second), subtotal),  # two regions need 总计
+        (product, first, second, subtotal, subtotal),
+    ):
+        with pytest.raises(ValueError):
+            shfe.parse_stock(table(*bad), DAY)
 
 
 def test_pink_sheet_keeps_missing_months_and_publication_lag(
