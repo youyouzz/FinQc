@@ -48,7 +48,7 @@ FinQc 统一负责经济与金融研究、投资决策支持和个人财务分�
 ## 备份与清理
 
 - `market/*/raw`、增量目录与 `updates.jsonl`、`market/*/fundamentals/`、`macro/`、`text/` 不可重建，需备份；`market/*/clean`、`features/`、`models/`、`runs/` 可由原始数据重建，可清理。`snapshots/` 不能清理：行情每次更新后清洗结果都会变，旧快照无法按原样重建，而回测记录引用它们。港股 / 美股的原始数据是 `indexone*/`、`tushare/` 和 `eod_status*.jsonl`。
-- `jobs/backup.sh <目录>` 复制上一条列出的不可重建数据并逐个校验，默认不含 `data/private/`。
+- `jobs/backup.sh <目录>` 复制上一条列出的不可重建数据并逐个校验，默认不含 `data/private/`。源目录或目的地里有链接时拒绝执行。
 - 中国公报的检查记录、原始预测、报告对照基准和版本文件都要备份。停用字段时保留旧库的[历史字段定义](finqc/ingest/china/sqlite_v1.py)。
 
 ## 运行环境
