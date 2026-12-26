@@ -39,7 +39,14 @@ def test_combined_report_uses_observation_end_and_published_yoy() -> None:
                 流通中货币(M0)余额15万亿元，同比增长9.5%。
                 本外币存款余额360万亿元。月末人民币存款余额350万亿元，同比增长6%。
                 月末人民币贷款余额260万亿元，同比增长4%。
-                一季度人民币贷款增加5万亿元。分部门看，住户贷款减少2500亿元。
+                初步统计，2026年一季度社会融资规模增量累计为9万亿元，同比多200亿元。
+                其中，对实体经济发放的人民币贷款增加3万亿元；企业债券净融资－25亿元；
+                政府债券净融资2万亿元，同比少0.15万亿元；非金融企业境内股票融资310亿元。
+                一季度人民币存款增加9万亿元。其中，住户存款增加2万亿元，非银行业金融机构存款减少500亿元。
+                一季度人民币贷款增加5万亿元。分部门看，住户贷款减少2500亿元，
+                其中，短期贷款减少3000亿元，中长期贷款增加500亿元；
+                企（事）业单位贷款增加5万亿元，其中，短期贷款增加1万亿元，
+                中长期贷款增加4.1万亿元，票据融资减少1000亿元。
                 同业拆借月加权平均利率为1.3%，质押式债券回购月加权平均利率为1.45%。
                 国家外汇储备余额为3.1万亿美元。""",
         },
@@ -67,6 +74,20 @@ def test_combined_report_uses_observation_end_and_published_yoy() -> None:
                 "deposits": 350,
                 "deposits_yoy": 6,
                 "household_loans_ytd": -0.25,
+                "hh_short_ytd": -0.3,
+                "hh_ml_ytd": 0.05,
+                "hh_deposits_ytd": 2,
+                "nonbank_deposits_ytd": -0.05,
+                "corp_loans_ytd": 5,
+                "corp_short_ytd": 1,
+                "corp_ml_ytd": 4.1,
+                "bills_ytd": -0.1,
+                "tsf_flow_ytd": 9,
+                "real_rmb_loans_ytd": 3,
+                "corp_bond_net_ytd": -0.0025,
+                "gov_bond_net_ytd": 2,
+                "gov_bond_net_yoy_diff": -1500,
+                "equity_ytd": 0.031,
                 "fx_reserves": 3.1,
                 "interbank_rate": 1.3,
                 "repo_rate": 1.45,
@@ -149,3 +170,23 @@ def test_link_outside_section_raises() -> None:
     index = _Q3.replace('href="q3"', 'href="https://example.org/q3"')
     with pytest.raises(ValueError):
         _fetch({"index.html": index}, day, day)
+
+
+def test_only_january_accepts_monthly_flows_as_ytd() -> None:
+    page = pbc._Page(
+        "(M2)余额100万亿元。初步统计，2026年1月份社会融资规模增量为5050亿元。"
+        "其中，对实体经济发放的人民币贷款减少9亿元；企业债券净融资100亿元；"
+        "政府债券净融资200亿元，同比多50亿元。"
+        "11月份人民币贷款增加3万亿元。分部门看，住户贷款增加5亿元。"
+        "前两个月人民币存款增加200亿元。其中，住户存款增加180亿元。"
+    )
+    assert pbc._values(page, date(2026, 1, 31)) == {
+        "m2": 100,
+        "tsf_flow_ytd": 0.505,
+        "real_rmb_loans_ytd": -0.0009,
+        "corp_bond_net_ytd": 0.01,
+        "gov_bond_net_ytd": 0.02,
+        "gov_bond_net_yoy_diff": 50,
+    }
+    assert pbc._values(page, date(2026, 2, 28)) == {"m2": 100, "hh_deposits_ytd": 0.018}
+    assert pbc._values(page, date(2026, 11, 30)) == {"m2": 100}

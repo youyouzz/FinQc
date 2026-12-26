@@ -1,4 +1,4 @@
-"""人民银行调查统计司月报。社融仅取金融统计报告中直接披露的存量。
+"""人民银行金融统计报告及金融机构人民币信贷收支表。
 
 Migrated from PersonalAgent `sources/macro/pbc.py`.
 """
@@ -32,6 +32,32 @@ FEEDS: dict[str, dict[str, Any]] = {
             "deposits": ("人民币存款余额", "万亿元", "money"),
             "deposits_yoy": ("人民币存款余额同比", "%", "money"),
             "household_loans_ytd": ("住户人民币贷款年内累计增减", "万亿元", "debt"),
+            "hh_short_ytd": ("住户人民币短期贷款累计增减", "万亿元", "debt"),
+            "hh_ml_ytd": ("住户人民币中长期贷款累计增减", "万亿元", "debt"),
+            "hh_deposits_ytd": ("住户人民币存款累计增减", "万亿元", "money"),
+            "nonbank_deposits_ytd": (
+                "非银行业金融机构人民币存款累计增减",
+                "万亿元",
+                "money",
+            ),
+            "corp_loans_ytd": ("企（事）业单位人民币贷款累计增减", "万亿元", "debt"),
+            "corp_short_ytd": ("企（事）业单位短期贷款累计增减", "万亿元", "debt"),
+            "corp_ml_ytd": ("企（事）业单位中长期贷款累计增减", "万亿元", "debt"),
+            "bills_ytd": ("企（事）业单位票据融资累计增减", "万亿元", "debt"),
+            "tsf_flow_ytd": ("社会融资规模累计增量", "万亿元", "debt"),
+            "gov_bond_net_ytd": ("政府债券累计净融资", "万亿元", "debt"),
+            "gov_bond_net_yoy_diff": (
+                "政府债券累计净融资同比增减（公报）",
+                "亿元",
+                "debt",
+            ),
+            "real_rmb_loans_ytd": (
+                "对实体经济发放的人民币贷款累计增减",
+                "万亿元",
+                "debt",
+            ),
+            "corp_bond_net_ytd": ("企业债券累计净融资", "万亿元", "debt"),
+            "equity_ytd": ("非金融企业境内股票融资（累计）", "万亿元", "debt"),
             "tsf": ("社会融资规模存量", "万亿元", "debt"),
             "tsf_yoy": ("社会融资规模存量同比", "%", "debt"),
             "gov_bonds": ("社融中政府债券余额", "万亿元", "debt"),
@@ -104,6 +130,70 @@ def _url(path: str) -> str:
     return url
 
 
+def _flows(text: str, when: date) -> dict[str, float]:
+    # Only January's monthly figure is also a year-to-date figure.
+    months = "一 [两二] 三 四 五 六 七 八 九 十 十一 十二".split()
+    spans = [f"前{months[when.month - 1]}个月"]
+    spans.extend(k for k, m in _MONTHS.items() if k and m == when.month)
+    if when.month == 1:
+        spans.append("1月份?")
+    span = r"(?<!\d)(?:" + "|".join(spans) + ")"
+    values: dict[str, float] = {}
+
+    def read(key, section, label, sign="(增加|减少)", unit="万亿元"):
+        match = re.search(label + sign + _NUMBER + "(万?亿元)", section)
+        if match:
+            value = float(match[2])
+            if match[3] != unit:
+                value = value / 10000 if unit == "万亿元" else round(value * 10000, 6)
+            values[key] = -value if match[1] in ("减少", "-", "−", "少") else value
+
+    cumulative = "(?:累计)?" if when.month == 1 else "累计"
+    flow = re.search(
+        f"{when.year}年"
+        + span
+        + "社会融资规模增量"
+        + cumulative
+        + r"为([\d.]+万?亿元[^。]*。其中,[^。]+)",
+        text,
+    )
+    if flow:
+        body = flow[1]
+        read("tsf_flow_ytd", body, "^", "([-−+]?)")
+        read("real_rmb_loans_ytd", body, "对实体经济发放的人民币贷款")
+        for key, label in (
+            ("corp_bond_net_ytd", "企业债券净融资"),
+            ("gov_bond_net_ytd", "政府债券净融资"),
+            ("equity_ytd", "非金融企业境内股票融资"),
+        ):
+            read(key, body, label + "为?", "([-−+]?)")
+        # Use the announced difference: subtracting rounded totals loses precision.
+        read(
+            "gov_bond_net_yoy_diff",
+            body,
+            r"政府债券净融资[^,;]*,同比",
+            "(多|少)",
+            "亿元",
+        )
+
+    change = r"(?:增加|减少)[\d.]+万?亿元。"
+    loans = re.search(span + "人民币贷款" + change + r"分部门看,(住户贷款[^。]+)", text)
+    if loans:
+        household, _, corporate = loans[1].partition("企(事)业单位贷款")
+        read("household_loans_ytd", household, "^住户贷款")
+        corporate = corporate.partition(";")[0]
+        read("corp_loans_ytd", corporate, "^")
+        read("bills_ytd", corporate, "票据融资")
+        for key, section in (("hh", household.partition(";")[0]), ("corp", corporate)):
+            read(key + "_short_ytd", section, "短期贷款")
+            read(key + "_ml_ytd", section, "中长期贷款")
+    deposits = re.search(span + "人民币存款" + change + r"其中,([^。]+)", text)
+    if deposits:
+        read("hh_deposits_ytd", deposits[1], "住户存款")
+        read("nonbank_deposits_ytd", deposits[1], "非银行业金融机构存款")
+    return values
+
+
 def _values(page: _Page, when: date) -> dict[str, float]:
     title = page.meta.get("ArticleTitle")
     if title and _report(title) != when:
@@ -134,16 +224,7 @@ def _values(page: _Page, when: date) -> dict[str, float]:
                 )
     if "m2" not in values:
         raise ValueError("央行金融统计报告未找到M2余额")
-    # 只采集有年内累计时间说明的住户增减，亿元统一换为万亿元。
-    change = re.search(
-        r"(?<!\d)(?:1月份?|前[一二两三四五六七八九十]+个月|一季度|上半年|前三季度|全年)"
-        r"人民币贷款(?:增加|减少)[\d.]+万?亿元。分部门看,住户贷款"
-        r"(增加|减少)" + _NUMBER + "(万?亿元)",
-        text,
-    )
-    if change:
-        amount = float(change[2]) / (10000 if change[3] == "亿元" else 1)
-        values["household_loans_ytd"] = -amount if change[1] == "减少" else amount
+    values.update(_flows(text, when))
     for key, pattern in (
         ("fx_reserves", "国家外汇储备余额为?" + _NUMBER + "万亿美元"),
         ("interbank_rate", "同业拆借月?加权平均利率为" + _NUMBER + "%"),
