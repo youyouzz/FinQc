@@ -186,6 +186,36 @@ def test_report_counts_every_edition_since_the_last_one(
     assert f"更新 1 期（其中历史补录或修订 {revised} 期{extra}）" in text
 
 
+def test_back_to_extends_a_forced_window_once(tmp_path, monkeypatch):
+    january = datetime(2027, 1, 1, 12, tzinfo=storage.LOCAL)
+    month, quarter = FEEDS["nbs_month"], FEEDS["nbs_quarter"]
+
+    def window(spec, *back_to):
+        spec = dict(spec, back_to=date(*back_to, 1)) if back_to else spec
+        return [label for label, _ in storage.periods(spec, january)]
+
+    usual = window(month)
+    assert usual[0] == "2025-10"
+    assert window(month, 2025, 9) == ["2025-09", *usual]
+    assert window(month, 2026, 11) == usual  # never shorter
+    assert window(quarter)[0] == "2024-Q4" and window(quarter, 2024, 8)[0] == "2024-Q3"
+
+    seen = Mock(return_value={"errors": {}})
+    monkeypatch.setattr(cli, "refresh", seen)
+    args = ("update", "--module", "employment,forex", "--force")
+    run(tmp_path, *args, "--back-to", "2025-09", now=january)
+    feeds = seen.call_args.args[1]
+    assert feeds["nbs_month"]["back_to"] == feeds["nbs_quarter"]["back_to"]
+    assert "back_to" not in feeds["safe_fx"] and "back_to" not in month
+    run(tmp_path, *args, now=january)
+    assert seen.call_args.args[1]["nbs_month"] is month
+    for bad in ("2023-12", "2027-02"):
+        with pytest.raises(ValueError, match="back-to"):
+            run(tmp_path, *args, "--back-to", bad, now=january)
+    with pytest.raises(SystemExit):
+        cli.parse(["update", "--back-to", "2025-09"])
+
+
 def test_partial_failure_cooldown_and_retry_only_missing(tmp_path):
     def fail(*_args):
         yield release("2026-11", 3)

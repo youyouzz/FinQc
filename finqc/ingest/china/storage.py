@@ -105,6 +105,10 @@ def periods(spec, now):
     if freq == "Y" and "retain_from" in spec:
         count = max(count, today.year - spec["retain_from"])
     idx = ((today.year * 12 + today.month - 1) // months) * months
+    if first := spec.get("back_to"):  # one-off, never shorter than the usual window
+        count = max(
+            count, idx // months - (first.year * 12 + first.month - 1) // months
+        )
     for i in range(count - 1, -1, -1):
         y, mo = divmod(idx - months * i - 1, 12)
         m = mo + 1

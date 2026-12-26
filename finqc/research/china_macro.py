@@ -59,6 +59,13 @@ def parse(argv):
                 action="store_true",
                 help="立即重试未完成的缺口，保留成功期次",
             )
+        if name == "update":
+            child.add_argument(
+                "--back-to",
+                type=lambda s: datetime.strptime(s, "%Y-%m").date(),
+                metavar="YYYY-MM",
+                help="与 --force 合用，把月度、季度来源的重查窗口向前延长到该月，不早于 2024-01",
+            )
         if name in ("run", "analysis"):
             child.add_argument(
                 "--offline", action="store_true", help="禁用网络，analysis 默认离线"
@@ -112,6 +119,8 @@ def parse(argv):
         getattr(args, "offline", False) or getattr(args, "as_of", None)
     ):
         parser.error("强制联网检查不能与离线或历史模式同时使用")
+    if getattr(args, "back_to", None) and not args.force:
+        parser.error("--back-to 须与 --force 合用")
     return args
 
 
@@ -420,6 +429,13 @@ def execute(args, now, *, clock=None):
         if cutoff > now.date():
             raise ValueError("历史快照不能选未来日期")
         now = min(now, datetime.combine(cutoff, time.max, tzinfo=LOCAL))
+    if getattr(args, "back_to", None):
+        if not date(2024, 1, 1) <= args.back_to <= now.date():
+            raise ValueError("--back-to 须在 2024-01 至本月之间")
+        feeds = {
+            k: spec if spec["freq"] == "D" else dict(spec, back_to=args.back_to)
+            for k, spec in feeds.items()
+        }
     if args.action == "backtest":
         scores = china_baselines.backtest(now, root)
         return {"scored": sum("actual" in r for r in scores), "forecasts": scores}
