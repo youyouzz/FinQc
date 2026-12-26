@@ -627,6 +627,7 @@ class ReleaseClient:
         self.get = get
         self.known = known
         self.pages = {}
+        self.now = now
         self.today = now.date()
         self.rejected = {}
         self.candidates = {}
@@ -731,6 +732,8 @@ def fetch(
         try:
             if published < last:
                 raise ValueError("发布日期不符")
+            if not nbs_property.is_out(page, published, url, get):
+                continue
             if feed_id == "nbs_pmi":
                 observations = _pmi(page, last)
             else:

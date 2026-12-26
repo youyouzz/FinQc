@@ -166,7 +166,7 @@ def test_shared_listing_and_periods():
         capacity() * 2,
         1,
     )
-    get = Mock(side_effect=pages.__getitem__)
+    get = Mock(side_effect=pages.__getitem__, now=datetime(2026, 12, 26, tzinfo=storage.LOCAL))
     assert set(select("industry")) == nbs.FEEDS.keys() - {"nbs_cpi"}
     for feed, day in (
         ("nbs_output", NOV),
@@ -286,7 +286,7 @@ def test_survey_one_page_and_revised_overlap_are_point_in_time(tmp_path):
             last,
             survey(last, value),
         )
-        client = Mock(side_effect=pages.__getitem__, requests=2)
+        client = Mock(side_effect=pages.__getitem__, requests=2, now=day)
         known = pit.china_releases(feeds, day, root=tmp_path)
         result = storage.update(tmp_path, feeds, known, state, day, client)
         assert not result["errors"] and client.call_count == 2
@@ -463,7 +463,7 @@ def test_one_bad_article_keeps_older_months_and_does_not_rescan_history(
     feeds = {feed: dict(FEEDS[feed], history=3)}
     state = {}
     now = datetime(2026, 11, 28, tzinfo=storage.LOCAL)
-    get = Mock(side_effect=pages.__getitem__, requests=6)
+    get = Mock(side_effect=pages.__getitem__, requests=6, now=now)
     storage.update(tmp_path, feeds, {}, state, now, get)
     known = pit.china_releases(feeds, now, root=tmp_path)
     assert set(known[feed]) == {"2026-10", "2026-08"}
@@ -506,6 +506,66 @@ def test_recent_damaged_article_has_backoff_and_explicit_retry(tmp_path, monkeyp
     assert not result["errors"] and len(calls) == 4
     assert "2026-10" in pit.china_releases(feeds, later, root=tmp_path)[feed]
     assert not storage.check_state(tmp_path)["failures"]
+
+
+RELEASES = {
+    "nbs_output": ("2026年1—11月份规模以上工业增加值增长3.7%", date(2026, 12, 15), output),
+    "nbs_profit": ("2026年1—10月份全国规模以上工业企业利润", date(2026, 11, 27), profit),
+    "nbs_capacity": ("2026年三季度全国规模以上工业产能利用率为70%", date(2026, 10, 19), capacity),
+    "nbs_pmi": ("2026年11月中国采购经理指数运行情况", NOV, survey),
+    "nbs_cpi": ("2026年11月份居民消费价格同比上涨0.6%", date(2026, 12, 9), lambda: cpi()),
+}
+
+
+@pytest.mark.parametrize("feed", RELEASES)
+def test_a_release_waits_for_its_printed_time(feed, tmp_path, monkeypatch):
+    from finqc.ingest.china import web
+    from finqc.research import china_macro as cli
+
+    title, day, body = RELEASES[feed]
+    pages, calls = {}, []
+    url = article(pages, title, day, body())
+    article(pages, "其他稿件", date(2025, 1, 2), "")  # the list ends here
+
+    def saved(client, url, *args):
+        calls.append(url)
+        client.requests += 1
+        return pages[url]
+
+    monkeypatch.setattr(web.Client, "_download", saved)
+    feeds = {feed: dict(FEEDS[feed], history=1)}
+    due = datetime(day.year, day.month, day.day, 9, 30, tzinfo=storage.LOCAL)
+
+    def stored(root, now):
+        calls.clear()
+        nbs_property._refused.clear()  # each run is a process of its own
+        errors = cli.refresh(root, feeds, now)["errors"]
+        return bool(pit.china_releases(feeds, now, root=root).get(feed)), errors
+
+    # Up a minute early it is no release yet, and no fault of the page either.
+    early, errors = stored(tmp_path, due - timedelta(minutes=1))
+    assert not early and "解析失败" not in str(errors) and not nbs_property._refused
+    assert "rejected" not in str(storage.check_state(tmp_path).get("failures"))
+    # The next day it is asked for again, although the period has been looked for.
+    assert stored(tmp_path, due + timedelta(days=1)) == (True, {})
+    assert stored(tmp_path / "on time", due) == (True, {})
+    # A time that is none leaves the period out and says so.
+    pages[url] = pages[url].replace(" 09:30", " 29:80")
+    found, errors = stored(tmp_path / "no time", due + timedelta(hours=3))
+    assert not found and "发布时间不成立" in errors[feed] and calls[-1] == url
+    assert not nbs_property._refused
+
+
+@pytest.mark.parametrize("feed", RELEASES)
+def test_the_titles_of_a_release_agree(feed):
+    title, day, body = RELEASES[feed]
+    pages = {}
+    page = pages[article(pages, title, day, body())]
+    wanted = nbs_property.article(day, nbs._issue, nbs._issue(nbs._text(title)))
+    site = "<title>{} - 国家统计局</title>"
+    assert wanted(page) and wanted(page + site.format(title)) and wanted(page + site.format("数据"))
+    for other in (title.replace("2026", "2025"), RELEASES["nbs_cpi"][0].replace("11", "10")):
+        assert not wanted(page + site.format(other)) and not wanted(site.format(other) + page)
 
 
 def test_combined_update_reuses_the_directory_after_http_cache_eviction(
@@ -653,7 +713,8 @@ def test_core_cpi_of_a_month_is_the_row_of_its_own_release(m):
     article(pages, f"2026年{m}月份工业生产者出厂价格同比上涨5.3%", published, "出厂", 0)
     title = f"2026年{m}月份居民消费价格同比上涨0.6%"
     url = article(pages, title, published, cpi(m).replace("1—12月同比", "2026年"), 0)
-    (row,) = nbs.fetch("nbs_cpi", last, last, pages.__getitem__)
+    get = Mock(side_effect=pages.__getitem__, now=datetime(2027, 1, 26, tzinfo=storage.LOCAL))
+    (row,) = nbs.fetch("nbs_cpi", last, last, get)
     # January has no figure for the year to date, and is no poorer for it.
     expected = {k: v for k, v in CORE.items() if m != 1 or "ytd" not in k}
     assert row == {

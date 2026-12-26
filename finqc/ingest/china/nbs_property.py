@@ -115,14 +115,17 @@ def _stamp(page: str, day: date) -> re.Match | None:
 
 
 def article[T](day: date, read_title: Callable[[str], T], expected: T) -> Callable[[str], bool]:
-    """Whether a page is the release that was asked for: a title that reads as expected, published
-    on the day in the list, and figures in a table or in the text."""
+    """Whether a page is the release that was asked for: titles that read as expected, published
+    on the day in the list, and figures in a table or in the text.
+
+    `read_title` returns nothing for a title of another kind, such as the name of the site. All
+    the others have to agree. The parsers hold the names of the tables to the same period."""
 
     def wanted(page: str) -> bool:
         header = r"""name=["']ArticleTitle["']\s+content=["']([^"']+)|<title[^>]*>(.*?)</title>"""
         found = re.finditer(header, page, re.DOTALL | re.IGNORECASE)
         titles = [nbs._text(match[1] or match[2] or "") for match in found]
-        if expected not in map(read_title, titles) or not _stamp(page, day):
+        if {read_title(t) or None for t in titles} - {None} != {expected} or not _stamp(page, day):
             return False
         # Titles have figures too: 增长4.6%.
         body = re.sub(r"(?is)<(script|style|title)\b.*?</\1>", "", page)
@@ -239,11 +242,20 @@ def published_at(page: str, day: date, url: str) -> datetime:
     stamp = _stamp(page, day)
     if stamp is None:
         raise ValueError(f"统计局稿件发布日期不符：{url}")
-    return datetime.strptime(stamp[1], "%Y/%m/%d %H:%M").replace(tzinfo=LOCAL)
+    try:
+        return datetime.strptime(stamp[1], "%Y/%m/%d %H:%M").replace(tzinfo=LOCAL)
+    except ValueError as error:
+        raise ValueError(f"统计局稿件发布时间不成立：{stamp[1]}") from error
 
 
 def _now() -> datetime:
     return datetime.now(LOCAL)
+
+
+def is_out(page: str, day: date, url: str, get: object) -> bool:
+    """Whether the release time printed on a page has come, by the clock of the run if `get` has
+    one. The store keeps the day only, so a page that is up early waits for the next check."""
+    return published_at(page, day, url) <= (getattr(get, "now", None) or _now())
 
 
 def tables(page: str) -> Iterator[tuple[str, list[list[str]]]]:
@@ -438,8 +450,7 @@ def fetch(
         if not start <= last <= end:
             continue
         page = read(get, url, article(published, period, last))
-        # The store keeps the day only. A page up before its printed time waits for the next check.
-        if published_at(page, published, url) <= _now():
+        if is_out(page, published, url, get):
             yield {
                 "period": last.strftime("%Y-%m"),
                 "published": published.isoformat(),
