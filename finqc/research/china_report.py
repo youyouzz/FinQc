@@ -145,8 +145,8 @@ def property_funds(rows: dict):
     resale = [q for q in sorted(rows) if _number(rows[q]["values"].get("resale_area"))]
     if resale:
         yield (
-            f"\n**城镇二手房网签面积**（住房城乡建设部数据，不限住宅）自 2026-08 起公布，"
-            f"现有 {len(resale)} 期，这里不算历史分位。原稿没有说明同比是否按可比口径。"
+            f"\n**城镇二手房网签面积**（住房城乡建设部数据，不限住宅）2026 年 9 月 15 日首次公布，"
+            f"首期是 1—8 月累计，现有 {len(resale)} 期，这里不算历史分位。原稿没有说明同比是否按可比口径。"
         )
         yield "\n|年初累计至|万平方米|公布同比|\n|---|---:|---:|"
         for q in resale[-6:]:
@@ -347,6 +347,8 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
     p = max(rows)
     row = rows[p]
     lines = [f"观察期 **{p}**　[原始发布]({row['url']}) · {row['published']}"]
+    if "version" in spec:
+        lines[0] += f" · 口径 `{spec['version']}`"
     notes = list(insights(feed, rows))
     if feed in ("safe_fx", "nbs_property", "nbs_home_prices"):  # own tables
         return lines[0] + "\n\n" + "\n".join(notes)
@@ -503,6 +505,8 @@ def section_version(feed: str, spec: dict, day: str) -> str:
     分龄参数核对日前后输出不同，因此键里包含 ``day >= VINTAGE``。
     """
     parts = [VERSION, china_macro.VERSION, china_macro.FX_VERSION, repr(spec["fields"])]
+    if "version" in spec:
+        parts.append(spec["version"])
     if feed == "nbs_year":
         parts += [
             demography.VERSION,

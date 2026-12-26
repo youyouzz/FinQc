@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
+import zlib
 from datetime import UTC, date, datetime
+from urllib.error import HTTPError
 
 import pytest
 
 from finqc.features import pit
-from finqc.ingest.china import FEEDS, storage
+from finqc.ingest.china import FEEDS, nbs, storage
 from finqc.ingest.china import nbs_property as prop
 from finqc.research import china_report as report
 
@@ -92,6 +95,17 @@ NOV, OCT, FEB, YEAR, HOMES = (
 )
 
 
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch) -> list[float]:
+    """A run of its own: no earlier refusal, a fixed clock and no real waiting."""
+    waits: list[float] = []
+    monkeypatch.setattr(prop, "_refused", [])
+    monkeypatch.setattr(prop.time, "sleep", waits.append)
+    now = datetime(2026, 12, 26, 12, tzinfo=storage.LOCAL)
+    monkeypatch.setattr(prop, "_now", lambda: now)
+    return waits
+
+
 @pytest.fixture
 def site() -> dict[str, str]:
     first = index(
@@ -173,6 +187,8 @@ def test_missing_foreign_growth_is_left_out_not_zero(site) -> None:
         ("定金及预收款", "定金", "定金及预收款"),
         (">300<", ">900<", "大于合计"),
         ("绝对量", "当月量", "未找到"),
+        (">120<", ">-120<", "个人按揭贷款"),
+        (">800<", ">-800<", "二手房"),
     ],
 )
 def test_changed_funds_table_raises(site, before, after, message) -> None:
@@ -185,6 +201,38 @@ def test_two_copies_of_a_table_must_agree(site) -> None:
     site[prop.URL + NOV] = site[prop.URL + NOV].replace("-12.5", "-21.5", 1)
     with pytest.raises(ValueError, match="不一致"):
         fetch("nbs_property", site, date(2026, 11, 30), date(2026, 11, 30))
+
+
+def test_a_repeated_row_must_repeat_its_reading(site) -> None:
+    span = date(2026, 11, 30), date(2026, 11, 30)
+
+    def printed(*extra: list[str]) -> list[dict]:
+        # 住宅 repeats under other totals with its own readings, as it does in every release.
+        other = ["其中：住宅", "700", "1.0"]
+        rows = [*FUNDS[:2], other, *FUNDS[2:], RESALE, *extra]
+        text = funds_page("2026年1—11月份", "2026/12/15", rows)
+        return fetch("nbs_property", site | {prop.URL + NOV: text}, *span)
+
+    (row,) = printed(["个人按揭贷款", "120", "-11.0"])
+    assert row["values"]["property_mortgages"] == 120
+    with pytest.raises(ValueError, match="两个读数：个人按揭贷款"):
+        printed(["个人按揭贷款", "90", "-15.0"])
+    with pytest.raises(ValueError, match="两个读数：二手房"):
+        printed(["二手房交易网签面积（万平方米）", "801", "6.5"])
+
+
+def test_funding_sources_are_read_below_their_total(site) -> None:
+    rows = [FUNDS[-1], *FUNDS[:-1]]
+    site[prop.URL + NOV] = funds_page("2026年1—11月份", "2026/12/15", rows)
+    with pytest.raises(ValueError, match="异常：个人按揭贷款"):
+        fetch("nbs_property", site, date(2026, 11, 30), date(2026, 11, 30))
+
+
+def test_resales_before_the_first_published_period_stay_empty(site) -> None:
+    site[prop.URL + FEB] = funds_page("2026年1—2月份", "2026/03/16", [*FUNDS, RESALE])
+    (row,) = fetch("nbs_property", site, date(2026, 2, 28), date(2026, 2, 28))
+    assert row["values"]["property_funds"] == 1000
+    assert not {"resale_area", "resale_area_yoy"} & row["values"].keys()
 
 
 def test_breadth_and_median_of_the_seventy_cities(site) -> None:
@@ -230,6 +278,7 @@ def test_january_has_no_average_column_and_old_weights_are_not_joined() -> None:
     ("before", "after", "message"),
     [
         ("<span>城 7</span>", "<span>城 8</span>", "70 城"),
+        ("<span>城 7</span>", "<span></span>", "城名"),
         ("上年同月=100", "上年=100", "列顺序"),
         ("二手住宅销售价格指数", "二手住宅价格", "二手"),
         ("表1：2026年11月", "表1：2026年10月", "年份或月份"),
@@ -242,10 +291,27 @@ def test_changed_city_table_raises(site, before, after, message) -> None:
         fetch("nbs_home_prices", site, date(2026, 11, 30), date(2026, 11, 30))
 
 
+def test_both_city_tables_list_the_same_cities(site) -> None:
+    site[prop.URL + HOMES] = re.sub(
+        "表2：.*?表3：",
+        lambda resale: resale[0].replace("城 7<", "城 99<"),
+        site[prop.URL + HOMES],
+        flags=re.DOTALL,
+    )
+    with pytest.raises(ValueError, match="城市不同"):
+        fetch("nbs_home_prices", site, date(2026, 11, 30), date(2026, 11, 30))
+
+
+def test_cities_are_counted_on_the_printed_index() -> None:
+    cities = {f"城{i}": ["99.96" if i < 40 else "100.04", "100.0"] for i in range(70)}
+    values = prop._breadth("new_home", cities)
+    assert [values[f"new_home_mom_{k}"] for k in ("up", "flat", "down")] == [30, 0, 40]
+    assert [values[f"new_home_yoy_{k}"] for k in ("up", "flat", "down")] == [0, 70, 0]
+    assert values["new_home_mom_median"] == -0.04
+
+
 def test_release_list_must_be_readable_ordered_and_unique(site) -> None:
     span = date(2026, 11, 30), date(2026, 11, 30)
-    with pytest.raises(ValueError, match="目录"):
-        fetch("nbs_property", {prop.URL: "<noscript>验证</noscript>"}, *span)
     disordered = site[prop.URL + "index_1.html"] + site[prop.URL]
     with pytest.raises(ValueError, match="顺序"):
         fetch("nbs_property", {prop.URL: disordered}, *span)
@@ -257,6 +323,218 @@ def test_release_list_must_be_readable_ordered_and_unique(site) -> None:
             site | {prop.URL: twice},
             date(2026, 10, 31),
             date(2026, 11, 30),
+        )
+
+
+class Endless(BaseException):
+    """Not an Exception, so no error handling can turn a missing page limit into a pass."""
+
+
+class Site:
+    """The site as `web.Client` sees it: a cache, and a count of the requests that got out."""
+
+    def __init__(self, answer, limit: int = 100) -> None:
+        self.answer, self.limit = answer, limit
+        self.requests = 0
+        self.cache: dict[str, str] = {}
+        self.asked: list[str] = []
+
+    def __call__(self, url: str) -> str:
+        if url not in self.cache:
+            self.requests += 1
+            self.asked.append(url)
+            if self.requests > self.limit:
+                raise Endless
+            self.cache[url] = self.answer(url)
+        return self.cache[url]
+
+
+OTHER = "2026年11月份其他稿件"
+
+
+def daily(page: int) -> str:
+    """Fifteen releases of the same day with new addresses on every page."""
+    return index(
+        *(
+            ("2026-12-24", f"202612/t20261224_{page}{i:02}.html", OTHER)
+            for i in range(15)
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "message", "requests"),
+    [
+        (lambda url: daily(0), "第 2 页与前面重复", 2),
+        (
+            lambda url: daily(
+                int(url.split("index_")[1][:-5]) if "index_" in url else 0
+            ),
+            f"{prop.MAX_PAGES} 页",
+            prop.MAX_PAGES,
+        ),
+        (
+            lambda url: (
+                index(("2026-12-25", "202612/t20261225_2.html", OTHER))
+                if "index_1" in url
+                else daily(0)
+            ),
+            "没有往前推进",
+            2,
+        ),
+        (lambda url: "" if "index_1" in url else daily(0), "不是目录或稿件", 2),
+    ],
+    ids=["repeated", "endless", "backwards", "empty"],
+)
+def test_a_list_that_stops_moving_back_is_an_error(answer, message, requests) -> None:
+    site = Site(answer)
+    with pytest.raises(ValueError, match=message):
+        list(prop.fetch("nbs_home_prices", date(2026, 1, 31), date(2026, 11, 30), site))
+    assert site.requests == requests
+
+
+def test_an_entry_pushed_to_the_next_page_is_read_once(site) -> None:
+    # A release published during the walk moves the last entry of each page to the next one.
+    title = "2026年1—11月份全国房地产市场基本情况"
+    site[prop.URL + "index_1.html"] = (
+        index(("2026-12-15", NOV, title)) + site[prop.URL + "index_1.html"]
+    )
+    rows = fetch("nbs_property", site, date(2026, 10, 31), date(2026, 11, 30))
+    assert [row["period"] for row in rows] == ["2026-11", "2026-10"]
+
+
+def update(tmp_path, get, now: datetime, feeds: dict | None = None) -> dict:
+    feeds = feeds or {k: FEEDS[k] for k in prop.FEEDS}
+    known = pit.china_releases(feeds, now, root=tmp_path)
+    return storage.update(tmp_path, feeds, known, {}, now, get)
+
+
+@pytest.mark.parametrize("broken", ["repeats", "cut"])
+def test_a_broken_list_leaves_only_its_own_groups_missing(broken, tmp_path) -> None:
+    def answer(url: str) -> str:
+        if broken == "cut":
+            raise zlib.error("incomplete or truncated stream")
+        return daily(0)
+
+    def healthy(feed, start, end, get):
+        yield {
+            "period": "2026-11",
+            "published": "2026-12-15",
+            "url": "https://www.stats.gov.cn/x.html",
+            "values": {"cpi_yoy": 0.1},
+        }
+
+    now = datetime(2026, 12, 26, 12, tzinfo=storage.LOCAL)
+    # The broken groups come first, so the healthy one shows that the update went on.
+    feeds = {k: FEEDS[k] for k in prop.FEEDS} | {
+        "nbs_month": dict(FEEDS["nbs_month"], history=1, fetch=healthy)
+    }
+    result = update(tmp_path, Site(answer), now, feeds)
+    assert result["errors"].keys() == prop.FEEDS.keys()
+    assert all("统计局" in text for text in result["errors"].values())
+    assert pit.china_releases(feeds, now, root=tmp_path).keys() == {"nbs_month"}
+
+
+def test_periods_outside_the_request_are_not_read(site, tmp_path) -> None:
+    # Mid-month start: October came out inside the window but its period ended before it.
+    rows = fetch("nbs_property", site, date(2026, 11, 1), date(2026, 11, 30))
+    assert [row["period"] for row in rows] == ["2026-11"]
+
+    # January 2026 is missing and December 2025, with the old weights, comes out late.
+    title = "{}份70个大中城市商品住宅销售价格变动情况"
+    late, february = "202602/t20260212_4.html", "202603/t20260316_2.html"
+    pages = {
+        prop.URL: index(
+            ("2026-03-16", february, title.format("2026年2月")),
+            ("2026-02-12", late, title.format("2025年12月")),
+            ("2026-01-15", "202601/t20260115_1.html", OTHER),
+        ),
+        prop.URL + february: homes_page("2026年2月", "2026/03/16"),
+        prop.URL + late: homes_page("2025年12月", "2026/02/12"),
+    }
+    now = datetime(2026, 3, 20, 12, tzinfo=storage.LOCAL)
+    feeds = {"nbs_home_prices": FEEDS["nbs_home_prices"]}
+    get = Site(pages.__getitem__)
+    assert update(tmp_path, get, now, feeds)["errors"] == {}
+    stored = pit.china_releases(feeds, now, root=tmp_path)["nbs_home_prices"]
+    assert list(stored) == ["2026-02"]
+    assert prop.URL + late not in get.asked
+
+
+def test_a_page_up_before_its_release_time_waits(site, tmp_path, monkeypatch) -> None:
+    def at(*clock: int) -> datetime:
+        now = datetime(2026, 12, *clock, tzinfo=storage.LOCAL)
+        monkeypatch.setattr(prop, "_now", lambda: now)
+        return now
+
+    feeds = {"nbs_property": dict(FEEDS["nbs_property"], history=2)}
+    get = Site(site.__getitem__)
+    early = at(15, 9, 59)
+    assert update(tmp_path, get, early, feeds)["errors"] == {}
+    known = pit.china_releases(feeds, early, root=tmp_path)["nbs_property"]
+    assert list(known) == ["2026-10"]
+    # The missing period is asked for again the next day.
+    due = storage.due_ranges(
+        {
+            "2026-10": {"checked": early.isoformat(), "found": True},
+            "2026-11": {"checked": early.isoformat(), "found": False},
+        },
+        feeds["nbs_property"],
+        known,
+        at(16, 9, 0),
+    )
+    assert [list(group) for group in due] == [["2026-11"]]
+    at(15, 10, 0)
+    assert len(fetch("nbs_property", site, date(2026, 10, 31), date(2026, 11, 30))) == 2
+
+
+def test_pauses_follow_requests_and_not_cache_hits(site, pauses) -> None:
+    get = Site(site.__getitem__)
+    span = date(2026, 11, 30), date(2026, 11, 30)
+    list(prop.fetch("nbs_property", *span, get))
+    list(prop.fetch("nbs_home_prices", *span, get))
+    # One list page for both, and one article each.
+    assert get.requests == 3 and pauses == [prop.PAUSE] * 3
+
+
+@pytest.mark.parametrize("status", [403, 429, None, 404])
+def test_a_refusal_ends_the_run_for_every_group(status, site) -> None:
+    def answer(url: str) -> str:
+        if status is None:
+            return "<noscript>请完成验证</noscript>"
+        raise HTTPError(url, status, "", None, None)
+
+    span = date(2026, 11, 30), date(2026, 11, 30)
+    first, second = Site(answer), Site(site.__getitem__)
+    with pytest.raises((ValueError, HTTPError)):
+        list(prop.fetch("nbs_property", *span, first))
+    assert first.requests == 1
+    if status == 404:  # one missing page says nothing about the others
+        assert list(prop.fetch("nbs_home_prices", *span, second))
+        return
+    with pytest.raises(ValueError, match="不再请求"):
+        list(prop.fetch("nbs_home_prices", *span, second))
+    assert second.requests == 0
+
+
+def test_release_tables_are_read_without_the_shared_row_reader(
+    site, monkeypatch
+) -> None:
+    # `nbs.table_rows` belongs to the economy release and its row names may change.
+    monkeypatch.setattr(nbs, "table_rows", None)
+    span = date(2026, 11, 30), date(2026, 11, 30)
+    for feed in prop.FEEDS:
+        (row,) = fetch(feed, site, *span)
+        assert row["values"].keys() == FEEDS[feed]["fields"].keys()
+
+
+def test_definitions_have_versions_that_invalidate_their_section() -> None:
+    for feed in prop.FEEDS:
+        spec = FEEDS[feed]
+        assert spec["version"] == f"{feed}@1"
+        changed = dict(spec, version=f"{feed}@2")
+        assert report.section_version(feed, spec, "2026-12-26") != (
+            report.section_version(feed, changed, "2026-12-26")
         )
 
 
@@ -288,6 +566,8 @@ def test_report_sections_through_storage_and_pit(site, tmp_path) -> None:
     )
     assert "|定金及预收款|300|+3.0%|+3.0%|—|" in funds
     assert "现有 2 期" in funds and "|2026-11|800|+6.5%|" in funds
+    assert "2026 年 9 月 15 日首次公布，首期是 1—8 月累计" in funds
+    assert "口径 `nbs_property@1`" in funds.splitlines()[0]
     assert "|指标|本期|上年同期|变动|" not in funds  # no growth from two printed levels
 
     homes = report.section(
@@ -300,6 +580,7 @@ def test_report_sections_through_storage_and_pit(site, tmp_path) -> None:
         "|2026-11|10 / 5 / 55|-0.20%|10 / 5 / 55|-2.90%|2 / 0 / 68|-0.45%|0 / 0 / 70|-5.00%|"
         in homes
     )
+    assert "口径 `nbs_home_prices@1`" in homes.splitlines()[0]
 
     # February has no earlier release in its year.
     early = {k: v for k, v in data["nbs_property"].items() if k <= "2026-02"}
