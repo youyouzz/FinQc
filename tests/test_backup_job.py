@@ -56,6 +56,17 @@ def repo(tmp_path: Path) -> Path:
     return root
 
 
+@pytest.fixture
+def outside(tmp_path: Path) -> None:
+    """The script rightly refuses a destination inside a repository, so no backup can be made."""
+    if any((folder / ".git").exists() for folder in tmp_path.resolve().parents):
+        pytest.skip("the temporary folder is inside a Git repository: set TMPDIR outside it")
+
+
+#: Tests that need a finished backup.
+writes = pytest.mark.usefixtures("outside")
+
+
 def run(
     repo: Path, *args: object, cwd: Path | None = None, **env: str
 ) -> subprocess.CompletedProcess[str]:
@@ -76,6 +87,7 @@ def files(folder: Path) -> dict[str, str]:
     return {str(p.relative_to(folder)): p.read_text() for p in paths}
 
 
+@writes
 def test_copies_what_cannot_be_rebuilt_and_leaves_the_rest(repo):
     disk = repo.parent / "disk"
     result = run(repo, disk)
@@ -94,6 +106,7 @@ def test_copies_what_cannot_be_rebuilt_and_leaves_the_rest(repo):
     assert out.stat().st_mode & 0o077 == 0
 
 
+@writes
 def test_second_run_keeps_replaced_and_removed_files(repo):
     disk = repo.parent / "disk"
     assert run(repo, disk).returncode == 0
@@ -109,6 +122,7 @@ def test_second_run_keeps_replaced_and_removed_files(repo):
     assert replaced.endswith(log) and out[replaced] == "{}\n"
 
 
+@writes
 def test_silent_damage_is_reported_and_not_copied_over(repo):
     disk = repo.parent / "disk"
     assert run(repo, disk).returncode == 0
@@ -123,6 +137,7 @@ def test_silent_damage_is_reported_and_not_copied_over(repo):
     assert len(list((out / "manifests").iterdir())) == 1  # only the first, verified run
 
 
+@writes
 def test_private_files_need_a_flag_and_are_never_named(repo):
     disk = repo.parent / "disk"
     assert "private" not in run(repo, "--list").stdout
@@ -140,6 +155,7 @@ def test_private_files_need_a_flag_and_are_never_named(repo):
     assert "secret" not in result.stdout + result.stderr
 
 
+@writes
 def test_refuses_an_unsafe_or_missing_destination(repo):
     disk = repo.parent / "disk"
     before = files(repo)
@@ -257,6 +273,7 @@ def test_destination_stays_out_of_the_source_and_of_git(repo):
     assert (files(repo), files(project)) == before
 
 
+@writes
 def test_relative_destination_ignores_cdpath(repo):
     base = repo.parent
     (base / "other/disk").mkdir(parents=True)
@@ -296,6 +313,7 @@ def test_unreadable_private_folders_are_not_named(repo):
     assert not list(disk.iterdir())
 
 
+@writes
 def test_runs_in_the_same_second_keep_every_version(repo):
     disk = repo.parent / "disk"
     clock = repo.parent / "tools/date"
@@ -312,6 +330,7 @@ def test_runs_in_the_same_second_keep_every_version(repo):
     assert len([k for k in out if k.startswith("manifests/")]) == 3
 
 
+@writes
 def test_two_backups_do_not_share_a_destination(repo):
     disk = repo.parent / "disk"
     assert run(repo, disk).returncode == 0
