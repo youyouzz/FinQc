@@ -37,7 +37,7 @@ description: 在 FinQc 中做长期资产配置研究和跨期跟踪。每期复
 | `monthly` 为真或用户点名月度专题 | [月度宏观假设与反证](references/monthly.md) |
 | `quarterly` 为真或用户点名企业专题 | [季度企业与估值研究](references/quarterly.md) |
 | 按标的的实际风险来源选资产方法 | [现金](references/assets/cash.md) · [债券](references/assets/bonds.md) · [股票](references/assets/equities.md) · [大宗商品与资源股](references/assets/commodities.md) · [房地产](references/assets/real-estate.md) |
-| 参考 `benchmark`、`industry` 和 `tags` 选行业模板 | [铝](references/industries/aluminum.md) · [铜](references/industries/copper.md) · [煤炭](references/industries/coal.md) · [油气](references/industries/oil-gas.md) · [半导体](references/industries/semiconductors.md) · [交易所](references/industries/exchanges.md) |
+| 参考 `benchmark`、`industry` 和 `tags` 选行业模板 | [铝](references/industries/aluminum.md) · [铜](references/industries/copper.md) · [钢铁与黑色链](references/industries/ferrous.md) · [煤炭](references/industries/coal.md) · [油气](references/industries/oil-gas.md) · [半导体](references/industries/semiconductors.md) · [交易所](references/industries/exchanges.md) |
 | 新建、季度复核或深挖单个企业 | [单个企业研究模板](references/company.md) |
 
 旧链接 [references/commodities.md](references/commodities.md) 仍可用，只作导航。
