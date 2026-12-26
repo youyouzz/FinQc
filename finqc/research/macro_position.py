@@ -48,7 +48,7 @@ import shutil
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -895,9 +895,15 @@ def latest(
     return runs[-1] if runs else None
 
 
+#: Files of tens of megabytes, read again only after this long. The BEA replaces its 35 MB file
+#: about once a month, and the reading is dated, so a revision shows up some days late at worst.
+#: `finqc.ingest.macro --source bea` reads it at once.
+LARGE = {("bea", "fixed_investment"): timedelta(days=6)}
+
+
 def fetch(regions: Sequence[str], root: Path = pit.DATA, *, flows: bool = False) -> list[dict[str, Any]]:
     """Download the stored inputs of the selected regions (new vintage only on change)."""
-    from finqc.ingest import macro
+    from finqc.ingest import macro, macro_batch
 
     fs = merge([region(r) for r in regions])
     pairs = [(i.source, i.series) for i in fs.inputs]
@@ -906,8 +912,18 @@ def fetch(regions: Sequence[str], root: Path = pit.DATA, *, flows: bool = False)
         pairs.extend((r.source, r.series) for r in watch_inputs.INPUTS)
         # `refresh_due` below fetches the bulletins; these are what they are checked against.
         pairs.extend((r.source, r.series) for _, _, r, _ in china_macro.official.PAIRS)
+    kept, now = [], datetime.now(UTC)
+    for (source, series), age in LARGE.items():
+        columns = macro.SOURCES[source].columns
+        if (source, series) in pairs and (
+            record := macro_batch.recent(
+                root / "macro", source, series, columns, now - age, now
+            )
+        ):
+            kept.append({"ok": True, "reused": True} | record | {"written": False})
+            pairs = [pair for pair in pairs if pair != (source, series)]
     planned, unknown = macro.plan(pairs)
-    results = macro.run_plan(root / "macro", planned)
+    results = kept + macro.run_plan(root / "macro", planned)
     errors = dict.fromkeys(unknown, "input unavailable")
     if flows:
         from finqc.ingest import etf

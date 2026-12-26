@@ -10,9 +10,11 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from finqc.ingest import macro, macro_batch
+from finqc.research import macro_position
 
 REPO = Path(__file__).resolve().parents[1]
 TEXT = "DATE,X\n2024-01-02,1.0\n2024-01-03,2.0\n"
@@ -197,3 +199,32 @@ def test_sync_shares_one_fresh_batch_between_daily_and_brief(tmp_path):
     assert macro_batch.current(datetime.now(UTC), {macro_batch.ENV: value})
     assert calls("--sync")["-m finqc.ingest.macro"] != value  # a new batch per sync
     assert set(calls("--refresh").values()) == {""}  # manual refresh: no batch
+
+
+def test_position_refresh_keeps_a_large_file_for_days(tmp_path, monkeypatch):
+    reads = []
+
+    def fetch(series: str) -> macro.Fetched:
+        reads.append(series)
+        row = {"date": [datetime(2026, 7, 1).date()], **{c: [1.0] for c in columns}}
+        return "fake:bea", pd.DataFrame(row)
+
+    columns = macro.SOURCES["bea"].columns
+    source = macro.Source(columns, ("fixed_investment",), fetch)
+    monkeypatch.setattr(macro, "SOURCES", {"bea": source})
+    monkeypatch.delenv(macro_batch.ENV, raising=False)
+
+    def refresh() -> dict:
+        (result,) = [r for r in macro_position.fetch(["us"], tmp_path) if r["ok"]]
+        return result
+
+    assert refresh()["written"] and refresh()["reused"] and len(reads) == 1
+    macro.run(tmp_path / "macro", ["bea"])  # asked for by name
+    assert len(reads) == 2
+    path = tmp_path / "macro/bea/fixed_investment/fetch.jsonl"
+    old = datetime.now(UTC) - timedelta(days=6, minutes=1)
+    record = json.loads(path.read_text().splitlines()[-1])
+    path.write_text(json.dumps(record | {"fetched_at": old.strftime(macro_batch.STAMP)}) + "\n")
+    assert not refresh().get("reused") and len(reads) == 3
+    next((tmp_path / "macro/bea/fixed_investment").glob("*.parquet")).unlink()
+    assert not refresh().get("reused") and len(reads) == 4

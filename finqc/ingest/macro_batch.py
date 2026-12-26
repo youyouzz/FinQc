@@ -12,8 +12,8 @@ downloading a series, reuses the latest fetch of that series when all of these h
   hash equals the logged one.
 
 Only successes are logged, so a failed series is fetched again by the next call. Without the
-variable (manual runs, `macro_position --fetch`) nothing changes. The variable carries only an
-id checked against `ID_RE`, never a path. Each series is fetched under an exclusive `flock` on
+variable (manual runs) nothing changes, except that `macro_position --fetch` keeps a very large
+file it read a few days ago (`recent`). The variable carries only an id checked against `ID_RE`, never a path. Each series is fetched under an exclusive `flock` on
 ``<root>/.locks/<source>.<series>.lock``, so two processes of a batch do not download it twice
 and concurrent writers never race on a vintage name. Lock files are empty and never deleted.
 
@@ -90,9 +90,17 @@ def reusable(
     root: Path, source: str, series: str, columns: tuple[str, ...], batch: Batch
 ) -> dict[str, Any] | None:
     """The logged fetch of this series in this batch if its vintage is still valid, else None."""
+    record = recent(root, source, series, columns, batch.started - SKEW, batch.started + MAX_AGE)
+    return record if record and record.get("batch") == batch.id else None
+
+
+def recent(
+    root: Path, source: str, series: str, columns: tuple[str, ...], since: datetime, until: datetime
+) -> dict[str, Any] | None:
+    """The last logged fetch of this series if made between two instants and still valid."""
     directory = root / source / series
     record = last_record(directory)
-    if not record or record.get("batch") != batch.id:
+    if not record:
         return None
     if (record.get("source"), record.get("series")) != (source, series):
         return None
@@ -100,7 +108,7 @@ def reusable(
         fetched = datetime.strptime(str(record["fetched_at"]), STAMP).replace(
             tzinfo=UTC
         )
-        if not batch.started - SKEW <= fetched <= batch.started + MAX_AGE:
+        if not since <= fetched <= until:
             return None
         existing = vintages(directory)
         if not existing:
