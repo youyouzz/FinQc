@@ -444,6 +444,13 @@ def test_release_summary() -> None:
         cr.release_summary(data, keys, {"pbc_money": 9}, {"pbc_money": "2026-09"})
         == "货币与信用更新 2 期（其中历史补录或修订 1 期），最新到 2026-10。"
     )
+    # A period that only gained fields is listed apart from restated ones.
+    assert (
+        cr.release_summary(
+            data, keys, {"pbc_money": 9}, {"pbc_money": "2026-10"}, {"pbc_money": 1}
+        )
+        == "货币与信用更新 2 期（其中历史补录或修订 1 期，旧期补读新字段 1 期），最新到 2026-10。"
+    )
 
 
 def test_section_version_tracks_population_vintage() -> None:

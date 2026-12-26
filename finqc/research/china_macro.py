@@ -220,6 +220,29 @@ def _previous_report(root: Path, cache: dict) -> dict:
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else cache
 
 
+def _filled(root: Path, data: dict, previous: dict, when: datetime) -> dict[str, int]:
+    """Known periods per feed that only gained fields since the last report. Not revisions."""
+    counts = {}
+    for feed, rows in data.items():
+        cursor = previous.get("keys", {}).get(feed, 0)
+        latest = previous.get("latest", {}).get(feed) or ""
+        touched = {
+            p: r["values"] for p, r in rows.items() if r["id"] > cursor and p <= latest
+        }
+        if not touched:
+            continue
+        before = {
+            r["period"]: r["values"]
+            for r in pit.china_versions(feed, when, root=root)
+            if r["id"] <= cursor
+        }
+        counts[feed] = sum(
+            p in before and not storage.revised_fields(before[p], values)
+            for p, values in touched.items()
+        )
+    return counts
+
+
 def _write(path: Path, body: str, *, exclusive=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
@@ -313,7 +336,11 @@ def make_report(root, feeds, data, coverage, when, *, historical=False, preview=
     if not (historical or selected):
         previous = _previous_report(root, cache)
         summary = report.release_summary(
-            data, keys, previous.get("keys"), previous.get("latest", {})
+            data,
+            keys,
+            previous.get("keys"),
+            previous.get("latest", {}),
+            _filled(root, data, previous, when),
         )
     text, sections = report.render(
         feeds,

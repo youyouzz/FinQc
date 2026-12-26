@@ -99,6 +99,44 @@ def test_gap_repair_revision_and_exact_time(tmp_path):
     assert list(storage.due_ranges(state, SPEC, after, later)[0]) == ["2026-10"]
 
 
+def test_new_field_at_a_known_period_is_filled_not_revised(tmp_path):
+    first = [release("2026-11", 6), release("2026-10", 1)]
+    assert fetch(tmp_path, Mock(return_value=first))["new"] == 2
+    assert run(tmp_path, "analysis", "--no-forecast")["report"]["recalculated"]
+    full = dict(SPEC, fields={**SPEC["fields"], "interest": ("利息", "亿元", "fiscal")})
+    later = NOW + timedelta(hours=1)
+
+    def update(revenue, when):
+        second = [release("2026-11", revenue), release("2026-10", 1)]
+        for rec in second:
+            rec["values"]["interest"] = 2
+        spec = dict(full, fetch=Mock(return_value=second))
+        with storage.lock(tmp_path):
+            return cli.refresh(tmp_path, {FEED: spec}, when, force=True)
+
+    result = update(6, later)
+    assert (result["new"], result["filled"], result["revised"]) == (0, 2, 0)
+    assert result["revisions"] == []
+    # The figure is only visible from the moment it was read, and the old edition is kept.
+    before = pit.china_releases([FEED], NOW, root=tmp_path)[FEED]["2026-11"]
+    after = pit.china_releases([FEED], later, root=tmp_path)[FEED]["2026-11"]
+    assert before["values"] == {"fiscal_revenue": 6}
+    assert after["values"] == {"fiscal_revenue": 6, "interest": 2}
+    assert before["seen"] < after["seen"] and before["id"] < after["id"]
+    report = run(tmp_path, "analysis", "--preview", now=later)["report"]["markdown"]
+    assert (
+        "更新 2 期（其中历史补录或修订 0 期，旧期补读新字段 2 期），最新到 2026-11"
+        in report
+    )
+    # A changed old figure is still a revision, now that both columns are known.
+    latest = later + timedelta(hours=1)
+    result = update(7, latest)
+    assert (result["new"], result["filled"], result["revised"]) == (0, 0, 1)
+    assert result["revisions"] == [f"{FEED} 2026-11 fiscal_revenue 6.0 → 7"]
+    report = run(tmp_path, "analysis", "--preview", now=latest)["report"]["markdown"]
+    assert "其中历史补录或修订 1 期，旧期补读新字段 1 期" in report
+
+
 def test_partial_failure_cooldown_and_retry_only_missing(tmp_path):
     def fail(*_args):
         yield release("2026-11", 3)

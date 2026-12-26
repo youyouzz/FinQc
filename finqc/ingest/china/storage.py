@@ -237,6 +237,12 @@ def validate(feed: str, spec: dict, rec: dict, when: datetime) -> None:
         raise ValueError(f"{feed} 指标非有限数值")
 
 
+def revised_fields(before: dict, after: dict) -> list[str]:
+    """Fields whose stored figure changed. One stored for the first time is not a revision:
+    the source printed it all along and the parser has only now learned to read it."""
+    return [k for k, v in after.items() if k in before and before[k] != v]
+
+
 def write_vintage(
     root: Path, feed: str, spec: dict, rows: dict, when: datetime
 ) -> Path:
@@ -314,9 +320,13 @@ def _changed(feed, spec, group, records, known, now):
 def update(
     root, feeds, known, state, now, get, *, force=False, retry=False, clock=None
 ):
-    """Caller holds the lock and supplies a PIT snapshot. Save good pages even on partial failure."""
+    """Caller holds the lock and supplies a PIT snapshot. Save good pages even on partial failure.
+
+    `new` counts figures of new periods, `filled` first figures of a field at a known period and
+    `revised` changed figures. A filled row still gets a new id and its true acquisition time."""
     result = {
         "new": 0,
+        "filled": 0,
         "revised": 0,
         "revisions": [],
         "checked": [],
@@ -395,13 +405,13 @@ def update(
             last_id = max((row["id"] for row in existing.values()), default=0)
             for i, (period, rec) in enumerate(sorted(updates.items()), 1):
                 if period in existing:
-                    before = existing[period]["values"]
-                    for k, v in rec["values"].items():
-                        if before.get(k) != v:
-                            result["revised"] += 1
-                            result["revisions"].append(
-                                f"{feed} {period} {k} {before.get(k, '缺')} → {v}"
-                            )
+                    before, after = existing[period]["values"], rec["values"]
+                    result["filled"] += len(after.keys() - before.keys())
+                    altered = revised_fields(before, after)
+                    result["revised"] += len(altered)
+                    result["revisions"] += [
+                        f"{feed} {period} {k} {before[k]} → {after[k]}" for k in altered
+                    ]
                 else:
                     result["new"] += len(rec["values"])
                 existing[period] = dict(

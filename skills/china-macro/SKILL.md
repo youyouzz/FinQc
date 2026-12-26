@@ -29,7 +29,7 @@ description: 在 FinQc 更新、分析和离线复盘中国宏观公报，覆盖
 
 当期报告按真实生成时间记录新增或变化的点预测，离线时也只使用届时可见的公报。先 `update` 再 `analysis` 只在第二步记录预测。用 `forecasts_added` 核对新增条数。预览、指定历史日期、单独更新、换汇测算和定时数据刷新均不写入中国宏观预测。
 
-默认使用 FinQc 项目的 `data/`，从其他目录启动也定位到同一处。隔离试验可用 `--data-dir` 指定独立数据根。公报版本放在 `data/macro/cn_official/`，报告在 `data/reports/china_macro/`。先看 JSON 的 `coverage`、`missing`、`errors`、`revisions` 和 `cross_checks`，再读 `report.markdown` 或 `report.path`。报告复用时以 JSON 的 `as_of` 为本次检查日。退出码 1 代表部分来源受阻，仍应使用成功的结果。退出码 2 代表参数、锁或本地运行错误。
+默认使用 FinQc 项目的 `data/`，从其他目录启动也定位到同一处。隔离试验可用 `--data-dir` 指定独立数据根。公报版本放在 `data/macro/cn_official/`，报告在 `data/reports/china_macro/`。先看 JSON 的 `coverage`、`missing`、`errors`、`revisions` 和 `cross_checks`，`filled` 是旧期首次读出的新字段，不算修订。再读 `report.markdown` 或 `report.path`。报告复用时以 JSON 的 `as_of` 为本次检查日。退出码 1 代表部分来源受阻，仍应使用成功的结果。退出码 2 代表参数、锁或本地运行错误。
 
 采集器直接请求官方公开页面。首次运行回填默认窗口，按期补缺也可能发出较多请求，命令已取得的公报不要再用网页或其他工具重抓。上游错误默认冷却一小时，排除故障后可 `run --retry`。仅在明确要求重查整个默认窗口时使用 `--force`。遇登录、限流或验证停止该来源并注明，不重复搜索同一数据。命令行是确定性程序，不调用模型，判断只写在解读里。
 

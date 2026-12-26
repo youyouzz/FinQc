@@ -375,11 +375,18 @@ def release_keys(feeds: dict, data: dict) -> dict[str, int]:
     }
 
 
-def release_summary(data: dict, keys: dict, previous: dict | None, prior: dict) -> str:
+def release_summary(
+    data: dict,
+    keys: dict,
+    previous: dict | None,
+    prior: dict,
+    filled: dict[str, int] | None = None,
+) -> str:
     """相对上份综合报告的变化文字。纯函数，存储查询由调用方完成。
 
     ``keys`` 为本次 :func:`release_keys`；``previous`` 为上份综合报告的 keys，首次为
-    ``None``；``prior[feed]`` 为上份报告时该组已有的最大期间（没有则省略或 ``None``）。
+    ``None``；``prior[feed]`` 为上份报告时该组已有的最大期间（没有则省略或 ``None``）；
+    ``filled[feed]`` 为其中只补读了新字段、旧值未变的期数，单独列出，不算修订。
     """
     if previous is None:
         return "初次建立本地观察基线。"
@@ -389,9 +396,11 @@ def release_summary(data: dict, keys: dict, previous: dict | None, prior: dict) 
         if end <= old:
             continue
         periods = [p for p, row in data[k].items() if row["id"] > old]
-        revised = sum(1 for p in periods if p <= (prior.get(k) or ""))
+        added = (filled or {}).get(k, 0)
+        revised = sum(1 for p in periods if p <= (prior.get(k) or "")) - added
+        extra = f"，旧期补读新字段 {added} 期" if added else ""
         news.append(
-            f"{TITLES.get(k, k)}更新 {len(periods)} 期（其中历史补录或修订 {revised} 期），"
+            f"{TITLES.get(k, k)}更新 {len(periods)} 期（其中历史补录或修订 {revised} 期{extra}），"
             f"最新到 {max(data[k])}"
         )
     return "。".join(news) + "。" if news else NO_NEWS
