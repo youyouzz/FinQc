@@ -7,6 +7,8 @@ from datetime import date, timedelta
 
 import pytest
 
+from finqc.ingest.china import FEEDS as REGISTRY
+from finqc.ingest.china import customs, nbs, pbc
 from finqc.research import china_report as cr
 
 FEEDS = {
@@ -144,7 +146,7 @@ def _coverage(data):
 
 
 def test_version_and_titles() -> None:
-    assert cr.VERSION == "china_macro_report@2"
+    assert cr.VERSION == "china_macro_report@3"
     assert next(iter(cr.TITLES)) == "safe_fx" and cr.TITLES["nbs_year"] == "人口"
 
 
@@ -223,6 +225,116 @@ def test_year_on_year_table_units_and_missing_values() -> None:
     assert "|净变动（亿元）|2|-3|+5.00 亿元|" in body
     # None is a missing value: no row, no zero.
     assert "PPI" not in body and "CPI 同比 +0.5%，PPI" not in body
+
+
+def test_published_growth_replaces_two_period_arithmetic() -> None:
+    fields = nbs.FEEDS["nbs_month"]["fields"] | nbs.FEEDS["nbs_quarter"]["fields"]
+    trade = customs.FEEDS["customs_trade"]["fields"]
+    known = {k for spec in REGISTRY.values() for k in spec["fields"]}
+    assert cr.PUBLISHED.keys() | set(cr.PUBLISHED.values()) <= known
+    # Every pair names a level and a rate, never two columns of the same kind.
+    for level, rate in cr.PUBLISHED.items():
+        spec = (fields | trade | pbc.FEEDS["pbc_money"]["fields"])[rate]
+        assert spec[1] == ("个百分点" if level.startswith("sales_rate") else "%")
+    rows = _rows(
+        {
+            "2025-11": {"investment": 110.0, "sales_rate": 97.2, "income": 100.0},
+            "2026-11": {
+                "investment": 99.0,
+                "investment_yoy": -2.0,
+                "sales_rate": 96.4,
+                "sales_rate_change": -0.6,
+                "income": 105.0,
+                "income_yoy": 4.4,
+                "new_starts": 40.0,
+                "new_starts_yoy": -24.8,
+            },
+        }
+    )
+    body = cr.section("nbs_month", {"fields": fields}, rows, "2026-12-24")
+    assert "|固定资产投资（不含农户，累计）（亿元）|99|110|-2%（公布）|" in body
+    assert "|工业产品销售率（当月）（%）|96.4|97.2|-0.6 个百分点（公布）|" in body
+    assert "（累计）（元）|105|100|+4.4%（公布，实际）|" in body
+    # The published rate needs no copy of last year's figure.
+    assert "|房屋新开工面积（累计）（万平方米）|40|—|-24.8%（公布）|" in body
+
+
+def test_month_notes_state_price_stages_output_and_housing() -> None:
+    values = {
+        "cpi_yoy": 0.6,
+        "core_cpi_yoy": 0.8,
+        "ppi_yoy": 5.3,
+        "ppi_mining_yoy": 22.8,
+        "ppi_raw_yoy": 11.6,
+        "ppi_processing_yoy": 3.0,
+        "ppi_consumer_yoy": -0.4,
+        "ppirm_yoy": 8.4,
+        "services_ytd_yoy": 5.2,
+        "export_delivery_ytd_yoy": 6.3,
+        "sales_rate_ytd": 95.4,
+        "sales_rate_ytd_change": -0.1,
+    }
+    for i, key in enumerate(
+        ("new_starts", "construction_area", "completions", "unsold_area")
+    ):
+        values |= {key: 5000.0 + i, key + "_yoy": -10.0 - i}
+    text = "\n".join(cr.insights("nbs_month", _rows({"2026-02": values})))
+    assert "核心 CPI 同比 +0.8%" in text
+    assert "采掘 +22.8%，原材料 +11.6%，加工 +3%，生活资料 -0.4%" in text
+    assert "购进价格同比 +8.4%，减出厂价格为 **+3.1 个百分点**" in text
+    # February carries only the January-February total.
+    assert "年初累计服务业生产指数同比 +5.2%" in text and "当月服务业" not in text
+    assert "较上年同期 -0.1 个百分点" in text
+    assert "房屋新开工 5,000 万平方米（公布同比 -10%）" in text
+    assert "月末商品房待售 5,003 万平方米（公布同比 -13%）" in text
+    values |= {
+        "services_yoy": 4.3,
+        "export_delivery_yoy": 18.6,
+        "sales_rate": 96.4,
+        "sales_rate_change": -0.6,
+    }
+    text = "\n".join(cr.insights("nbs_month", _rows({"2026-11": values})))
+    assert "当月服务业生产指数同比 +4.3%" in text and "年初累计服务业" not in text
+    del values["completions_yoy"]
+    text = "\n".join(cr.insights("nbs_month", _rows({"2026-11": values})))
+    assert "新开工" not in text  # one missing item: the table still lists the rest
+
+
+def test_quarter_notes_separate_real_nominal_and_migrant_figures() -> None:
+    values = {
+        "gdp": 1050.0,
+        "income": 1000.0,
+        "income_yoy": 4.4,
+        "income_median": 830.0,
+        "income_median_yoy": 4.6,
+        "consumption": 650.0,
+        "consumption_yoy": 2.7,
+        "wage_income": 570.0,
+        "wage_income_yoy": 5.3,
+        "business_income": 160.0,
+        "business_income_yoy": 6.6,
+        "property_income": 80.0,
+        "property_income_yoy": 1.6,
+        "transfer_income": 190.0,
+        "transfer_income_yoy": 5.7,
+        "migrant_workers": 19270.0,
+        "migrant_workers_yoy": 0.4,
+        "migrant_wage": 5155.0,
+        "migrant_wage_yoy": 2.9,
+    }
+    rows = _rows(
+        {"2025-Q3": {"gdp": 1000.0, "income_median": 700.0}, "2026-Q3": values}
+    )
+    text = "\n".join(cr.insights("nbs_quarter", rows))
+    assert "收入累计实际同比 +4.4%" in text and "中位数名义同比 +4.6%" in text
+    assert "工资性收入 +5.3%（占 57.0%）" in text and "财产净收入 +1.6%" in text
+    assert "19,270 万人，同比 +0.4%，当季月均收入 5,155 元，同比 +2.9%" in text
+    # The cross-check takes the published median growth, not 830 over 700.
+    text = "\n".join(cr.synthesis({"nbs_quarter": rows}))
+    assert "人均收入中位数分别变化 +5.0%、+4.6%" in text
+    for key in ("migrant_workers", "migrant_wage"):
+        del values[key]
+    assert "外出务工" not in "\n".join(cr.insights("nbs_quarter", rows))
 
 
 def test_permille_and_missing_prior() -> None:
