@@ -253,6 +253,31 @@ def test_full_width_figures_and_line_breaks_read_the_same() -> None:
     assert _spending("education", "教育支出１０亿元，同比增长１．５％") == ("10", "+1.5%（公布）")
 
 
+#: The same span as the release, an earlier one, and other ways of writing either.
+SPANS = (
+    "1-11月，", "1—10月，", "1至10月", "前三季度，", "前三季度", "前十个月，", "前三季，", "上半年，",
+    "10月份，", "10月当月", "今年以来，", "累计", "截至10月末，", "2026年", "2025年全年，", "其中，1-9月，",
+)
+
+
+@pytest.mark.parametrize("span", SPANS)
+def test_an_item_with_a_span_of_its_own_is_a_gap(span) -> None:
+    for tail in ("", "，同比增长1.5%", "，同比多增345亿元"):
+        # A year named outright may be the one compared with.
+        why = UNREAD if tail or re.search(r"\d年", span) else comparison.UNREAD_ITEM
+        budget = tail.replace("多增345亿元", "下降1.5%")
+        assert _spending("education", f"{span}教育支出2.5亿元{budget}") == ("—", why)
+        money = tail.replace("增长1.5%", "少增1.5万亿元")
+        for key in ITEMS:
+            cells, watch = _shown(key, f"{span}{FLOWS[key]}2.5万亿元{money}")
+            assert cells == ("—", why) and watch in ("", why)
+    # At the head of a list it holds for the list, not for what was said before.
+    first = "企业债券净融资2万亿元，同比多100亿元"
+    values, unread = _money("", f"{first}；{span}增减如下：政府债券净融资2.5万亿元")
+    assert values["corp_bond_net_ytd"] == 2 and "gov_bond_net_ytd" not in values
+    assert unread[0] == "gov_bond_net_ytd"
+
+
 def test_an_item_in_another_form_says_so_without_a_comparison() -> None:
     values, unread = _money("", "政府债券净融资约2.5万亿元")
     assert unread == ["gov_bond_net_ytd"] and "gov_bond_net_ytd" not in values
@@ -343,6 +368,9 @@ SECTORS = {
         ("减少1658亿元；", "减少1658亿元，", {k for k in SECTORS if "deposits" not in k}),
         ("短期贷款增加4.6万亿元，中长", "短期和中长", {"corp_ml_ytd", "bills_ytd"}),
         ("财政性存款", "单位存款及财政性存款", {"hh_deposits_ytd", "nonbank_deposits_ytd"}),
+        ("中长期贷款减少1658", "前三季度中长期贷款减少1658", {"hh_ml_ytd"}),
+        ("中长期贷款减少1658", "前三季度，中长期贷款减少1658", {"hh_short_ytd", "hh_ml_ytd"}),
+        ("非银行业金融机构存款增加", "1-9月非银行业金融机构存款增加", {"hh_deposits_ytd", "nonbank_deposits_ytd"}),
         ("住户存款增加10.13", "住户存款和单位存款增加10.13", {"hh_deposits_ytd", "nonbank_deposits_ytd"}),
     ],
 )

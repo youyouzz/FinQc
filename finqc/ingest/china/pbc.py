@@ -211,7 +211,9 @@ def _parts(sentence: str, names: dict[str, str]) -> tuple[dict[str, float], list
     read = {m["name"]: _amount(m) for m in found if m}
     if len(read) < len(parts):
         return {}, [key for key, name in names.items() if name in sentence]
-    return {key: read[name] for key, name in names.items() if name in read}, []
+    return {key: read[name] for key, name in names.items() if name in read}, [
+        key for key, name in names.items() if name not in read and name in sentence
+    ]
 
 
 def _flows(text: str, when: date, unread: list[str] | None = None) -> dict[str, float]:

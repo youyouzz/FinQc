@@ -46,7 +46,9 @@ DIFFERENCE = (
     f"(?P<since>{_SINCE})(?:(?P<verb>[多少][增减]?)(?P<by>{NUMBER})(?P<wan>万?)亿元"
     "|持平|零增长)"
 )
-_LEAD = r"(?:其中,|\d+\.|分中央和地方看,|1-\d+月,)*"
+_LEAD = r"(?:其中,|\d+\.|分中央和地方看,)*"
+#: A span of time. The one in the first clause is the release's own, and items have none.
+_SPAN = re.compile(r"月|季|半年|全年|年内|以来|累计|截至|\d年")
 _WAY = "(?:增长|下降|增加|减少|[多少][增减]?)"
 #: Any sign of a comparison, once those with another period are taken out. A flow such as
 #: 贷款增加2亿元 is an amount.
@@ -81,16 +83,21 @@ def read(
     """Each named item's own clause, or the reason why it was not taken.
 
     `items` maps a key to the words that betray the item anywhere, and to the pattern of its
-    name and amount. An item the passage does not name is left out."""
+    name and amount. An item the passage does not name is left out.
+
+    The passage opens with its total and the span of the release. A span named after that holds
+    for all that follows, so none of it is taken, not even when it is the same one again."""
     clauses = [c for c in re.split("[;。:]", normalize("NFKC", passage)) if c]
     left = any(_odd(c) for c in clauses if not _PLAIN.fullmatch(c))
+    dated = next((i for i, c in enumerate(clauses) if i and _SPAN.search(c)), len(clauses))
     found: dict[str, re.Match | str] = {}
     for key, (words, own) in items.items():
         named = [c for c in clauses if words in c]
         if not named:
             continue
         match = re.fullmatch(f"{_LEAD}{own}(?:,?{change})?", named[0])
-        if match and len(named) == 1 and (match["since"] or not left):
+        plain = match and len(named) == 1 and clauses.index(named[0]) < dated
+        if match and plain and (match["since"] or not left):
             found[key] = match
         else:
             found[key] = UNREAD if left or any(map(_odd, named)) else UNREAD_ITEM
