@@ -82,7 +82,33 @@ def _text(fragment: str) -> str:
     )
 
 
+def _named(rows: list[list[str]]) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    repeated = set()
+    section = ""
+    for row in rows:
+        if len(row) != 5:
+            continue
+        title, *cells = row
+        name = re.sub(r"^[一二三四五六七八九十]+、", "", title)
+        if name != title:
+            section, keys = name, [name]
+        else:
+            keys = [name, f"{section}/{name}"]
+        for key in keys:
+            if key in result:
+                repeated.add(key)
+            result[key] = cells
+    return {k: v for k, v in result.items() if k not in repeated}
+
+
 def table_rows(page: str, last: date) -> dict[str, list[str]]:
+    """Cells of the main table: month, its growth, year to date, its growth.
+
+    Keys are the full printed row name without its leading section number, so a name with 、
+    inside stays whole. A row below a numbered heading also has the key `heading/name`. A name
+    printed more than once (衣着 under both CPI and PPI) has no bare key, only that longer one,
+    so a caller can never pick up the wrong row."""
     # 前面可能另有环比表，移动版也会重复整张表。
     for table in re.finditer(r"<table\b.*?</table>", page, re.DOTALL | re.IGNORECASE):
         rows = [
@@ -103,7 +129,7 @@ def table_rows(page: str, last: date) -> dict[str, list[str]]:
         caption = _text(page[: table.start()])[-60:]
         if not re.search(rf"{last.year}年(?:1-)?{last.month}月", caption):
             raise ValueError("统计局附表年份或月份不符")
-        return {row[0].split("、")[-1]: row[1:] for row in rows if len(row) == 5}
+        return _named(rows)
     raise ValueError(f"未找到统计局 {last:%Y-%m} 主要指标表")
 
 

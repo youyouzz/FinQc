@@ -107,6 +107,33 @@ def test_separate_month_and_ytd_columns() -> None:
     assert month["period"] == "2026-02"
 
 
+def test_row_names_stay_whole_and_repeats_need_their_section() -> None:
+    rows = [
+        ["一、规模以上工业增加值", "…", "5.0", "…", "5.1"],
+        ["计算机、通信和其他电子设备制造业", "…", "9.0", "…", "9.5"],
+        ["通信和其他电子设备制造业", "…", "1.0", "…", "1.5"],
+        ["分经济类型", "", "", "", ""],
+        ["八、居民消费价格", "…", "0.6", "…", "0.9"],
+        ["衣着", "…", "1.1", "…", "1.4"],
+        ["九、工业生产者出厂价格", "…", "5.3", "…", "2.9"],
+        ["衣着", "…", "-1.3", "…", "-1.1"],
+        ["十四、居民收入和支出（元/人）", "", "", "", ""],
+        ["城镇居民", "…", "…", "42000", "4.5"],
+        ["城镇居民", "…", "…", "26000", "3.9"],
+    ]
+    pages = release(date(2026, 12, 15), rows)
+    page = next(p for url, p in pages.items() if url != nbs.URL)
+    data = nbs.table_rows(page, date(2026, 11, 30))
+    assert data["计算机、通信和其他电子设备制造业"][1] == "9.0"
+    assert data["通信和其他电子设备制造业"][1] == "1.0"
+    assert data["规模以上工业增加值/计算机、通信和其他电子设备制造业"][1] == "9.0"
+    assert data["居民消费价格/衣着"][1] == "1.1"
+    assert data["工业生产者出厂价格/衣着"][1] == "-1.3"
+    # A bare name that could mean two rows answers for neither.
+    assert "衣着" not in data
+    assert not any("城镇居民" in name for name in data)
+
+
 def test_pagination_skips_census_and_navigation() -> None:
     pages = release(date(2025, 12, 15), [])
     pages[nbs.URL] += (
