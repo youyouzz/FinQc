@@ -210,6 +210,12 @@ def gold_spy_corr(ctx: Context, window: int = 63) -> Obs:
     return Obs(corr, pub, "D")
 
 
+def core_pce_3m(ctx: Context) -> str:
+    """The Fed's own gauge over three months, beside the CPI one that votes."""
+    rate = ctx.obs("core_pce").ann(3).values
+    return f"核心 PCE 3 个月年化 {rate.iloc[-1]:.2f}%（{rate.index[-1].date()}）" if len(rate) else ""
+
+
 def _ratio(a: Obs, b: Obs, scale: float = 1.0) -> Obs:
     return combine(a, b, lambda x, y: x / y * scale)
 
@@ -364,8 +370,8 @@ FACTORS: tuple[Factor, ...] = (
 
 PILLARS = {
     "pol": Pillar("pol", "政策与实际利率", "checklist", "偏紧", "偏松"),  # see module docstring
-    "inf": Pillar("inf", "通胀", "pillar", "偏热", "偏冷"),
-    "gro": Pillar("gro", "增长与就业", "pillar", "偏强", "偏弱"),
+    "inf": Pillar("inf", "通胀", "pillar", "偏热", "偏冷", weak=True, beside=core_pce_3m),
+    "gro": Pillar("gro", "增长与就业", "pillar", "偏强", "偏弱", weak=True),
     "cred": Pillar("cred", "股市波动", "pillar", "波动高", "波动低"),
     "val": Pillar("val", "估值", "pillar", "偏贵", "偏便宜"),
     "liq": Pillar("liq", "美元与流动性", "checklist", "偏紧", "偏松"),

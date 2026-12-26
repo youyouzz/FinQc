@@ -218,6 +218,8 @@ class Pillar:
     high: str  # word for a positive signed score, e.g. "偏紧"
     low: str  # word for a negative one, e.g. "偏松"
     region: str = "us"
+    weak: bool = False  # members co-move loosely (docs/macro-position.md §6): list them by side
+    beside: Callable[[Context], str] | None = None  # a reading shown with the members, no vote
 
 
 @dataclass
