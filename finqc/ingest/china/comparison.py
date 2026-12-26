@@ -47,7 +47,7 @@ def _shared(text: str, item: re.Match) -> bool:
     follows may then speak of both, or of their sum."""
     before = normalize("NFKC", text[max(0, item.start() - 200) : item.start()])
     joined = re.search("([^,;。、]*元)[、和及与]$", before)
-    return bool(joined) and not _VISIBLE.search(_OTHER.sub("", joined[1]))
+    return joined is not None and not _VISIBLE.search(_OTHER.sub("", joined[1]))
 
 
 def growth(text: str, item: re.Match) -> float | None:
@@ -81,4 +81,6 @@ def visible(text: str, item: re.Match) -> bool:
         return True
     following = next(filter(None, rest), "")
     found = _VISIBLE.search(following)
-    return bool(found) and not re.search(r"\d万?亿元", following[: found.start()])
+    return found is not None and not re.search(
+        r"\d万?亿元", following[: found.start()]
+    )

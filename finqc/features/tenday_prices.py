@@ -45,8 +45,8 @@ def prices(when: datetime, root: Path = pit.DATA) -> dict:
     except FileNotFoundError:
         return {"report": {}, "prices": {}}
     if absent := [c for c in nbs_tenday.COLUMNS if c not in frame]:
-        why = f"旬价文件缺 {len(absent)} 列：{'、'.join(absent)}"
-        return {"report": {"gap": why}, "prices": {}}
+        gap = f"旬价文件缺 {len(absent)} 列：{'、'.join(absent)}"
+        return {"report": {"gap": gap}, "prices": {}}
     # The lag counts days. A page can be up, and fetched, before its printed release time.
     now = when.astimezone(pit.SHANGHAI).replace(tzinfo=None)
     stamps = {day: nbs_tenday.released(row) for day, row in frame.iterrows()}

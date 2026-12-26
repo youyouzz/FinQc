@@ -208,9 +208,11 @@ def _flows(text: str, when: date, unread: list[str] | None = None) -> dict[str, 
                 continue
             values[key + "_ytd"] = amount(match)
             # Use the announced difference: subtracting rounded totals loses precision.
-            change = comparison.difference(text, match, falling=match[1] == "减少")
-            if change is not None:
-                values[key + "_yoy_diff"] = change
+            announced = comparison.difference(
+                text, match, falling=match[1] == "减少"
+            )
+            if announced is not None:
+                values[key + "_yoy_diff"] = announced
             elif unread is not None and comparison.visible(text, match):
                 unread.append(key + "_yoy_diff")
 
