@@ -1,0 +1,295 @@
+"""统计局每月两份房地产稿：“全国房地产市场基本情况”和“70 个大中城市商品住宅销售价格”。
+
+两份稿不在经济运行发布会栏目，从“最新发布”目录按标题查找。取初次发布值，按统计期末筛选。
+
+到位资金是年初至当月累计，1—2 月合并发布，没有单独 1 月。同比取公布的可比口径。二手房网签自
+2026 年 1—8 月起公布，更早的稿件没有这一行，留空，不拼接其他来源。施工、新开工、竣工、待售和
+销售已在经济运行稿的附表里，这里不重复取。
+
+70 城稿只有逐城指数，没有各线城市平均。存涨、平、跌城数和 70 城变动幅度的中位数，不存逐城指数。
+2026 年 1 月起改用 2025 年基期和新权数，只取此后各期，不与旧权数相接。
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterator
+from datetime import date, datetime
+from statistics import median
+from typing import Any
+
+from . import nbs
+from .storage import month_end
+
+URL = "https://www.stats.gov.cn/sj/zxfb/"
+CITIES = 70
+
+_FUNDS = {
+    "房地产开发企业本年到位资金（亿元）": ("property_funds", "房企到位资金"),
+    "国内贷款": ("property_loans", "到位资金中的国内贷款"),
+    "利用外资": ("property_foreign", "到位资金中的利用外资"),
+    "自筹资金": ("property_self_raised", "到位资金中的自筹资金"),
+    "定金及预收款": ("property_deposits", "到位资金中的定金及预收款"),
+    "个人按揭贷款": ("property_mortgages", "到位资金中的个人按揭贷款"),
+}
+_RESALE = {"二手房交易网签面积（万平方米）": ("resale_area", "城镇二手房网签面积")}
+#: Rows a release may omit or print without a number.
+_OPTIONAL = {"property_foreign", "resale_area"}
+_HOMES = {"新建商品": ("new_home", "新建商品住宅"), "二手": ("resale_home", "二手住宅")}
+_CHANGES = {"mom": "环比", "yoy": "同比"}
+
+FEEDS: dict[str, dict[str, Any]] = {
+    "nbs_property": {
+        "lag": 13,
+        "freq": "M",
+        "history": 13,
+        "skip_months": (1,),
+        "fields": {
+            key + suffix: (label + name, unit or level, "property")
+            for rows, level in ((_FUNDS, "亿元"), (_RESALE, "万平方米"))
+            for key, label in rows.values()
+            for suffix, name, unit in (("", "（累计）", ""), ("_yoy", "累计同比", "%"))
+        },
+    },
+    "nbs_home_prices": {
+        "lag": 13,
+        "freq": "M",
+        "history": 12,
+        "fields": {
+            f"{home}_{change}_{key}": (f"{label}{span}{name}", unit, "property")
+            for home, label in _HOMES.values()
+            for change, span in _CHANGES.items()
+            for key, name, unit in (
+                ("up", "上涨城数", "城"),
+                ("flat", "持平城数", "城"),
+                ("down", "下跌城数", "城"),
+                ("median", "变动的 70 城中位数", "%"),
+            )
+        },
+    },
+}
+
+
+# ---- the release list, shared with finqc.ingest.nbs_tenday ------------------------------
+
+
+def listing(index: str) -> list[tuple[date, str, str]]:
+    """Publication day, address and title of each release on one page, newest first."""
+    found = []
+    for item in re.findall(r"<li\b[^>]*>(.*?)</li>", index, re.DOTALL | re.IGNORECASE):
+        link = re.search(
+            r"""href=["']\./(\d{6}/t\d{8}_\d+\.html)["'][^>]*?\btitle=(["'])(.*?)\2""",
+            item,
+            re.DOTALL,
+        )
+        stamp = re.search(r"\d{4}-\d{2}-\d{2}", item)
+        if link and stamp:
+            found.append(
+                (date.fromisoformat(stamp[0]), URL + link[1], nbs._text(link[3]))
+            )
+    if not found:
+        raise ValueError("未读到统计局最新发布目录")
+    days = [day for day, _, _ in found]
+    if days != sorted(days, reverse=True):
+        raise ValueError("统计局最新发布目录顺序异常")
+    return found
+
+
+def releases(
+    get: Callable[[str], str], start: date, period: Callable[[str], date | None]
+) -> Iterator[tuple[date, date, str]]:
+    """Walk the list back and yield (period end, publication day, address), newest first.
+
+    `period` reads the period end from a title, None for other releases. A release follows its
+    period, so the walk ends at the first one published by `start`."""
+    seen: dict[date, str] = {}
+    page = 0
+    while True:
+        for published, url, title in listing(
+            get(URL + (f"index_{page}.html" if page else ""))
+        ):
+            if published <= start:
+                return
+            last = period(title)
+            if last is None or seen.get(last) == url:
+                continue
+            if last in seen:
+                raise ValueError(f"统计局 {title} 目录期次重复")
+            seen[last] = url
+            yield last, published, url
+        page += 1
+
+
+def published_at(page: str, day: date, url: str) -> datetime:
+    """Publication time on the article. The address may carry an earlier date."""
+    stamp = re.search(
+        r'name="PubDate" content="(\d{4}/\d{2}/\d{2} \d{2}:\d{2})', page, re.IGNORECASE
+    )
+    when = datetime.strptime(stamp[1], "%Y/%m/%d %H:%M") if stamp else None
+    if when is None or when.date() != day:
+        raise ValueError(f"统计局稿件发布日期不符或访问受阻：{url}")
+    return when
+
+
+def tables(page: str) -> Iterator[tuple[str, list[list[str]]]]:
+    """Text just before each table, and its rows. The page repeats every table for phones."""
+    for table in re.finditer(r"<table\b.*?</table>", page, re.DOTALL | re.IGNORECASE):
+        rows = [
+            [
+                nbs._text(cell)
+                for cell in re.findall(
+                    r"<t[dh]\b[^>]*>(.*?)</t[dh]>", row, re.DOTALL | re.IGNORECASE
+                )
+            ]
+            for row in re.findall(
+                r"<tr\b[^>]*>(.*?)</tr>", table[0], re.DOTALL | re.IGNORECASE
+            )
+        ]
+        before = page[max(0, table.start() - 20_000) : table.start()]
+        yield nbs._text(before)[-80:], rows
+
+
+def single(copies: list[dict[str, float]], name: str) -> dict[str, float]:
+    """The one set of values shared by the desktop and phone copies of a table."""
+    if not copies:
+        raise ValueError(f"未找到统计局{name}")
+    if any(copy != copies[0] for copy in copies):
+        raise ValueError(f"统计局{name}在同一页内不一致")
+    return copies[0]
+
+
+def number(cell: str) -> float | None:
+    return float(cell) if re.fullmatch(r"-?\d+(?:\.\d+)?", cell) else None
+
+
+# ---- 房地产市场基本情况 ------------------------------------------------------------------
+
+
+def _year_to_date(text: str, name: str) -> date | None:
+    match = re.search(
+        rf"(\d{{4}})年(?:(?:1-)?(\d{{1,2}})月份|(一季度|上半年|前三季度))?{name}", text
+    )
+    if not match:
+        return None
+    month = {"一季度": 3, "上半年": 6, "前三季度": 9, None: 12}[match[3]]
+    return month_end(int(match[1]), int(match[2] or month))
+
+
+def _funds(page: str, last: date) -> dict[str, float]:
+    copies = []
+    for caption, rows in tables(page):
+        if not rows or rows[0] != ["指标", "绝对量", "同比增长（%）"]:
+            continue
+        if _year_to_date(caption, "全国房地产开发和销售情况$") != last:
+            raise ValueError("统计局房地产附表年份或月份不符")
+        data = {
+            re.sub(r"^其中[：:]", "", row[0]): row[1:] for row in rows if len(row) == 3
+        }
+        values = {}
+        for label, (key, _) in (_FUNDS | _RESALE).items():
+            cells = data.get(label)
+            if cells is None and key in _OPTIONAL:
+                continue
+            for name, cell in zip((key, key + "_yoy"), cells or ("", ""), strict=True):
+                value = number(cell)
+                if value is not None:
+                    values[name] = value
+                elif key not in _OPTIONAL or cell not in ("", "…", "-"):
+                    raise ValueError(f"统计局房地产附表指标、单位或数值异常：{label}")
+        parts = [values.get(key, 0) for key, _ in _FUNDS.values()]
+        if sum(parts[1:]) > parts[0] + len(parts):  # 亿元取整
+            raise ValueError("到位资金分项之和大于合计")
+        copies.append(values)
+    return single(copies, "房地产开发和销售附表")
+
+
+# ---- 70 个大中城市住宅价格 ----------------------------------------------------------------
+
+
+def _month(text: str) -> date | None:
+    match = re.search(
+        r"(\d{4})年(\d{1,2})月份?70个大中城市商品住宅销售价格变动情况", text
+    )
+    return month_end(int(match[1]), int(match[2])) if match else None
+
+
+def _breadth(home: str, rows: list[list[str]]) -> dict[str, float]:
+    """Two half-tables of 35 cities side by side. January has no year-to-date column."""
+    half = len(rows[0]) // 2 if len(rows) > 2 else 0
+    if (
+        not half
+        or rows[0] != rows[0][:half] * 2
+        or rows[0][:3] != ["城市", "环比", "同比"]
+        or rows[1] != rows[1][: half - 1] * 2
+        or rows[1][:2] != ["上月=100", "上年同月=100"]
+    ):
+        raise ValueError("统计局 70 城价格表列顺序变化")
+    cells = [
+        row[i : i + half] for row in rows[2:] if len(row) == 2 * half for i in (0, half)
+    ]
+    if len(cells) != CITIES or len({cell[0] for cell in cells}) != CITIES:
+        raise ValueError(f"统计局 70 城价格表读到 {len(cells)} 城")
+    values: dict[str, float] = {}
+    for col, change in enumerate(_CHANGES, 1):
+        index = [number(cell[col]) for cell in cells]
+        if any(x is None or not 50 < x < 200 for x in index):
+            raise ValueError("统计局 70 城价格指数异常")
+        moves = [round(x - 100, 1) for x in index if x is not None]
+        values |= {
+            f"{home}_{change}_up": sum(x > 0 for x in moves),
+            f"{home}_{change}_flat": sum(x == 0 for x in moves),
+            f"{home}_{change}_down": sum(x < 0 for x in moves),
+            f"{home}_{change}_median": round(median(moves), 2),
+        }
+    return values
+
+
+def _homes(page: str, last: date) -> dict[str, float]:
+    copies: dict[str, list[dict[str, float]]] = {name: [] for name in _HOMES}
+    for caption, rows in tables(page):
+        # The tables by dwelling size end in 分类指数 and are skipped.
+        match = re.search(
+            r"(\d{4})年(\d{1,2})月份?70个大中城市(新建商品|二手)住宅销售价格指数$",
+            caption,
+        )
+        if not match:
+            continue
+        if month_end(int(match[1]), int(match[2])) != last:
+            raise ValueError("统计局 70 城价格表年份或月份不符")
+        copies[match[3]].append(_breadth(_HOMES[match[3]][0], rows))
+    result: dict[str, float] = {}
+    for name, found in copies.items():
+        result |= single(found, f"70 城{name}住宅价格表")
+    return result
+
+
+_RELEASES: dict[str, tuple[Callable, Callable, date]] = {
+    "nbs_property": (
+        lambda title: _year_to_date(title, "全国房地产市场基本情况"),
+        _funds,
+        date(2024, 1, 1),
+    ),
+    "nbs_home_prices": (_month, _homes, date(2026, 1, 31)),
+}
+
+
+def fetch(
+    feed_id: str, start: date, end: date, get: Callable[..., Any]
+) -> Iterator[dict[str, Any]]:
+    period, parse, first = _RELEASES[feed_id]
+    start = max(start, first)
+    if end < start:
+        return
+    for last, published, url in releases(get, start, period):
+        if last > end:
+            continue
+        page = get(url)
+        published_at(page, published, url)
+        yield {
+            "period": last.strftime("%Y-%m"),
+            "published": published.isoformat(),
+            "url": url,
+            "values": parse(page, last),
+        }
+        if last == start:
+            return

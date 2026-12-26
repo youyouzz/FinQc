@@ -16,13 +16,13 @@ from urllib.error import URLError
 import pytest
 
 from finqc.ingest import china
-from finqc.ingest.china import customs, mof, nbs, pbc, safe, web
+from finqc.ingest.china import customs, mof, nbs, nbs_property, pbc, safe, web
 
 # ---- registry -------------------------------------------------------------------------
 
 
 def test_feeds_merge_every_source_with_its_fetch() -> None:
-    sources = (safe, mof, pbc, nbs, customs)
+    sources = (safe, mof, pbc, nbs, customs, nbs_property)
     assert list(china.FEEDS) == [k for s in sources for k in s.FEEDS]
     for source in sources:
         for key, spec in source.FEEDS.items():
