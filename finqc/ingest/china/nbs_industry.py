@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable, Iterator
 from datetime import date
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from . import nbs
+from . import nbs, storage
 from .storage import month_end
 
 URL = "https://www.stats.gov.cn/sj/zxfb/"
@@ -571,9 +572,100 @@ def _releases(feed: str, start: date, get: Callable[..., Any]):
     raise ValueError("统计局数据发布目录超过回补范围")
 
 
+class ReleaseClient:
+    """Share index pages across NBS modules and remember malformed articles by period."""
+
+    def __init__(self, get, state, feeds, now, retry, known):
+        self.get = get
+        self.known = known
+        self.pages = {}
+        self.today = now.date()
+        self.rejected = {}
+        self.candidates = {}
+        for feed in FEEDS.keys() & feeds.keys():
+            previous = state.get("failures", {}).get(feed, {}).get("rejected", {})
+            if not previous:
+                continue
+            checks = state["checks"][feed]
+            self.candidates[feed] = dict(storage.periods(feeds[feed], now))
+            for period in self.candidates[feed]:
+                if period in previous:
+                    if retry:
+                        checks.pop(period, None)
+                    else:
+                        self.rejected.setdefault(feed, {})[period] = previous[period]
+
+    @property
+    def requests(self):
+        return self.get.requests
+
+    def __call__(self, url, *args, **kwargs):
+        if url != URL and not url.startswith(URL + "index_"):
+            return self.get(url, *args, **kwargs)
+        if url not in self.pages:
+            self.pages[url] = None
+            self.pages[url] = self.get(url, *args, **kwargs)
+        if self.pages[url] is None:
+            raise ValueError("统计局数据发布目录本次访问受阻")
+        return self.pages[url]
+
+    def cooling(self, feed, day):
+        item = self.rejected.get(feed, {}).get(_period(feed, day))
+        return item and (self.today - date.fromisoformat(item["date"])).days < 7
+
+    def reject(self, feed, period, reason):
+        self.rejected.setdefault(feed, {})[period] = {
+            "date": self.today.isoformat(),
+            "reason": reason,
+        }
+
+    def accept(self, feed, period, published, values):
+        # Apply the store's stale-page rule here so a failed recheck also
+        # records its check time and does not cancel the next range.
+        old = self.known.get(feed, {}).get(period)
+        if old and (
+            old["published"] > published or old["values"].keys() - values.keys()
+        ):
+            self.reject(feed, period, "返回旧稿或字段缺失，保留原版本")
+            return False
+        self.rejected.get(feed, {}).pop(period, None)
+        return True
+
+    def save_errors(self, root, state, result, now):
+        # A normal return lets storage record the gap and keep every valid period.
+        # Add the cause to the same check file so offline status also explains it.
+        changed = False
+        for feed, rejected in self.rejected.items():
+            if not rejected or feed not in result["checked"]:
+                continue
+            detail = "；".join(
+                f"{p} {r['reason']}" for p, r in sorted(rejected.items())
+            )
+            if feed in result["errors"]:
+                detail = result["errors"][feed] + "；" + detail
+            result["errors"][feed] = detail
+            state["failures"][feed] = {
+                "checked": now.isoformat(),
+                "detail": detail,
+                "rejected": rejected,
+            }
+            changed = True
+        if changed:
+            storage.write_json(storage.folder(root) / "checks.json", state)
+
+
+def _period(feed, day):
+    return f"{day.year}-Q{day.month // 3}" if feed == "nbs_capacity" else f"{day:%Y-%m}"
+
+
 def fetch(
     feed_id: str, start: date, end: date, get: Callable[..., Any]
 ) -> Iterator[dict[str, Any]]:
+    client = get if isinstance(get, ReleaseClient) else None
+    if client and feed_id in client.candidates:
+        days = [d for d in client.candidates[feed_id].values() if start <= d <= end]
+        if days and all(client.cooling(feed_id, day) for day in days):
+            return
     parsed = set()
     for last, published, url in _releases(feed_id, start, get):
         if feed_id == "nbs_pmi":
@@ -581,6 +673,8 @@ def fetch(
             if month_end(last.year - 1, last.month) > end or last in parsed:
                 continue
         elif last > end:
+            continue
+        if client and client.cooling(feed_id, last):
             continue
         page = get(url)
         title = re.search(
@@ -590,32 +684,48 @@ def fetch(
         )
         if not title:
             title = re.search(r"<title>(.*?)</title>", page, re.DOTALL | re.IGNORECASE)
-        if not title or _issue(_text(title[1])) != (feed_id, last):
-            raise ValueError(f"统计局工业稿件标题或期别不符：{url}")
-        if published < last or not re.search(
-            rf"""name=["']PubDate["']\s+content=["']{published:%Y/%m/%d} \d{{2}}:\d{{2}}""",
+        pub = re.search(
+            r"""name=["']PubDate["']\s+content=["'](\d{4}/\d{2}/\d{2}) \d{2}:\d{2}""",
             page,
             re.IGNORECASE,
+        )
+        if not pub and not re.search(
+            r"""name=["']ArticleTitle["']""", page, re.IGNORECASE
         ):
-            raise ValueError(f"统计局工业稿件发布日期不符：{url}")
-        if feed_id == "nbs_pmi":
-            observations = _pmi(page, last)
-        else:
-            parser = {
-                "nbs_output": _output,
-                "nbs_profit": _profit,
-                "nbs_capacity": _capacity,
-            }[feed_id]
-            observations = {last: parser(page, last)}
+            raise ValueError(f"统计局工业稿件缺少页面标识，可能受阻：{url}")
+        period = _period(feed_id, last)
+        try:
+            if not title or _issue(_text(title[1])) != (feed_id, last):
+                raise ValueError("标题或期别不符")
+            if not pub or published < last or pub[1] != f"{published:%Y/%m/%d}":
+                raise ValueError("发布日期不符")
+            if feed_id == "nbs_pmi":
+                observations = _pmi(page, last)
+            else:
+                parser = {
+                    "nbs_output": _output,
+                    "nbs_profit": _profit,
+                    "nbs_capacity": _capacity,
+                }[feed_id]
+                observations = {last: parser(page, last)}
+        except (KeyError, ValueError, IndexError) as exc:
+            # Transport errors and verification pages still stop the source.
+            reason = f"工业稿解析失败，{exc!s}"[:160]
+            logging.getLogger(__name__).warning(
+                "%s %s %s %s", feed_id, period, reason, url
+            )
+            if client:
+                client.reject(feed_id, period, reason)
+            continue
         for day, values in reversed(observations.items()):
             if day in parsed or not start <= day <= end:
                 continue
             parsed.add(day)
-            period = (
-                f"{day.year}-Q{day.month // 3}"
-                if feed_id == "nbs_capacity"
-                else f"{day:%Y-%m}"
-            )
+            period = _period(feed_id, day)
+            if client and not client.accept(
+                feed_id, period, published.isoformat(), values
+            ):
+                continue
             yield {
                 "period": period,
                 "published": published.isoformat(),

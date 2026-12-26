@@ -235,7 +235,7 @@ def test_drift_rejected(func, page, last, before, after):
         func(page.replace(before, after), last)
 
 
-def test_mobile_conflict_and_directory_failures():
+def test_mobile_conflict_and_directory_failures(caplog):
     with pytest.raises(ValueError, match="重复版本"):
         nbs._output(output() + output().replace("5.5", "6.1"), NOV)
     get = Mock(return_value="验证")
@@ -243,13 +243,22 @@ def test_mobile_conflict_and_directory_failures():
         with pytest.raises(ValueError, match="目录"):
             list(nbs.fetch(feed, NOV, NOV, get))
     get.assert_called_once()
-    for before, after in (("2026/12/15", "2026/12/16"), ("2026年11月", "2025年11月")):
+    for before, after in (
+        ("2026/12/15", "2026/12/16"),
+        ("2026年11月", "2025年11月"),
+        ("ArticleTitle", "OtherTitle"),
+        ("PubDate", "OtherDate"),
+    ):
         pages = {}
         url = article(
             pages, "2026年11月份规模以上工业增加值", date(2026, 12, 15), output()
         )
         pages[url] = pages[url].replace(before, after)
-        with pytest.raises(ValueError, match="标题|发布日期"):
+        assert not list(nbs.fetch("nbs_output", NOV, NOV, pages.__getitem__))
+        assert "标题" in caplog.text or "发布日期" in caplog.text
+        caplog.clear()
+        pages[url] = "验证码"
+        with pytest.raises(ValueError, match="受阻"):
             list(nbs.fetch("nbs_output", NOV, NOV, pages.__getitem__))
 
 
@@ -424,3 +433,137 @@ def test_full_row_names_ignore_main_bulletin_key_changes(monkeypatch):
     )
     assert nbs._output(partial, NOV)["electronics_yoy"] == 7
     assert nbs._profit(profit(), OCT)["profit_39_ytd_yoy"] == 50
+
+
+def test_one_bad_article_keeps_older_months_and_does_not_rescan_history(
+    tmp_path, caplog
+):
+    pages = {}
+    for m in (10, 9, 8):
+        body = profit(m)
+        if m == 9:
+            body = body.replace("营业成本", "未知列")
+        article(
+            pages,
+            f"2026年1—{m}月份全国规模以上工业企业利润",
+            date(2026, m + 1, 27),
+            body,
+            10 - m,
+        )
+    feed = "nbs_profit"
+    feeds = {feed: dict(FEEDS[feed], history=3)}
+    state = {}
+    now = datetime(2026, 11, 28, tzinfo=storage.LOCAL)
+    get = Mock(side_effect=pages.__getitem__, requests=6)
+    storage.update(tmp_path, feeds, {}, state, now, get)
+    known = pit.china_releases(feeds, now, root=tmp_path)
+    assert set(known[feed]) == {"2026-10", "2026-08"}
+    assert "2026-09" in caplog.text and "列顺序" in caplog.text
+    assert not state["checks"][feed]["2026-09"]["found"]
+    get.reset_mock()
+    storage.update(tmp_path, feeds, known, state, now + timedelta(days=1), get)
+    get.assert_not_called()
+
+
+def test_recent_damaged_article_has_backoff_and_explicit_retry(tmp_path, monkeypatch):
+    from finqc.ingest.china import web
+    from finqc.research import china_macro as cli
+
+    pages = {}
+    url = article(
+        pages,
+        "2026年1—10月份全国规模以上工业企业利润",
+        date(2026, 11, 27),
+        profit().replace("营业成本", "未知列"),
+    )
+    calls = []
+
+    def saved(client, url, *args):
+        calls.append(url)
+        client.requests += 1
+        return pages[url]
+
+    monkeypatch.setattr(web.Client, "_download", saved)
+    feed = "nbs_profit"
+    feeds = {feed: dict(FEEDS[feed], history=1)}
+    now = datetime(2026, 11, 27, 12, tzinfo=storage.LOCAL)
+    for i in range(3):
+        result = cli.refresh(tmp_path, feeds, now + timedelta(days=i))
+        assert "2026-10" in result["errors"][feed]
+        assert len(calls) == 2
+    pages[url] = pages[url].replace("未知列", "营业成本")
+    later = now + timedelta(days=2, hours=1)
+    result = cli.refresh(tmp_path, feeds, later, retry=True)
+    assert not result["errors"] and len(calls) == 4
+    assert "2026-10" in pit.china_releases(feeds, later, root=tmp_path)[feed]
+    assert not storage.check_state(tmp_path)["failures"]
+
+
+def test_combined_update_reuses_the_directory_after_http_cache_eviction(
+    tmp_path, monkeypatch
+):
+    from finqc.ingest.china import web
+    from finqc.research import china_macro as cli
+
+    calls = []
+
+    def saved(client, url, *args):
+        calls.append(url)
+        client.requests += 1
+        return "index"
+
+    monkeypatch.setattr(web.Client, "_download", saved)
+
+    def scan(feed, start, end, get):
+        assert get(nbs.URL) == "index"
+        for i in range(34):
+            get(f"{nbs.URL}202610/t20261019_{feed}_{i}.html")
+        assert get(nbs.URL + "index_1.html") == "index"
+        return []
+
+    now = datetime(2026, 12, 26, tzinfo=storage.LOCAL)
+    for i, order in enumerate(
+        [("nbs_output", "nbs_property"), ("nbs_property", "nbs_output")]
+    ):
+        calls.clear()
+        feeds = {
+            feed: dict(FEEDS["nbs_output"], fetch=scan, history=1) for feed in order
+        }
+        result = cli.refresh(tmp_path / str(i), feeds, now)
+        assert (
+            result["requests"] == 70 and len(set(calls)) == 70 and not result["errors"]
+        )
+
+
+def test_recheck_with_lost_fields_preserves_good_version_and_delays_retry(
+    tmp_path, monkeypatch
+):
+    from finqc.ingest.china import web
+    from finqc.research import china_macro as cli
+
+    pages = {}
+    url = article(
+        pages, "2026年1—10月份全国规模以上工业企业利润", date(2026, 11, 27), profit()
+    )
+
+    def saved(client, url, *args):
+        client.requests += 1
+        return pages[url]
+
+    monkeypatch.setattr(web.Client, "_download", saved)
+    feed = "nbs_profit"
+    feeds = {feed: dict(FEEDS[feed], history=2)}
+    now = datetime(2026, 11, 27, 12, tzinfo=storage.LOCAL)
+    good = cli.refresh(tmp_path, {feed: dict(feeds[feed], history=1)}, now)
+    assert good["new"] == 104
+    pages[url] = pages[url].replace("同比下降3.7%", "同比降幅收窄0.9个百分点")
+    check = now + timedelta(days=7)
+    result = cli.refresh(tmp_path, feeds, check)
+    assert "2026-10" in result["errors"][feed]
+    assert (
+        pit.china_releases(feeds, check, root=tmp_path)[feed]["2026-10"]["values"][
+            "profit_yoy"
+        ]
+        == -3.7
+    )
+    assert cli.refresh(tmp_path, feeds, check + timedelta(days=1))["requests"] == 0
