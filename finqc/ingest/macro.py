@@ -449,6 +449,36 @@ _register("flow_sources", "cash, cross-border securities, custody and futures")
 # ---------------------------------------------------------------------------------------------
 # Storage
 
+# What a vintage cannot do without, for the sources where that is not every column. A price
+# index has no valuation, a fund files its net asset value late, and a contract can be missing
+# from one weekly table: losing those is recorded, not refused.
+REQUIRED: dict[str, tuple[str, ...]] = {
+    "csindex": ("close",),
+    "etf": ("shares",),
+    "shfe": (),
+    "worldbank": ("gold", "brent", "copper"),
+}
+
+
+def _loss(old: pd.DataFrame, frame: pd.DataFrame, column: str) -> str | None:
+    """How `column` got worse since the last vintage.
+
+    Counts compare the dates both vintages cover, so a rolling window may drop its oldest days."""
+    if column not in old:
+        return None
+    before, now = (f.loc[f[column].notna(), "date"] for f in (old, frame))
+    if before.empty:
+        return None
+    if now.empty:
+        return f"{column} has no values left"
+    if now.iloc[-1] < before.iloc[-1]:
+        return f"{column} ends {now.iloc[-1]} where the last vintage ends {before.iloc[-1]}"
+    start = max(old["date"].iloc[0], frame["date"].iloc[0])
+    had, kept = (sum(d >= start for d in dates) for dates in (before, now))
+    if kept < 0.9 * had:
+        return f"{column} has {kept} values where the last vintage has {had}"
+    return None
+
 
 def store(
     root: Path,
@@ -461,8 +491,12 @@ def store(
     *,
     columns: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Also accept an explicit schema for sources fetched in a batch outside run()."""
-    frame = validate(frame, SOURCES[source].columns if columns is None else columns)
+    """Also accept an explicit schema for sources fetched in a batch outside run().
+
+    A history that got shorter, ends earlier or lost a required column is refused, so the last
+    vintage stays the one everything reads. ``lost`` in the record names weaker optional columns."""
+    columns = SOURCES[source].columns if columns is None else columns
+    frame = validate(frame, columns)
     directory = root / source / series
     directory.mkdir(parents=True, exist_ok=True)
     sha = content_hash(frame)
@@ -471,6 +505,16 @@ def store(
     # A source that suddenly serves a short history must not become the version everything reads.
     if len(frame) < 0.9 * len(old):
         raise MacroError(f"only {len(frame)} rows where the last vintage has {len(old)}")
+    if frame["date"].iloc[-1] < old["date"].iloc[-1]:
+        raise MacroError(
+            f"ends {frame['date'].iloc[-1]} where the last vintage ends {old['date'].iloc[-1]}"
+        )
+    required = REQUIRED.get(source, columns)
+    if empty := [c for c in required if frame[c].isna().all()]:
+        raise MacroError(f"no values in {', '.join(empty)}")
+    losses = {c: reason for c in columns if (reason := _loss(old, frame, c))}
+    if refused := [losses[c] for c in required if c in losses]:
+        raise MacroError("; ".join(refused))
     written = not existing or content_hash(old) != sha
     stamp = fetched_at.astimezone(UTC).strftime(STAMP)
     if written:
@@ -491,6 +535,8 @@ def store(
         "sha256": sha,
         "written": written,
     }
+    if losses:
+        record["lost"] = sorted(losses)
     if batch:
         record["batch"] = batch
     with (directory / "fetch.jsonl").open("a") as log:

@@ -152,6 +152,81 @@ def test_store_refuses_a_truncated_history(tmp_path: Path) -> None:
     assert len(macro.vintages(tmp_path / "fred" / "X")) == 2
 
 
+def _days(first: str, periods: int, **columns: Any) -> pd.DataFrame:
+    return pd.DataFrame({"date": pd.date_range(first, periods=periods).date} | columns)
+
+
+def _stamp(day: int) -> datetime:
+    return datetime(2024, 5, day, tzinfo=UTC)
+
+
+def _keep(root: Path, source: str, frame: pd.DataFrame, day: int, *columns: str) -> Any:
+    return macro.store(root, source, "x", "u", frame, _stamp(day), columns=columns or None)
+
+
+def test_store_refuses_a_history_that_ends_earlier(tmp_path: Path) -> None:
+    frame = _days("2024-01-01", 100, value=1.0)
+    _keep(tmp_path, "fred", frame, 1)
+    with pytest.raises(macro.MacroError, match="ends 2024-04-08 where the last vintage ends"):
+        _keep(tmp_path, "fred", frame.iloc[:-1], 2)
+    # The refused download leaves no trace: the old vintage is still the one everything reads.
+    directory = tmp_path / "fred" / "x"
+    (only,) = macro.vintages(directory)
+    assert macro.read_vintage(only).date.iloc[-1] == date(2024, 4, 9)
+    assert len((directory / "fetch.jsonl").read_text().splitlines()) == 1
+    # An ordinary revision with the same last day still goes in.
+    assert _keep(tmp_path, "fred", frame.assign(value=2.0), 3)["written"]
+
+
+def test_store_refuses_a_lost_required_column(tmp_path: Path) -> None:
+    full = _days("2024-01-01", 100, y2=1.0, y10=2.0)
+
+    def without(rows: slice) -> pd.DataFrame:
+        bad = full.copy()
+        bad.loc[rows, "y2"] = float("nan")
+        return bad
+
+    keep = ("y2", "y10")
+    with pytest.raises(macro.MacroError, match="no values in y2"):
+        _keep(tmp_path, "mof", without(slice(None)), 1, *keep)  # not even as a first vintage
+    _keep(tmp_path, "mof", full, 2, *keep)
+    for rows, reason in (
+        (slice(None), "no values in y2"),
+        (slice(99, None), "y2 ends 2024-04-08 where the last vintage ends 2024-04-09"),
+        (slice(10, 20), "y2 has 89 values where the last vintage has 100"),
+    ):
+        with pytest.raises(macro.MacroError, match=reason):
+            _keep(tmp_path, "mof", without(rows), 3, *keep)
+    record = _keep(tmp_path, "mof", without(slice(10, 19)), 4, *keep)  # exactly nine tenths
+    assert record["written"] and "lost" not in record
+    # A column this vintage introduces has nothing to be compared with.
+    wider = without(slice(10, 19)).assign(real10=[None] * 99 + [0.5])
+    assert _keep(tmp_path, "mof", wider, 5, *keep, "real10")["written"]
+
+
+def test_store_records_a_lost_optional_column(tmp_path: Path) -> None:
+    columns = ("shares", "nav", "aum", "split")
+    fund = _days("2024-01-01", 25, shares=5.0, nav=1.0, aum=5.0, split=1.0)
+    _keep(tmp_path, "etf", fund, 1, *columns)
+    # Fund tables hold about 25 days. Five days on, the new ones have no net asset value yet.
+    rolled = _days("2024-01-06", 25, shares=6.0, nav=1.0, aum=6.0, split=1.0)
+    rolled.loc[20:, ["nav", "aum"]] = float("nan")
+    record = _keep(tmp_path, "etf", rolled, 2, *columns)
+    assert record["written"] and "lost" not in record
+    empty = rolled.assign(nav=float("nan"))
+    record = _keep(tmp_path, "etf", empty, 3, *columns)
+    assert record["written"] and record["lost"] == ["nav"]
+    log = (tmp_path / "etf" / "x" / "fetch.jsonl").read_text().splitlines()
+    assert json.loads(log[-1])["lost"] == ["nav"]
+    with pytest.raises(macro.MacroError, match="shares"):
+        _keep(tmp_path, "etf", empty.assign(shares=[6.0] * 24 + [None]), 4, *columns)
+
+
+def test_required_columns_belong_to_registered_sources() -> None:
+    for source, required in macro.REQUIRED.items():
+        assert set(required) <= set(macro.SOURCES[source].columns)
+
+
 def test_run_continues_after_a_failing_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
