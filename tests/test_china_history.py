@@ -377,7 +377,7 @@ def test_import_after_empty_report_uses_old_cursor_and_shares_writer_lock(
     assert migrate(db, root)["reported"]
     preview = cli.parse(["analysis", "--preview", "--data-dir", str(root)])
     body = cli.execute(preview, LATER)["report"]["markdown"]
-    assert "更新 1 期（其中历史补录或修订 0 期）" in body
+    assert "新增 1 期，最新到 " in body and "历史补录或修订" not in body
     assert "初次建立" not in body
     assert not (root / "ledger").exists()
 

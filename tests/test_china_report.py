@@ -578,15 +578,29 @@ def test_release_summary() -> None:
     assert cr.release_summary(data, keys, {"pbc_money": 11}, {}) == cr.NO_NEWS
     assert (
         cr.release_summary(data, keys, {"pbc_money": 9}, {"pbc_money": "2026-09"})
-        == "货币与信用更新 2 期（其中历史补录或修订 1 期），最新到 2026-10。"
+        == "货币与信用新增 1 期，最新到 2026-10。历史补录或修订：货币与信用 1 期。"
     )
     # A period that only gained fields is listed apart from restated ones.
     assert (
         cr.release_summary(
             data, keys, {"pbc_money": 9}, {"pbc_money": "2026-10"}, {"pbc_money": 1}
         )
-        == "货币与信用更新 2 期（其中历史补录或修订 1 期，旧期补读新字段 1 期），最新到 2026-10。"
+        == "历史补录或修订：货币与信用 1 期。旧期补读新字段，旧值未变：货币与信用 1 期。"
     )
+
+
+def test_release_summary_counts_many_groups_and_names_only_changed_ones() -> None:
+    feeds = ("safe_fx", "pbc_money", "mof_debt", "mof_fiscal")
+    data = {k: _rows({"2026-10": {"x": 1}, "2026-11": {"x": 2}}, 10) for k in feeds}
+    keys = cr.release_keys({key: {} for key in feeds}, data)
+    before = dict.fromkeys(feeds, 10)
+    prior = dict.fromkeys(feeds, "2026-10")
+    text = cr.release_summary(data, keys, before, prior)
+    assert text == "4 组公报有新一期，期次见各节。"
+    text = cr.release_summary(data, keys, before | {"mof_debt": 9}, prior)
+    assert text == "4 组公报有新一期，期次见各节。历史补录或修订：地方政府债务 1 期。"
+    text = cr.release_summary(data, keys, before | {"mof_debt": 11}, prior)
+    assert text.count("新增 1 期，最新到 2026-11") == 3
 
 
 def test_section_version_tracks_population_vintage() -> None:
@@ -646,13 +660,54 @@ def test_credit_share_requires_the_announced_signed_difference() -> None:
     assert "占 40.0%" in text and "同比 -6,930 亿元" in text
     assert (
         "企（事）业单位含机关团体" in text
-        and "住户人民币存款累计增减（万亿元）|1|1.5|-0.5000 万亿元|" in text
+        and "住户人民币存款累计增减（万亿元）|1|1.5|-0.50 万亿元（自算）|" in text
     )
+    # The announced change stands beside its level, without a row of its own.
     assert "|6|6.7|-6,930 亿元（公布）|" in text
-    assert "|-6,930|3,000|—|" in text
+    assert "|-6,930|" not in text
     assert "-7,000" not in text
     del rows["2026-11"]["values"]["gov_bond_net_yoy_diff"]
     assert "占 40.0%" not in "\n".join(cr.insights("pbc_money", rows))
+
+
+def test_credit_flows_never_pass_off_a_rounded_difference_as_announced() -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    def table(latest: dict, before: dict) -> str:
+        rows = _rows({"2025-11": before, "2026-11": latest} if before else {"2026-11": latest})
+        return cr.section("pbc_money", registered["pbc_money"], rows, "2026-12-20")
+
+    # The PBC said 3.95 less, where the two printed totals differ by 3.94.
+    level, before = {"real_rmb_loans_ytd": 10.99}, {"real_rmb_loans_ytd": 14.93}
+    announced = level | {"real_rmb_loans_yoy_diff": -39500}
+    row = "|对实体经济发放的人民币贷款累计增减（万亿元）|10.99|"
+    assert row + "14.93|-3.95 万亿元（公布）|" in table(announced, before)
+    assert row + "—|-3.95 万亿元（公布）|" in table(announced, {})
+    assert row + "14.93|-3.94 万亿元（自算）|" in table(level, before)
+    assert row + "—|—|" in table(level, {})
+    # Below one trillion the totals are printed in whole 亿元.
+    text = table({"bills_ytd": 0.1234}, {"bills_ytd": -0.05})
+    assert "|0.1234|-0.05|+1,734 亿元（自算）|" in text
+    assert "|3.07|2.24|+8,286 亿元（公布）|" in table(
+        {"corp_bond_net_ytd": 3.07, "corp_bond_net_yoy_diff": 8286}, {"corp_bond_net_ytd": 2.24}
+    )
+
+
+def test_quarterly_income_parts_say_their_growth_is_nominal() -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    rows = _rows({"2026-Q3": {"income": 100, "income_yoy": 4.4, "wage_income": 60, "wage_income_yoy": 5.3}})
+    text = cr.section("nbs_quarter", registered["nbs_quarter"], rows, "2026-12-20")
+    assert "|100|—|+4.4%（公布，实际）|" in text and "|60|—|+5.3%（公布，名义）|" in text
+
+
+def test_spending_by_function_shows_the_announced_growth_once() -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    values = {"education": 38430, "education_yoy": 1.5, "fiscal_revenue": 1}
+    text = cr.section("mof_fiscal", registered["mof_fiscal"], _rows({"2026-11": values}), "2026-12-26")
+    assert "|教育支出（累计）（亿元）|38,430|—|+1.5%（公布）|" in text
+    assert "教育支出累计同比" not in text
 
 
 def test_monthly_balance_tables_compare_exact_previous_month_across_years() -> None:

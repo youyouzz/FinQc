@@ -23,7 +23,7 @@ import math
 import re
 from datetime import date
 
-from finqc.ingest.china import nbs_industry
+from finqc.ingest.china import mof, nbs_industry
 from finqc.models import china_macro, cohort_factors, demography
 from finqc.models.china_macro import baselines, forward, fx_stats, growth
 
@@ -63,7 +63,8 @@ EMPTY_SECTION = "没有可用观测，本节不作推断。"
 LIMITS = (
     "同一公报的分项校验只能发现不一致。海关数据取自统计局附表，央行及外汇局披露的外储同源。"
     "表中“变动”标“公布”的取公报同比，其余按两期原公布值计算，不含基期修订。"
-    "货币与信用的年内累计增减可正可负，变动列两期差额，不算百分比。"
+    "货币与信用的年内累计增减可正可负，变动列差额，不算百分比。"
+    "其中标“自算”的由两期已舍入的数相减，末位可能差 1。"
     "月度是自然月，累计从年初起算。金额同比按原值重算时可能受修订、舍入及口径调整影响。"
     "未取得的值不填零。汇率变化取基准日或之前最近报价，超过十天不使用。"
 )
@@ -105,6 +106,7 @@ PUBLISHED = {
             "fiscal_spending",
             "fund_spending",
             "local_fund_spending",
+            *mof.SPENDING_ITEMS,
             "trade_total",
             "exports",
             "imports",
@@ -116,8 +118,27 @@ PUBLISHED = {
     "exports_ytd": "exports_yoy_ytd",
     "imports_ytd": "imports_yoy_ytd",
 }
-# Nominal levels whose published growth is real.
+# Nominal levels whose published growth is real, and those beside them whose growth is nominal.
 REAL = frozenset({"gdp", "income", "consumption"})
+NOMINAL = frozenset(
+    {
+        "income_median",
+        "wage_income",
+        "business_income",
+        "property_income",
+        "transfer_income",
+    }
+)
+# A signed year-to-date credit flow and the difference its release prints, in 亿元.
+DIFFERENCES = {
+    "tsf_flow_ytd": "tsf_flow_yoy_diff",
+    "real_rmb_loans_ytd": "real_rmb_loans_yoy_diff",
+    "gov_bond_net_ytd": "gov_bond_net_yoy_diff",
+    "corp_bond_net_ytd": "corp_bond_net_yoy_diff",
+    "equity_ytd": "equity_yoy_diff",
+}
+# Read for the change column of their level alone, without a row of their own.
+_CHANGE_ONLY = frozenset(DIFFERENCES.values()) | {k + "_yoy" for k in mof.SPENDING_ITEMS}
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -138,6 +159,21 @@ def flatten(data: dict) -> dict:
 
 def fmt(value) -> str:
     return f"{value:,.5f}".rstrip("0").rstrip(".")
+
+
+def credit_change(value: float) -> str:
+    """A difference in 亿元 as the PBC prints one: in 万亿元 with two decimals from there on."""
+    if abs(value) >= 10_000:
+        return f"{value / 10_000:+,.2f} 万亿元"
+    return f"{value:+,.0f} 亿元"
+
+
+def _computed_change(value: float, old: float) -> str:
+    """The difference of two totals in 万亿元. From one 万亿元 on they are printed with two
+    decimals, below that in whole 亿元, and the difference is no finer than the coarser one."""
+    if max(abs(value), abs(old)) >= 1:
+        return f"{value - old:+,.2f} 万亿元（自算）"
+    return credit_change(10_000 * (value - old)) + "（自算）"
 
 
 def change(rows: dict, key: str, p: str):
@@ -650,27 +686,35 @@ def _profit_distribution(v):
             if codes != ("manufacturing",):
                 contributions.append(contribution)
         if codes == ("25",) and prior == [None]:
-            yield f"|{name}|{amount:,.1f}|—|—|—|"
+            # The table prints a note instead of a rate, always for a loss a year before.
+            noted = not _number(v.get(keys[0] + "_yoy"))
+            why = "上年同期亏损，不计同比" if noted else "—"
+            yield f"|{name}|{amount:,.1f}|—|{why}|—|"
         else:
             yield f"|{name}|{amount:,.1f}|{100 * amount / total:.1f}%|{growth}|{pull}|"
-    if len(amounts) == len(groups) - 1:
-        error = round(total - sum(amounts), 1)
-        residual = (
-            f"{v['profit_ytd_yoy'] - sum(contributions):+.2f}" if denominator else "—"
-        )
-        yield f"|缺基数的行业及舍入差|{error:+.1f}|—|—|{residual}|"
-    yield (
-        f"\n分组 `{PROFIT_GROUP_VERSION}`。三大门类取原表，制造业下分六组，小计不重复相加。"
-        "用本期利润和公布同比反推上年可比基数，以各组可比增量除以上年全部工业可比利润估算拉动。"
-        "组内有行业缺基数时，该组拉动留空。末行金额为尾差，拉动包含无法拆分的组和舍入差。"
-    )
     missing = [
         name
         for code, name in nbs_industry.DIVISIONS.items()
         if _number(v.get(f"profit_{code}_ytd")) and base(f"profit_{code}_ytd") is None
     ]
+    if len(amounts) == len(groups) - 1:
+        error = round(total - sum(amounts), 1)
+        residual = (
+            f"{v['profit_ytd_yoy'] - sum(contributions):+.2f}" if denominator else "—"
+        )
+        named = f"（{'、'.join(missing)}）" if missing else ""
+        yield f"|缺基数的行业{named}及舍入差|{error:+.1f}|—|—|{residual}|"
+    yield (
+        f"\n分组 `{PROFIT_GROUP_VERSION}`。三大门类取原表，制造业下分六组，小计不重复相加。"
+        "用本期利润和公布同比反推上年可比基数，以各组可比增量除以上年全部工业可比利润估算拉动。"
+        "组内有行业缺基数时，该组拉动留空。末行金额为尾差，拉动包含缺基数的行业和舍入差。"
+    )
     if missing:
-        yield "\n缺可比基数的行业有" + "、".join(missing) + "。"
+        yield (
+            "\n缺可比基数的行业有"
+            + "、".join(missing)
+            + "。原表对上年同期亏损或利润为零的行业不计同比，由亏转盈的增量都落在末行的拉动里。"
+        )
 
 
 def _profit_readings(v):
@@ -771,7 +815,7 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
     prior = rows.get(forward(p, -1), {}).get("values", {})
     for key, (name, unit, _) in spec["fields"].items():
         v = row["values"].get(key)
-        if not _number(v):
+        if not _number(v) or key in _CHANGE_ONLY:
             continue
         old = prior.get(key)
         if not _number(old):
@@ -784,6 +828,8 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
                 if unit == "%"
                 else "%（公布，实际）"
                 if key in REAL
+                else "%（公布，名义）"
+                if key in NOMINAL
                 else "%（公布）"
             )
         elif old is not None:
@@ -795,13 +841,11 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
                 delta = f"{growth(v, old):+.2f}%"
         # Signed credit flows need absolute differences even with a positive base.
         if feed == "pbc_money":
-            reported = row["values"].get("gov_bond_net_yoy_diff")
-            if key == "gov_bond_net_yoy_diff":
-                delta = "—"
-            elif key == "gov_bond_net_ytd" and _number(reported):
-                delta = f"{reported:+,.0f} 亿元（公布）"
+            reported = row["values"].get(DIFFERENCES.get(key, ""))
+            if _number(reported):
+                delta = credit_change(reported) + "（公布）"
             elif key.endswith("_ytd") and old is not None:
-                delta = f"{v - old:+,.4f} {unit}"
+                delta = _computed_change(v, old)
         shown = fmt(old) if old is not None else "—"
         table.append(f"|{name}（{unit}）|{fmt(v)}|{shown}|{delta}|")
     lines.append("\n".join(table))
@@ -910,6 +954,10 @@ def release_keys(feeds: dict, data: dict) -> dict[str, int]:
     }
 
 
+#: Groups with nothing but new periods are named up to this many.
+NAMED = 3
+
+
 def release_summary(
     data: dict,
     keys: dict,
@@ -922,22 +970,31 @@ def release_summary(
     ``keys`` 为本次 :func:`release_keys`；``previous`` 为上份综合报告的 keys，首次为
     ``None``；``prior[feed]`` 为上份报告时该组已有的最大期间（没有则省略或 ``None``）；
     ``filled[feed]`` 为其中只补读了新字段、旧值未变的期数，单独列出，不算修订。
+    只新增期次的组超过 :data:`NAMED` 个时只报组数，各组期次在自己的章节里。
     """
     if previous is None:
         return "初次建立本地观察基线。"
-    news = []
+    fresh, revised, read = [], [], []
     for k, end in keys.items():
         old = previous.get(k, 0)
         if end <= old:
             continue
         periods = [p for p, row in data[k].items() if row["id"] > old]
-        added = (filled or {}).get(k, 0)
-        revised = sum(1 for p in periods if p <= (prior.get(k) or "")) - added
-        extra = f"，旧期补读新字段 {added} 期" if added else ""
-        news.append(
-            f"{TITLES.get(k, k)}更新 {len(periods)} 期（其中历史补录或修订 {revised} 期{extra}），"
-            f"最新到 {max(data[k])}"
-        )
+        title, added = TITLES.get(k, k), (filled or {}).get(k, 0)
+        old_periods = sum(1 for p in periods if p <= (prior.get(k) or ""))
+        if new := len(periods) - old_periods:
+            fresh.append(f"{title}新增 {new} 期，最新到 {max(data[k])}")
+        if old_periods > added:
+            revised.append(f"{title} {old_periods - added} 期")
+        if added:
+            read.append(f"{title} {added} 期")
+    if len(fresh) > NAMED:
+        fresh = [f"{len(fresh)} 组公报有新一期，期次见各节"]
+    news = ["；".join(fresh)] if fresh else []
+    if revised:
+        news.append("历史补录或修订：" + "、".join(revised))
+    if read:
+        news.append("旧期补读新字段，旧值未变：" + "、".join(read))
     return "。".join(news) + "。" if news else NO_NEWS
 
 

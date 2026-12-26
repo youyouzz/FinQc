@@ -23,6 +23,7 @@ from finqc.ingest.china import FEEDS, safe, storage, web
 from finqc.models.cohort_factors import VINTAGE
 from finqc.research import china_baselines as forecasts
 from finqc.research import china_macro as cli
+from finqc.research import china_report
 from finqc.research.import_china_macro import migrate
 
 NOW = datetime(2026, 12, 23, 12, tzinfo=storage.LOCAL)
@@ -126,8 +127,8 @@ def test_new_field_at_a_known_period_is_filled_not_revised(tmp_path):
     assert before["seen"] < after["seen"] and before["id"] < after["id"]
     report = run(tmp_path, "analysis", "--preview", now=later)["report"]["markdown"]
     assert (
-        "更新 2 期（其中历史补录或修订 0 期，旧期补读新字段 2 期），最新到 2026-11"
-        in report
+        "旧期补读新字段，旧值未变：财政与税收 2 期。" in report
+        and "历史补录或修订" not in report
     )
     # A changed old figure is still a revision, now that both columns are known.
     latest = later + timedelta(hours=1)
@@ -135,7 +136,10 @@ def test_new_field_at_a_known_period_is_filled_not_revised(tmp_path):
     assert (result["new"], result["filled"], result["revised"]) == (0, 0, 1)
     assert result["revisions"] == [f"{FEED} 2026-11 fiscal_revenue 6.0 → 7"]
     report = run(tmp_path, "analysis", "--preview", now=latest)["report"]["markdown"]
-    assert "其中历史补录或修订 1 期，旧期补读新字段 1 期" in report
+    assert (
+        "历史补录或修订：财政与税收 1 期。旧期补读新字段，旧值未变：财政与税收 1 期。"
+        in report
+    )
 
 
 @pytest.mark.parametrize(
@@ -183,8 +187,9 @@ def test_report_counts_every_edition_since_the_last_one(
         store(values, NOW + timedelta(hours=i))
     later = NOW + timedelta(hours=9)
     text = run(tmp_path, "analysis", "--preview", now=later)["report"]["markdown"]
-    extra = f"，旧期补读新字段 {filled} 期" if filled else ""
-    assert f"更新 1 期（其中历史补录或修订 {revised} 期{extra}）" in text
+    name = china_report.TITLES["nbs_month"]
+    assert (f"历史补录或修订：{name} 1 期。" in text) == bool(revised)
+    assert (f"旧期补读新字段，旧值未变：{name} 1 期。" in text) == bool(filled)
 
 
 def test_back_to_extends_a_forced_window_once(tmp_path, monkeypatch):
