@@ -208,15 +208,16 @@ def coverage(feeds, data, now, errors):
         latest = max(rows, default=None)
         missing = sorted(expected.keys() - rows.keys())
         absent = missing_fields(spec, latest, rows[latest]["values"] if latest else {})
-        gaps = {k: rows[latest][k] for k in GAPS if rows[latest].get(k)} if latest else {}
+        noted = {k for column in GAPS for k in rows[latest].get(column, ())} if latest else set()
         item = {
             "first": min(rows, default=None),
             "latest": latest,
             "periods": len(rows),
             "observations": sum(len(r["values"]) for r in rows.values()),
-            "missing_fields": [k for k in absent if not any(k in v for v in gaps.values())],
+            "missing_fields": [k for k in absent if k not in noted],
+            "untaken": untaken(spec, rows),
             "error": errors.get(name),
-        } | gaps
+        }
         if spec["freq"] == "D":
             item["unquoted_weekdays"] = len(missing)
             item["unconfirmed_dates"] = missing
@@ -378,25 +379,15 @@ def _year_before(period: str) -> str:
     return f"{int(period[:4]) - 1}{period[4:]}"
 
 
-def refused(spec, rows, periods=None) -> list[str]:
-    """Every figure given up for not leading back to last year's, with both sides of it.
+def untaken(spec, rows, periods=None) -> list[str]:
+    """The printed figures that were left out, with their periods and the reason, for the reader
+    to look up. Those at odds with last year's follow one by one, with both sides of it.
 
     `rows` are all stored releases of a feed, `periods` the ones asked about."""
-    return [
-        f"{spec['fields'][level][0]} {period}：{comparison.MISMATCH}"
-        f"（{comparison.sides(spec, change, rows[period], rows.get(_year_before(period), {}))}）"
-        for period in sorted(rows if periods is None else periods)
-        for change, level in spec.get("announced", {}).items()
-        if change in rows[period].get("mismatch", ())
-    ]
-
-
-def _untaken(spec, rows, periods) -> str:
-    """The printed figures of these periods that were left out, by reason, for the reader to look
-    up. Those at odds with last year's follow one by one."""
     found: dict[tuple[str, str], list[str]] = {}
+    odd = []
     pairs = spec.get("announced", {})
-    for period in sorted(periods):
+    for period in sorted(rows if periods is None else periods):
         row = rows[period]
         for field in row.get("unread", ()):
             level = pairs.get(field)
@@ -404,12 +395,14 @@ def _untaken(spec, rows, periods) -> str:
                 continue  # named with its amount
             changes = [change for change, amount in pairs.items() if amount == field]
             why = comparison.gap(row, field, *changes)
-            found.setdefault((spec["fields"][field][0], why), []).append(period)
-    lines = [
-        f"{name} {seen[-1]}{f' 等 {len(seen)} 期' * (len(seen) > 1)}：{why}"
-        for (name, why), seen in found.items()
-    ]
-    return "；".join(lines + refused(spec, rows, periods))
+            name = spec["fields"].get(field, (field,))[0]  # a retired field has only its id
+            found.setdefault((name, why), []).append(period)
+        for change, level in pairs.items():
+            if change in row.get("mismatch", ()):
+                both = comparison.sides(spec, change, row, rows.get(_year_before(period), {}))
+                name = spec["fields"][level][0]
+                odd.append(f"{name} {period}：{comparison.MISMATCH}（{both}）")
+    return [f"{name} {'、'.join(seen)}：{why}" for (name, why), seen in found.items()] + odd
 
 
 def update(
@@ -420,7 +413,7 @@ def update(
     `new` counts figures of new periods, `filled` first figures of a field at a known period and
     `revised` changed figures. A filled row still gets a new id and its true acquisition time.
     `gaps` tells which printed figures of the checked periods were left out. They are errors of
-    this run only: the rest is stored and each row keeps its own list."""
+    this run only: the rest is stored, each row keeps its own list and `coverage` names them all."""
     result = {
         "new": 0,
         "filled": 0,
@@ -519,9 +512,10 @@ def update(
         latest = existing | updates
         for period in same:
             del updates[period]
-        if gaps := _untaken(spec, latest, {*fetched, *updates}):
-            result["gaps"][feed] = gaps
-            result["errors"][feed] = "；".join(filter(None, (result["errors"].get(feed), gaps)))
+        if left := untaken(spec, latest, {*fetched, *updates}):
+            result["gaps"][feed] = "；".join(left)
+            told = (result["errors"].get(feed), result["gaps"][feed])
+            result["errors"][feed] = "；".join(filter(None, told))
         if updates:
             # Stamp after the fetch; no observation can be used at the start of the request.
             when = clock() if clock else now
@@ -543,7 +537,10 @@ def update(
             # Preserve retired fields on older rows. Every newly fetched row has already
             # been checked against the current schema in _changed.
             previous_fields = {
-                key for row in known.get(feed, {}).values() for key in row["values"]
+                key
+                for row in known.get(feed, {}).values()
+                for keys in (row["values"], *(row.get(k, ()) for k in GAPS))
+                for key in keys
             }
             fields = dict.fromkeys(sorted(previous_fields)) | spec["fields"]
             write_vintage(root, feed, dict(spec, fields=fields), existing, when)

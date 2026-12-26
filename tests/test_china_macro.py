@@ -21,7 +21,7 @@ from finqc.ai.briefs import long_term
 from finqc.ai.briefs.long_term import china_tables
 from finqc.features import china_macro as panel
 from finqc.features import pit
-from finqc.ingest.china import FEEDS, safe, storage, web
+from finqc.ingest.china import FEEDS, comparison, safe, storage, web
 from finqc.models.cohort_factors import VINTAGE
 from finqc.research import china_baselines as forecasts
 from finqc.research import china_macro as cli
@@ -307,6 +307,14 @@ def test_a_period_marked_unread_later_is_not_a_revision(tmp_path):
     assert after["2026-11"]["unread"] == ["interest"] and "unread" not in after["2026-10"]
     report = run(tmp_path, "analysis", "--preview", now=later)["report"]["markdown"]
     assert "旧值未变：财政与税收 1 期。" in report and "修订：" not in report
+    # Its field retired since: the note is told by the id, and the group is still updated.
+    assert storage.untaken(SPEC, after) == [f"interest 2026-11：{comparison.UNREAD_ITEM}"]
+    known = pit.china_releases([FEED], later, root=tmp_path)
+    spec, state = dict(SPEC, fetch=Mock(return_value=[release("2026-10", 2)])), {}
+    last = later + timedelta(hours=1)
+    result = storage.update(tmp_path, {FEED: spec}, known, state, last, Mock(requests=0), force=True)
+    assert result["revised"] == 1
+    assert pit.china_releases([FEED], last, root=tmp_path)[FEED]["2026-11"]["unread"] == ["interest"]
 
 
 def test_retry_says_that_it_does_not_resume_a_forced_check(tmp_path):

@@ -9,7 +9,7 @@
 - ``feeds``：``{feed: spec}``，``spec["fields"]`` 为 ``{key: (名称, 单位, 模块)}``。
 - ``data``：``{feed: {period: row}}``，``row`` 含 ``id``、``url``、``published`` 与
   ``values``（``{key: number}``）。缺失的值不出现或为 ``None``，一律不填零。
-- ``coverage``：``{feed: {latest, missing, missing_fields, error, ...}}``，日频另有
+- ``coverage``：``{feed: {latest, missing, missing_fields, untaken, error, ...}}``，日频另有
   ``unquoted_weekdays``。
 
 章节文字、计算或依赖版本变化时升 ``VERSION``；调用方用 :func:`section_version`
@@ -140,7 +140,6 @@ DIFFERENCES = {
     "corp_bond_net_ytd": "corp_bond_net_yoy_diff",
     "equity_ytd": "equity_yoy_diff",
 }
-_LEVEL = {change: level for level, change in (PUBLISHED | DIFFERENCES).items()}
 # Read for the change column of their level alone, without a row of their own.
 _CHANGE_ONLY = frozenset(DIFFERENCES.values()) | {k + "_yoy" for k in mof.SPENDING_ITEMS}
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -1073,14 +1072,12 @@ def _warnings(coverage: dict, fields: dict):
         if c.get("latest") and c.get("missing_fields"):
             names = (fields[f][0] if f in fields else f for f in c["missing_fields"])
             yield f"{title}最新一期未列出 " + "、".join(names) + "。"
-        refused = [*c.get("unread", ()), *c.get("mismatch", ())]
-        reasons: dict[str, list[str]] = {}
-        for f in refused:
-            if _LEVEL.get(f) not in refused:  # else named with its amount
-                why = gap(c, f, DIFFERENCES.get(f, PUBLISHED.get(f)))
-                reasons.setdefault(why, []).append(fields[f][0] if f in fields else f)
-        for why, names in reasons.items():
-            yield f"{title}最新一期{why}：" + "、".join(names) + "。留空，不用两期原值代替。"
+        if c.get("untaken"):
+            yield (
+                f"{title}有原文印出但没有采用的读数，留空，不用两期原值代替。"
+                + "；".join(c["untaken"])
+                + "。"
+            )
 
 
 def _baseline_block(data: dict, fields: dict, scores) -> list[str]:

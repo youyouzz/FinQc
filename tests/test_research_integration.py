@@ -13,7 +13,7 @@ import pytest
 from finqc.ai.briefs import long_term
 from finqc.features import macro_position as mp
 from finqc.features import pit
-from finqc.ingest.china import FEEDS, storage
+from finqc.ingest.china import FEEDS, comparison, storage
 from finqc.research import (
     archive,
     china_macro,
@@ -565,3 +565,59 @@ def test_a_correction_is_told_whatever_the_history_lacks(clock, editions, lost, 
         assert set(news) == {f"cn:mof_fiscal.{k}" for k in edition[max(edition)]}
         old = packet | {"event": event["id"]}
     assert not evidence.context(ROOT, now + timedelta(seconds=1), old["research"])["events"]
+
+
+def test_figures_left_out_are_told_wherever_the_exit_code_is_not_seen(clock, capsys):
+    """Group, period, item and reason in `status`, in the report and in every weekly brief."""
+    folder = archive.private_dir("research")
+    (folder / "universe.private.json").write_text('{"as_of":"2020-01-01"}')
+    first = clock.stamp.date().replace(day=1)
+    periods = [(first - timedelta(days=n)).strftime("%Y-%m") for n in (1, 40, 70)]
+
+    def store(feed, notes, field):
+        rows = {
+            p: {
+                "id": i, "period": p, "feed": feed, "published": clock.stamp.date().isoformat(),
+                "seen": clock.stamp.isoformat(), "url": "https://www.mof.gov.cn/x",
+                "values": {field: 100.0},
+            } | notes.get(p, {})
+            for i, p in enumerate(periods, 1)
+        }
+        return storage.write_vintage(ROOT, feed, FEEDS[feed], rows, clock.stamp)
+
+    latest, middle, oldest = periods
+    unread = {"unread": ["education", "education_yoy"]}
+    refused = {"mismatch": {"health": 10.0, "health_yoy": 1.5}}
+    store("mof_fiscal", {middle: unread, oldest: unread | refused}, "fiscal_revenue")
+    store("pbc_money", {latest: {"unread": ["tsf_flow_ytd"]}}, "m2")
+    names = {k: v[0] for k, v in (FEEDS["mof_fiscal"]["fields"] | FEEDS["pbc_money"]["fields"]).items()}
+    told = {
+        "mof_fiscal": [
+            f"{names['education']} {oldest}、{middle}：{comparison.UNREAD}",
+            f"{names['health']} {oldest}：{comparison.MISMATCH}（公布 +1.5%，本期 10亿元，库内现无上年同期值）",
+        ],
+        "pbc_money": [f"{names['tsf_flow_ytd']} {latest}：{comparison.UNREAD_ITEM}"],
+    }
+
+    args = ["status", "--data-dir", str(ROOT)]
+    status = china_macro.execute(china_macro.parse(args), clock.stamp)
+    assert status["untaken"] == told and not status["errors"]
+    report = Path(china(clock.stamp)["path"]).read_text()
+    gaps = report.split("## 覆盖与缺口")[1].split("\n## ")[0]
+    assert all(line in gaps for lines in told.values() for line in lines)
+
+    # The first brief of the month has the monthly panel, the one after has not.
+    for monthly in (True, False):
+        clock.stamp += timedelta(seconds=1)
+        brief = long_term.run(False, None)
+        snap = pit.local_record(brief.with_name("snapshot.private.json"), clock.stamp)
+        assert snap["monthly"] == monthly and snap["fetch_failed"] == []
+        part = brief.read_text().split("## 中国官方公报核对")[1].split("\n## ")[0]
+        assert f"- 财政与税收：{told['mof_fiscal'][0]}。" in part
+        assert f"- 财政与税收：{told['mof_fiscal'][1]}。" in part
+        assert f"- 货币与信用：{told['pbc_money'][0]}。" in part
+
+    # A store that cannot be read is told as such, and does not cost the brief.
+    clock.stamp += timedelta(seconds=1)
+    store("safe_gold", {}, "gold_ounces").write_bytes(b"not a table")
+    assert "- 黄金储备：库内版本读不出" in long_term.run(False, None).read_text()

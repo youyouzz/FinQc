@@ -443,6 +443,16 @@ def china_tables(panel: dict, *, checks_only: bool = False) -> list[str]:
     return lines
 
 
+def untaken_lines(untaken: dict[str, list[str]]) -> list[str]:
+    """Printed figures of the bulletins that were left out. They are no failure of the run."""
+    return [
+        "",
+        "下列读数原文里有，但没有采用，库内留缺，要用时打开原文核对。",
+        "",
+        *(f"- {title}：{line}。" for title, lines in untaken.items() for line in lines),
+    ]
+
+
 def render(s: dict, old: dict, when: datetime) -> str:
     lines = [
         f"# 长期研究 · {when:%Y-%m-%d}",
@@ -537,6 +547,10 @@ def render(s: dict, old: dict, when: datetime) -> str:
         )
     if s.get("china_macro"):
         lines += ["", *china_tables(s["china_macro"], checks_only=bool(s.get("macro_watch")))]
+    elif s.get("china_untaken"):
+        lines += ["", "## 中国官方公报核对"]
+    if untaken := s.get("china_untaken"):
+        lines += untaken_lines(untaken)
     if s["quarterly"]:
         lines += ["", *companies(s)]
     forecast = s["forecast"]
@@ -673,6 +687,8 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
         "manual": universe.get("manual", []),
         "cautions": universe.get("cautions", ""),
     }
+    if untaken := china_macro.untaken(pit.DATA, when):
+        s["china_untaken"] = untaken
     if monthly:
         s["versions"].append(official.VERSION)
         s["china_macro"] = official.monthly(when, pit.DATA)

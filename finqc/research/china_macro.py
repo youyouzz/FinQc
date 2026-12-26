@@ -171,6 +171,22 @@ def refresh_due(root: Path) -> list[str]:
     return [f"cn_official/{feed}" for feed in _failed(result)]
 
 
+def untaken(root: Path, when: datetime) -> dict[str, list[str]]:
+    """What `status` and the report say of figures left out, by title, for the weekly brief.
+
+    A store that cannot be read may not stop the brief, and is no proof of there being none."""
+    found = {}
+    for feed, spec in FEEDS.items():
+        try:
+            rows = pit.china_releases([feed], when, root=root).get(feed, {})
+            lines = storage.untaken(spec, rows)
+        except OSError:
+            lines = ["库内版本读不出，不知道有没有未采用的读数"]
+        if lines:
+            found[report.TITLES[feed]] = lines
+    return found
+
+
 def _failed(result: dict) -> list[str]:
     """Feeds that could not be brought up to date, not those with a figure left out."""
     gaps = result.get("gaps", {})
@@ -502,12 +518,14 @@ def execute(args, now, *, clock=None):
                 c.pop("unconfirmed_dates", None)
         if args.action in ("analysis", "run"):
             result["cross_checks"] = official.compare(data, now, root)
+        untold = {k: c["untaken"] for k, c in coverage.items() if c["untaken"]}
         # What this run says about a failure comes before the record it left or found.
         errors |= result.get("errors", {})
         series = report.flatten(data)
         result.update(
             coverage=coverage,
             missing=missing,
+            untaken=untold,
             errors=errors,
             observations=sum(c["observations"] for c in coverage.values()),
             indicators=len(series),

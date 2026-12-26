@@ -422,12 +422,9 @@ def test_an_unread_item_is_kept_and_named_until_it_is_read(tmp_path) -> None:
     fields = FEEDS["mof_fiscal"]["fields"]
     assert pit.china_fields(NOW, root=tmp_path)["mof_fiscal"] == fields.keys()
     result = cli.execute(cli.parse(["status", "--module", "fiscal", "--data-dir", str(tmp_path)]), NOW)
-    cover = result["coverage"]["mof_fiscal"]
-    assert cover["unread"] == row["unread"] and "education" not in cover["missing_fields"]
-    # The error was of that run. What stays is the note on the row.
-    assert not result["errors"]
-    warning = "\n".join(cr._warnings(result["coverage"], fields))
-    assert f"{UNREAD}：教育支出（累计）。" in warning
+    # The error was of that run. What stays is the note on the row, and `status` tells it.
+    assert not result["errors"] and list(result["untaken"].values()) == [[first["errors"]["mof_fiscal"]]]
+    assert not {"education", "education_yoy"} & {*result["coverage"]["mof_fiscal"]["missing_fields"]}
 
     # The same page again is no new edition. One the parser can read is, and is not stale.
     later = NOW.replace(hour=13)
@@ -559,17 +556,15 @@ def test_a_figure_at_odds_with_the_store_is_a_gap_with_its_reason(tmp_path) -> N
     assert result["errors"] == {feed: told}
     # The figures refused are kept for the check by hand, and listed from the store.
     assert rows["2026-11"]["mismatch"] == {"education": 10, "education_yoy": 1.5}
-    assert storage.refused(FEEDS[feed], rows) == [told]
     assert rows["2025-11"]["printed"] == {"education": 1, "education_yoy": 1}
     assert "printed" not in rows["2026-11"]
     assert not {"education", "education_yoy"} & rows["2026-11"]["values"].keys()
     assert rows["2026-11"]["values"]["fiscal_spending"] == 150
     assert _cells(feed, "education", rows["2026-11"], rows["2025-11"]) == ("—", comparison.MISMATCH)
     status = cli.parse(["status", "--module", "fiscal", "--data-dir", str(tmp_path)])
-    cover = cli.execute(status, NOW)["coverage"]
-    warning = "\n".join(cr._warnings(cover, FEEDS[feed]["fields"]))
-    assert f"{comparison.MISMATCH}：教育支出（累计）。" in warning
-    assert "education" not in cover[feed]["missing_fields"]
+    shown = cli.execute(status, NOW)
+    assert shown["untaken"] == {feed: [told]}
+    assert "education" not in shown["coverage"][feed]["missing_fields"]
 
     # The same page again: told again, stored once.
     later = NOW.replace(hour=13)
