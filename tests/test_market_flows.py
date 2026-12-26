@@ -295,6 +295,37 @@ def test_channels_sum_flows_and_scale_positions_by_open_interest(tmp_path):
     assert "（手）|2026-12-21|黄金 -20；" in text and "+25.0（前期 +24.0）" in text
 
 
+def test_a_calendar_that_ran_out_is_named(tmp_path, monkeypatch):
+    days = pd.bdate_range(end="2026-12-23", periods=25)
+    ends = {"cn": "2026-12-22", "us": "2026-12-23"}
+    monkeypatch.setattr(
+        pit, "sessions", lambda market, *, root: days[days <= ends[market]]
+    )
+    closes = pd.Series(100.0, index=days.rename("date"))
+    store(tmp_path, "csindex", "H00300", closes.to_frame("close"))
+    store(tmp_path, "etf", "510300.SH", history())
+    store(tmp_path, "etf", "SPY.US", history())
+    packet = report.build(NOW, tmp_path, prices={})
+    json.dumps(packet, allow_nan=False)
+    assert packet["calendars"] == ends
+    row = packet["groups"]["csi300"]
+    # The index did close that day. Only the local calendar cannot place it.
+    assert row["quote"]["status"] == "calendar" and "week" not in row["quote"]
+    assert row["sources"]["510300.SH"]["status"] == "calendar"
+    text = report.render(packet, compact=True)
+    note = "A 股交易日历只到 2026-12-22，此后的报价和份额无法核对窗口，需更新日历。"
+    assert note in text and "缺交易日历" in text
+    assert report.calendar_notes(packet) == [note]  # the US one covers its last session
+    # The US calendar ending before a holiday matters only once a product waits for it.
+    ends["us"] = "2026-12-22"
+    _, us = report.calendar_notes(report.build(NOW, tmp_path, prices={}))
+    assert us.startswith("美股交易日历只到 2026-12-22") and "随美股行情一起更新" in us
+    monkeypatch.setattr(pit, "sessions", Mock(side_effect=FileNotFoundError))
+    missing, _ = report.calendar_notes(report.build(NOW, tmp_path, prices={}))
+    assert missing.startswith("A 股交易日历缺失")
+    assert not report.calendar_notes({"as_of": NOW.isoformat(), "groups": {}})  # older
+
+
 def test_shanghai_holiday_counts_closed_sessions():
     sessions = pd.DatetimeIndex(["2025-09-30", "2025-10-09"])
     assert not flows._stale(date(2025, 9, 30), date(2025, 10, 8), sessions)

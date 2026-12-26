@@ -14,7 +14,8 @@ import pandas as pd
 from finqc.features import instruments, monitor, pit
 from finqc.features import macro_inputs as mi
 
-VERSION = "market_flows@2"
+#: @3: a quote past the end of the trading calendar says so, instead of an incomplete window.
+VERSION = "market_flows@3"
 WINDOWS = (5, 20)
 YEAR = 252  # sessions
 CURRENCY = {"cn": "CNY", "us": "USD", "hk": "HKD"}
@@ -172,6 +173,8 @@ def _quote(
             ):
                 quote.pop(key, None)
                 quote.pop(key + "_start", None)
+        if day > calendar[-1].date():
+            return dict(quote, status="calendar")
     return dict(quote, status="ok" if "twenty" in quote else "gap")
 
 
@@ -354,6 +357,10 @@ def panel(
         "version": VERSION,
         "instruments_version": instruments.version(),
         "as_of": when.isoformat(),
+        "calendars": {
+            market: str(days[-1].date()) if len(days) else None
+            for market, days in calendars.items()
+        },
         "groups": rows,
         "comparisons": comparisons(rows),
         "ici": _ici(when, root),
