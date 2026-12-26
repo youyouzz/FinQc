@@ -14,7 +14,7 @@ from urllib.error import URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-USER_AGENT = "Mozilla/5.0 (compatible; FinQc/1.0)"
+USER_AGENT = "Mozilla/5.0 (compatible)"
 TIMEOUT = 15
 MAX_BYTES = 16_000_000
 

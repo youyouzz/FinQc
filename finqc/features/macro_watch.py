@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -15,10 +15,11 @@ from finqc.features import pit
 from finqc.features.basic_stats import percent_change
 from finqc.ingest.china import FEEDS, storage
 
-VERSION = "macro-watch@3"
+VERSION = "macro-watch@4"
 FX, MONEY, RATES = "topic:cn_forex", "topic:cn_money", "topic:global_rates"
 FISCAL, TAX, DEBT = "topic:cn_fiscal", "topic:cn_tax", "topic:cn_debt"
 US_FISCAL = "topic:us_fiscal"
+PRICES, JOBS = "topic:global_prices", "topic:global_employment"
 TOPICS = {
     FX: "汇率与外汇收支",
     MONEY: "货币与信用",
@@ -27,6 +28,8 @@ TOPICS = {
     TAX: "税收结构",
     DEBT: "地方政府债务",
     US_FISCAL: "美国财政",
+    PRICES: "海外通胀",
+    JOBS: "海外就业",
     "topic:cn_prices": "价格",
     "topic:cn_economy": "生产、需求与投资",
     "topic:cn_employment": "就业",
@@ -142,6 +145,7 @@ class Market:
     first: mi.Raw
     second: mi.Raw | None = None
     op: str = "level"
+    group: str | None = None
 
     @property
     def inputs(self) -> tuple[mi.Raw, ...]:
@@ -149,6 +153,8 @@ class Market:
 
     @property
     def topic(self) -> str:
+        if self.group:
+            return self.group
         if self.first in (mi.US_DEBT_GDP, mi.US_NET_LENDING, mi.US_INTEREST):
             return US_FISCAL
         if self.first == mi.US_M2:
@@ -161,7 +167,7 @@ class Market:
 
 
 # Quotes are in yuan per listed currency unit. Crosses use the same H.10 observation day.
-MARKETS = {
+_REGULAR = {
     "broad_usd": Market("广义美元指数", mi.USD_BROAD),
     "eur_cny": Market("每欧元人民币交叉价", mi.EURUSD, mi.USDCNY, "multiply"),
     "gbp_cny": Market("每英镑人民币交叉价", mi.GBPUSD, mi.USDCNY, "multiply"),
@@ -189,7 +195,37 @@ MARKETS = {
     "jp": Market("日本无担保隔夜拆借利率", mi.JP_CALL),
     "uk": Market("英国银行利率", mi.UK_BANK_RATE),
 }
-INPUTS = tuple(dict.fromkeys(raw for spec in MARKETS.values() for raw in spec.inputs))
+
+# Additional context only. Local series retain their existing refresh schedules.
+_CASH = {
+    "hk_cpi": Market("香港综合 CPI 同比", mi.HK_CPI, group=PRICES),
+    "hk_composite": Market("港元银行综合利率", mi.HK_COMPOSITE),
+    "hk_deposit_1m": Market("港元小额定存 1 个月月均报价", mi.HK_DEPOSIT_1M),
+    "hk_deposit_3m": Market("港元小额定存 3 个月月均报价", mi.HK_DEPOSIT_3M),
+    "hk_bill_364d": Market("港元外汇基金票据 364 日", mi.HK_BILL_364D, op="quote"),
+    "us_bill_52w": Market("美国国库券 52 周拍卖投资利率", mi.US_BILL_52W, op="quote"),
+}
+_LOCAL = {
+    "us_cpi": Market("美国 CPI 同比（季调指数）", mi.US_CPI, op="yoy", group=PRICES),
+    "us_core_cpi": Market("美国核心 CPI 同比（季调指数）", mi.US_CORE_CPI, op="yoy", group=PRICES),
+    "ea_hicp": Market("欧元区 HICP 同比", mi.EA_HICP, group=PRICES),
+    "jp_cpi": Market("日本 CPI 同比", mi.JP_CPI, group=PRICES),
+    "uk_cpi": Market("英国 CPI 同比", mi.UK_CPI, group=PRICES),
+    "us_unemp": Market("美国失业率", mi.US_UNEMP, group=JOBS),
+    # The monthly monitor also shows payroll growth y/y. Keep that distinct from headcount.
+    "us_payrolls": Market("美国非农就业人数（季调）", mi.US_PAYROLLS, op="headcount", group=JOBS),
+    "ea_unemp": Market("欧元区失业率", mi.EA_UNEMP, group=JOBS),
+    "jp_unemp": Market("日本失业率", mi.JP_UNEMP, group=JOBS),
+    "uk_unemp": Market("英国失业率（三个月中心月）", mi.UK_UNEMP, group=JOBS),
+    "de_10y": Market("德国国债 10 年", mi.DE_BUND10),
+    "jp_10y": Market("日本国债 10 年", mi.JP_JGB10),
+    "uk_10y": Market("英国国债 10 年即期", mi.UK_GILT10),
+}
+MARKETS = _REGULAR | _CASH | _LOCAL
+READ_ONLY = _CASH.keys() | _LOCAL.keys()
+INPUTS = tuple(dict.fromkeys(
+    raw for spec in (_REGULAR | _CASH).values() for raw in spec.inputs
+))
 
 
 def _daily(series: pd.Series, fx: bool) -> dict:
@@ -241,6 +277,8 @@ def _markets(when: datetime, root: Path, rows: dict) -> None:
             "status": "missing",
         }
         rows[key] = row
+        if spec.op in ("level", "headcount") and spec.first.release.period in ("M", "Q"):
+            row["unit"] = spec.first.unit
         legs = []
         for raw in spec.inputs:
             data = frame(raw.source, raw.series, raw.release)
@@ -277,16 +315,13 @@ def _markets(when: datetime, root: Path, rows: dict) -> None:
         )
         row["available_at"] = max(
             datetime.fromisoformat(row["seen"]),
-            published.to_pydatetime().replace(tzinfo=UTC),
+            published.to_pydatetime().replace(tzinfo=storage.LOCAL),
         ).isoformat()
         value = float(series.iloc[-1])
-        if spec.first.release.period == "Q":
-            row.update(period=f"{last.year}-Q{last.quarter}", unit=spec.first.unit)
-            anchor = last - pd.DateOffset(months=3)
-            if anchor in series:
-                row["change"] = value - float(series[anchor])
-                unit = "百分点" if row["unit"] == "%" else row["unit"]
-                row["comparison"] = f"较上季（{unit}）"
+        rule = spec.first.release
+        if spec.op == "quote":
+            # Auction and bulletin quotes are irregular. Retain the observation day.
+            row.update(period=str(last.date()), comparison="仅列报价")
         elif spec.op == "yoy":
             # A missing prior year must leave the latest month blank.
             row["period"] = str(last.date())[:7]
@@ -298,11 +333,20 @@ def _markets(when: datetime, root: Path, rows: dict) -> None:
             if prior is not None:
                 row["change"] = value - prior
                 row["comparison"] = "较上月（百分点）"
+        elif rule.period in ("M", "Q"):
+            quarterly = rule.period == "Q"
+            row["period"] = f"{last.year}-Q{last.quarter}" if quarterly else str(last.date())[:7]
+            anchor = last - pd.DateOffset(months=3 if quarterly else 1)
+            if anchor in series:
+                row["change"] = value - float(series[anchor])
+                unit = "百分点" if row["unit"] == "%" else row["unit"]
+                row["comparison"] = f"较上{'季' if quarterly else '月'}（{unit}）"
         else:
             row["period"] = str(last.date())
             row["windows"] = _daily(series, spec.topic == FX)
-        rule = spec.first.release
-        stale = pit.stale_on(last.date(), when.date(), mi.max_age(rule), rule.period)
+        # Four weeks between 52-week auctions, unlike daily Treasury quotes.
+        limit = 45 if spec.first == mi.US_BILL_52W else mi.max_age(rule)
+        stale = pit.stale_on(last.date(), when.date(), limit, rule.period)
         row.update(value=value, status="stale" if stale else "ok")
 
 
