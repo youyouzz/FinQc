@@ -156,12 +156,14 @@ def _fiscal(text: str, period: date) -> dict[str, float]:
             values[key] = float(match[1])
     for key in _SPENDING_YOY:
         match = re.search(
-            _FISCAL[key] + _AMOUNT + r"，同比(?:(增长|下降)([\d.]+)%|持平|零增长)", text
+            _FISCAL[key]
+            + _AMOUNT
+            + r"，(?:同比|比上年(?:同期)?)(?:(增长|下降)(\d+(?:\.\d+)?)(%|倍)|持平|零增长)",
+            text,
         )
         if match:
-            values[key + "_yoy"] = float(match[3] or 0) * (
-                -1 if match[2] == "下降" else 1
-            )
+            rate = float(match[3] or 0) * (100 if match[4] == "倍" else 1)
+            values[key + "_yoy"] = -rate if match[2] == "下降" else rate
     if not {"fiscal_revenue", "fiscal_spending", "tax_revenue"} <= values.keys():
         raise ValueError("财政收支主要金额或单位缺失")
     return values

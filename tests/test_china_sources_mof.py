@@ -166,6 +166,22 @@ def test_spending_functions_are_general_budget_ytd_and_growth_is_published() -> 
     assert "transport" not in mof._fiscal(text.replace("交通运输支出8亿元。", ""), day)
 
 
+def test_annual_spending_growth_uses_full_year_wording() -> None:
+    text = (
+        "2025年，全国一般公共预算收入90亿元，税收收入80亿元。"
+        "全国一般公共预算支出105亿元，比上年增长1%。"
+        "全国政府性基金预算支出40亿元，比上年下降5.3%。"
+        "地方政府性基金预算支出20亿元，比上年同期增长11.3%。"
+    )
+    day = date(2025, 12, 31)
+    values = mof._fiscal(text, day)
+    assert values["fiscal_spending_yoy"] == 1
+    assert values["fund_spending_yoy"] == -5.3
+    assert values["local_fund_spending_yoy"] == 11.3
+    multiple = mof._fiscal(text.replace("增长11.3%", "增长1.3倍"), day)
+    assert multiple["local_fund_spending_yoy"] == 130
+
+
 @pytest.mark.parametrize(("m", "label"), [(1, "新增债券"), (10, "新增地方政府债券")])
 def test_debt_monthly_issuance_and_stock_are_distinct_from_ytd_service(
     m, label
