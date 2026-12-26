@@ -43,6 +43,8 @@ TITLES = {
     "nbs_year": "人口",
     "nbs_quarter": "经济与居民收入",
     "nbs_month": "物价、需求、就业与住房",
+    "nbs_property": "房企到位资金与二手房网签",
+    "nbs_home_prices": "70 城住宅价格",
     "pbc_money": "货币与信用",
     "mof_debt": "地方政府债务",
     "mof_fiscal": "财政与税收",
@@ -170,6 +172,81 @@ def rate_table(rows: dict):
     )
 
 
+def property_funds(rows: dict):
+    """到位资金分项和二手房网签。同比只用公布值，不重算。"""
+    p = max(rows)
+    v = rows[p]["values"]
+    earlier = max((q for q in rows if q[:4] == p[:4] and q < p), default=None)
+    others = [(q, rows.get(q, {}).get("values", {})) for q in (earlier, forward(p, -1))]
+    yield (
+        "均为年初至当月累计，同比是统计局公布的可比口径，不用两期原值相减。"
+        "分项没有列全，相加小于合计。"
+    )
+    yield (
+        f"\n|到位资金|{p}（亿元）|公布同比|"
+        + "|".join(f"{q} 公布同比" if q else "上期公布同比" for q, _ in others)
+        + "|\n|---|---:|---:|---:|---:|"
+    )
+    for key, name in (
+        ("property_funds", "合计"),
+        ("property_loans", "国内贷款"),
+        ("property_self_raised", "自筹资金"),
+        ("property_deposits", "定金及预收款"),
+        ("property_mortgages", "个人按揭贷款"),
+        ("property_foreign", "利用外资"),
+    ):
+        if not _number(v.get(key)):
+            continue
+        rates = [x.get(key + "_yoy") for x in (v, *(old for _, old in others))]
+        cells = [f"{x:+.1f}%" if _number(x) else "—" for x in rates]
+        yield f"|{name}|{v[key]:,.0f}|" + "|".join(cells) + "|"
+    resale = [q for q in sorted(rows) if _number(rows[q]["values"].get("resale_area"))]
+    if resale:
+        yield (
+            f"\n**城镇二手房网签面积**（住房城乡建设部数据，不限住宅）2026 年 9 月 15 日首次公布，"
+            f"首期是 1—8 月累计，现有 {len(resale)} 期，这里不算历史分位。原稿没有说明同比是否按可比口径。"
+        )
+        yield "\n|年初累计至|万平方米|公布同比|\n|---|---:|---:|"
+        for q in resale[-6:]:
+            old = rows[q]["values"]
+            rate = old.get("resale_area_yoy")
+            shown = f"{rate:+.1f}%" if _number(rate) else "—"
+            yield f"|{q}|{old['resale_area']:,.0f}|{shown}|"
+
+
+def home_prices(rows: dict):
+    """70 城涨平跌城数和变动幅度的中位数，最近六期。"""
+    yield (
+        "城数依次为上涨、持平、下跌。中位数由公布的逐城指数算出，不是全国均价的变动，"
+        "也不是统计局另行公布的各线城市平均。指数只有一位小数，持平也包含当月无成交的城市。"
+    )
+    groups = [
+        (f"{home}_{span}", name + label)
+        for home, name in (("new_home", "新房"), ("resale_home", "二手"))
+        for span, label in (("mom", "环比"), ("yoy", "同比"))
+    ]
+    yield (
+        "\n|统计期|"
+        + "|".join(f"{name}城数|中位数" for _, name in groups)
+        + "|\n|---|"
+        + "---:|" * (2 * len(groups))
+    )
+    for q in sorted(rows)[-6:]:
+        v = rows[q]["values"]
+        cells = []
+        for key, _ in groups:
+            counts = [v.get(f"{key}_{side}") for side in ("up", "flat", "down")]
+            middle = v.get(f"{key}_median")
+            cells.append(
+                " / ".join(f"{x:.0f}" for x in counts)
+                if all(_number(x) for x in counts)
+                else "—"
+            )
+            cells.append(f"{middle:+.2f}%" if _number(middle) else "—")
+        yield f"|{q}|" + "|".join(cells) + "|"
+    yield "\n2026 年 1 月起改用 2025 年基期和新权数，更早的期次没有接入。"
+
+
 def insights(feed: str, rows: dict):
     p = max(rows)
     v = rows[p]["values"]
@@ -179,6 +256,10 @@ def insights(feed: str, rows: dict):
 
     if feed == "safe_fx" and has("usd_cny", "hkd_cny"):
         yield from rate_table(rows)
+    if feed == "nbs_property":
+        yield from property_funds(rows)
+    if feed == "nbs_home_prices":
+        yield from home_prices(rows)
     if has("settled", "sold"):
         diff = v["settled"] - v["sold"]
         yield (
@@ -573,8 +654,10 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
                 )
         return source + "\n\n" + body
     lines = [f"观察期 **{p}**　[原始发布]({row['url']}) · {row['published']}"]
+    if "version" in spec:
+        lines[0] += f" · 口径 `{spec['version']}`"
     notes = list(insights(feed, rows))
-    if feed == "safe_fx":
+    if feed in ("safe_fx", "nbs_property", "nbs_home_prices"):  # own tables
         return lines[0] + "\n\n" + "\n".join(notes)
     lines += notes
     table = ["|指标|本期|上年同期|变动|", "|---|---:|---:|---:|"]
@@ -635,6 +718,24 @@ def synthesis(data: dict):
                 else "两者传导还要看供地节奏与回款时滞"
             )
             yield f"{p} 商品房销售额累计同比 {sales:+.1f}%，土地出让收入累计同比 {land:+.1f}%。{result}。"
+    p = comparable("nbs_month", "nbs_property")
+    if p:
+        v = data["nbs_month"][p]["values"] | data["nbs_property"][p]["values"]
+        pairs = [
+            f"{name} {v[key]:,.0f} 亿元，同比 {v[key + '_yoy']:+.1f}%"
+            for key, name in (
+                ("home_sales", "新建商品房销售额"),
+                ("property_deposits", "房企到位的定金及预收款"),
+                ("property_mortgages", "个人按揭贷款"),
+            )
+            if _number(v.get(key)) and _number(v.get(key + "_yoy"))
+        ]
+        if len(pairs) == 3:
+            yield (
+                f"{p} 年初累计，"
+                + "；".join(pairs)
+                + "。同比均为公布值。销售额是合同总价款，后两项是房企实际到位的资金。"
+            )
     p = comparable("customs_trade", "safe_flows")
     if p:
         trade, flows = (
@@ -731,7 +832,7 @@ def section_version(feed: str, spec: dict, day: str) -> str:
     分龄参数核对日前后输出不同，因此键里包含 ``day >= VINTAGE``。
     """
     parts = [VERSION, china_macro.VERSION, china_macro.FX_VERSION, repr(spec["fields"])]
-    if feed in _INDUSTRY_TITLES:
+    if "version" in spec:
         parts.append(spec["version"])
     if feed == "nbs_profit":
         parts.extend((PROFIT_GROUP_VERSION, repr(PROFIT_GROUPS)))

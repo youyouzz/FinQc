@@ -497,8 +497,10 @@ def test_long_term_refresh_fills_all_china_feeds_but_shows_monthly_panel(
     # The report keeps the 8 monthly groups and 33 indicators; refresh covers every feed.
     assert len(panel.MONTHLY) == 8
     assert sum(map(len, panel.MONTHLY.values())) == 33
-    assert set(FEEDS) == set(panel.MONTHLY) | {
-        "safe_fx", "nbs_year", "nbs_output", "nbs_profit", "nbs_capacity", "nbs_pmi"
+    assert set(FEEDS) - set(panel.MONTHLY) == {
+        "safe_fx", "nbs_year",
+        "nbs_property", "nbs_home_prices",
+        "nbs_output", "nbs_profit", "nbs_capacity", "nbs_pmi",
     }
 
     # The month's first packet is offline: no request, but the panel is shown.
