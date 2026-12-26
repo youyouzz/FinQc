@@ -405,14 +405,23 @@ def render(packet: dict, *, compact: bool = False) -> str:
     for key, reason in packet["changes"].items():
         lines.append(f"- {rows[key]['name']} · {reason}。")
     quotes: dict[str, list[str]] = defaultdict(list)
+    missing_hk = []
     for key, row in rows.items():
-        # Neither prices nor shares of the Hong Kong funds are stored yet.
-        if funds[key] or (row["currency"] == "HKD" and "day" not in row["quote"]):
+        if funds[key]:
             continue
+        name = row["name"]
+        if row["currency"] == "HKD":
+            symbol = row["quote"].get("source") or row["expected"][0]
+            name += f"（{symbol}）"
+            if "day" not in row["quote"]:
+                missing_hk.append(name)
+                continue
         shown = " / ".join(_returns(row["quote"], price_day))
-        quotes[row["tag"]].append(f"{row['name']} {shown}")
+        quotes[row["tag"]].append(f"{name} {shown}")
     lines += ["", "只有行情的组别，依次为 5 日回报、20 日回报、距高点。", ""]
     lines += [f"- {tag}：{'；'.join(items)}。" for tag, items in quotes.items()]
+    if missing_hk:
+        lines.append(f"- 港股基金{'、'.join(missing_hk)}尚未取得行情。")
     gaps = []
     for pair, gap in packet["comparisons"].items():
         if "twenty" in gap:

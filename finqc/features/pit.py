@@ -48,6 +48,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 Market = Literal["us", "cn"]
+CalendarMarket = Market | Literal["hk"]
 
 DATA = Path("data")
 LAGS: dict[str, int] = {"fred": 1, "csindex": 1, "eastmoney": 1}
@@ -59,7 +60,6 @@ MEMORY_LIMIT = (
 
 _US_CLEAN = ("market", "us", "clean", "daily.parquet")
 _FUNDAMENTAL_MARKETS = ("us", "hk")
-_US_CALENDAR = ("market", "us", "tushare", "us_tradecal")
 _CN_ROOT = ("market", "cn", "full-a")
 # Same merge rule as `finqc.ingest.tables.tushare_scan`: TradeMaster's `raw/` objects plus the
 # `updates/` files of `finqc.ingest.cn`, the latest fetch (`@<stamp>` in the name) winning.
@@ -134,10 +134,11 @@ def _dates(values: pd.Series | list[str]) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(pd.to_datetime(pd.Series(values), format="%Y%m%d"))
 
 
-def sessions(market: Market, *, root: Path = DATA) -> pd.DatetimeIndex:
-    """Open sessions of the market's exchange calendar (Tushare SSE / US calendar)."""
-    if market == "us":
-        glob = _parquet_glob(root.joinpath(*_US_CALENDAR))
+def sessions(market: CalendarMarket, *, root: Path = DATA) -> pd.DatetimeIndex:
+    """Open sessions of the market's Tushare exchange calendar."""
+    if market in ("us", "hk"):
+        folder = root / "market" / market / "tushare" / f"{market}_tradecal"
+        glob = _parquet_glob(folder)
         source, where = f"read_parquet('{glob}', union_by_name=true)", "is_open = 1"
     elif market == "cn":
         source = _cn_table(root, "trade_cal")
