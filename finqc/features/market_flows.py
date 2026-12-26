@@ -15,6 +15,8 @@ from finqc.features import instruments, monitor, pit
 from finqc.features import macro_inputs as mi
 
 #: @3: a quote past the end of the trading calendar says so, instead of an incomplete window.
+#: Hong Kong funds read their own quotes against the Hong Kong calendar, and a 252-session high
+#: needs all 252 sessions.
 VERSION = "market_flows@3"
 WINDOWS = (5, 20)
 YEAR = 252  # sessions
@@ -100,7 +102,7 @@ def _us_from_high(when: datetime, root: Path) -> dict[str, float | None]:
     return {str(s): _from_high(g.adjusted) for s, g in frame.groupby("symbol")}
 
 
-def _calendar(market: pit.Market, root: Path) -> pd.DatetimeIndex:
+def _calendar(market: pit.CalendarMarket, root: Path) -> pd.DatetimeIndex:
     try:
         return pit.sessions(market, root=root)
     except FileNotFoundError:
@@ -162,6 +164,10 @@ def _quote(
         return {"status": "missing"}
     if _stale(day, closed, calendar):
         return {k: quote[k] for k in ("day", "source", "vintage")} | {"status": "stale"}
+    if market == "hk" and (calendar is None or pd.Timestamp(day) not in calendar):
+        return {k: quote[k] for k in ("day", "source", "vintage")} | {
+            "status": "calendar"
+        }
     # A suspension or a missing row must not lengthen one leg of a comparison.
     # An empty calendar is one that should be there: it cannot vouch for any window.
     if calendar is not None:
@@ -288,6 +294,34 @@ def _ici(when: datetime, root: Path) -> dict:
     }
 
 
+def _hk_from_high(
+    when: datetime, root: Path, prices: dict, calendar: pd.DatetimeIndex
+) -> dict[str, float | None]:
+    """Require all 252 HK sessions, without extending the window across suspensions."""
+    symbols = sorted(
+        s
+        for s in instruments.fund_symbols()
+        if s.endswith(".HK") and prices.get(s, {}).get("day")
+    )
+    if not symbols or len(calendar) < YEAR:
+        return {}
+    try:
+        frame = pit.watch_prices("hk", symbols, when, root=root)
+    except FileNotFoundError:
+        return {}
+    result = {}
+    for symbol, history in frame.groupby("symbol"):
+        quote = prices[str(symbol)]
+        if quote.get("clean") != frame.attrs.get("clean"):
+            continue
+        day = pd.Timestamp(quote["day"])
+        dates = calendar[calendar <= day][-YEAR:]
+        closes = history.set_index("session").adjusted.reindex(dates)
+        if closes.notna().all():
+            result[str(symbol)] = _from_high(closes)
+    return result
+
+
 def panel(
     when: datetime,
     root: Path,
@@ -314,15 +348,22 @@ def panel(
             root,
             financials=False,
         )
-    highs = _us_from_high(when, root)
+    calendars = {
+        "us": _calendar("us", root),
+        "cn": _calendar("cn", root),
+        "hk": _calendar("hk", root),
+    }
+    highs = _us_from_high(when, root) | _hk_from_high(
+        when, root, prices, calendars["hk"]
+    )
     prices = {s: dict(q, from_high=highs.get(s)) for s, q in prices.items()}
-    calendars = {"us": _calendar("us", root), "cn": _calendar("cn", root)}
+    hk_errors = pit.hk_fund_errors(when, root=root)
     errors = set(failed)
     rows = {}
     for key, group in groups.items():
         market = instruments.security_market(group["symbols"][0])
         assert market is not None  # validated by the public registry
-        calendar = calendars.get(market)
+        calendar = calendars[market]
         row = rows[key] = {
             "name": group["name"],
             "tag": group["tag"],
@@ -330,8 +371,16 @@ def panel(
             "expected": list(group["symbols"]),
             "quote": _quote(group, prices, when, root, errors, calendar),
         }
-        if calendar is not None:
+        if market != "hk":  # HK has exchange prices only, no shares or NAV feed.
             row.update(_funds(group, when, root, errors, calendar))
+        elif reason := hk_errors.get(group["symbols"][0]):
+            # A failed update may have left an older clean quote in the weekly batch.
+            row["quote"] = {
+                "status": "missing",
+                "source": group["symbols"][0],
+                "refresh_failed": True,
+                "error": reason,
+            }
         quote = row["quote"]
         # Preserve each listed product's return without counting the same benchmark twice.
         if not group.get("tr") and len(group["symbols"]) > 1:

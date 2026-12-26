@@ -300,16 +300,6 @@ def fetch_histories(
     return failed
 
 
-def _pending_refetch(root: Path) -> set[str]:
-    """Refetches the previous update could not finish: its window rows may already be on a new
-    basis, so they must be retried even if the overlap now looks consistent."""
-    path = root / "updates.jsonl"
-    if not path.exists():
-        return set()
-    lines = path.read_text().splitlines()
-    return set(json.loads(lines[-1]).get("refetch_failed", [])) if lines else set()
-
-
 def update(
     root: Path,
     market: str,
@@ -348,15 +338,24 @@ def update(
     has_history = {
         k for k, v in status.items() if v["status"] == "ok" and v.get("rows")
     }
-    pending = _pending_refetch(root)
+    previous = tables.last_indexone_update(root)
+    # Failed stock refetches may already have window rows on a new basis.
+    pending = set(previous.get("refetch_failed", []))
+    fund_ids: set[str] = set()
+    optional: dict[str, Any] = {}
 
     with source_factory(root / UPDATE_CACHE) as source:
         listed = universe(source)
+        if market == "hk":
+            from finqc.ingest import hk
+
+            fund_ids = hk.fund_ids(listed, status)
+            pending -= fund_ids
         symbols = {r["id"]: r["symbol"] for r in listed} | {
             k: v.get("symbol") for k, v in status.items()
         }
-        new_ids = sorted({r["id"] for r in listed} - set(status))
-        known = sorted(set(status))
+        new_ids = sorted({r["id"] for r in listed} - set(status) - fund_ids)
+        known = sorted(set(status) - fund_ids)
         window_failed: list[str] = []
         parts: list[pa.Table] = []
         for i in range(0, len(known), ID_BATCH):
@@ -371,7 +370,7 @@ def update(
             log(step="window", done=min(i + ID_BATCH, len(known)), of=len(known))
         fresh = _frame(parts)
         verify_end = min(previous_end, through)
-        changed = basis_changed(stored, fresh, start, verify_end)
+        changed = basis_changed(stored, fresh, start, verify_end) - fund_ids
         resumed = unverifiable(stored, fresh, has_history, start)
         emerging = (
             set(fresh["id"]) - has_history
@@ -392,6 +391,22 @@ def update(
         refetch_failed = fetch_histories(
             source, refetch, through, symbols, root / UPDATE_STATUS
         )
+        if market == "hk":
+            funds = hk.update_funds(
+                source,
+                listed,
+                root,
+                stored,
+                start,
+                through,
+                previous_end,
+                previous.get("hk_funds", {}),
+            )
+            admitted = {r["id"] for r in funds.values() if r["status"] == "ok"}
+            optional = {
+                "hk_funds": funds,
+                "hk_fund_excluded_ids": sorted(fund_ids - admitted),
+            }
 
     failures = len(window_failed) + len(refetch_failed)
     record = {
@@ -408,6 +423,7 @@ def update(
         "window_failed": sorted(window_failed),
         "refetch_failed": sorted(refetch_failed),
         "failures": failures,
+        **optional,
     }
     with (root / "updates.jsonl").open("a") as out:
         out.write(json.dumps(record, ensure_ascii=False) + "\n")

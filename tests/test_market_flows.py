@@ -270,7 +270,12 @@ def test_comparisons_require_same_dates_and_company_has_no_issuance(tmp_path, ca
     text = report.render(packet, compact=True)
     assert "回报差（百分点）：伯克希尔 B 相对 标普500 +5.00。" in text
     assert "VOO.US" in report.render(packet) and "VOO.US" not in text
-    assert "hsi" in packet["groups"] and "恒生" not in text
+    for rendered in (text, report.render(packet)):
+        missing = next(line for line in rendered.splitlines() if "尚未取得行情" in line)
+        for key in ("hsi", "hstech", "hk_div"):
+            group = packet["groups"][key]
+            assert f"{group['name']}（{group['expected'][0]}）" in missing
+            assert group["quote"]["status"] == "missing"
     assert "20" not in packet["groups"]["berkshire"]
     assert packet["groups"]["sp500"]["other_quotes"]["VOO.US"]["twenty"] == 0.098
     assert report.covered_benchmarks(packet) == ["benchmark:sp500"]
