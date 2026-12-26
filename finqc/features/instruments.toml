@@ -427,3 +427,6 @@ ig = {name="美元投资级公司债", tag="信用债", symbols=["LQD.US"]}
 hy = {name="美元高收益债 iBoxx", tag="信用债", symbols=["HYG.US"]}
 high_yield = {name="美元高收益债 Bloomberg", tag="信用债", symbols=["JNK.US"]}
 bullion = {name="黄金信托", tag="黄金", symbols=["GLD.US"]}
+tips = {name="美国通胀保值国债", tag="主权债", symbols=["TIP.US"]}
+cgb10 = {name="上证10年期国债", tag="人民币债券", symbols=["511260.SH"]}
+cn_gold = {name="境内黄金ETF", tag="黄金", symbols=["518880.SH", "518800.SH", "159934.SZ", "159937.SZ"]}

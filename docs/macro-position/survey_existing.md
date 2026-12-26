@@ -101,7 +101,7 @@
 
 | 框架 | 方法 | 样本外记录 | 可得性 | 评价 |
 |---|---|---|---|---|
-| **Merrill 投资时钟**（2004） | 产出缺口 × CPI 相对趋势，分四相；用修订数据回测 1973 年以来 | 原报告自称不是实时规则（见 fci_macro_composites.md §3）。一份中国本土检验称整体正确率 40%，各相 30%–50%（[富途转载泽平宏观](https://news.futunn.com/post/8880443/china-s-merrill-lynch-clock-the-period-of-overheating-the)，二手，方法未核实） | 公开概念 | 相位"顺时针轮动"的隐含假设在 2008 年后和 2022 年都不成立 |
+| **Merrill 投资时钟**（2004） | 产出缺口 × CPI 相对趋势，分四相；用修订数据回测 1973 年以来 | 原报告自称不是实时规则（见 fci_macro_composites.md §3）。[任泽平等的中国样本](https://finance.sina.cn/2021-02-02/detail-ikftssap2321026.d.html)覆盖 2002-12 至 2020-09 的 33 个历史阶段。美林时钟首选的大类资产实际表现最好的比例约为 40%，按四类阶段分组为 30%–50% | 公开概念 | 相位"顺时针轮动"的隐含假设在 2008 年后和 2022 年都不成立 |
 | **Fidelity 商业周期**（早期 / 中期 / 晚期 / 衰退） | 资产配置研究团队（AART）"定量支撑、概率化"判断周期阶段，与战术（1–12 个月）、长期（10–30 年）两个层面并列（[Fidelity 白皮书](https://institutional.fidelity.com/app/literature/white-paper/953042/the-business-cycle-approach-to-asset-allocation.html)；[Fidelity 学习中心](https://www.fidelity.com/learning-center/trading-investing/markets-sectors/business-cycle-investing-implications)） | 没有公开的阶段判定规则或实时命中率。资产 × 阶段的收益表是事后按阶段分组的统计 | 免费的季度更新 | 好的一点是同时给出"各阶段概率"；问题是阶段事后才确定 |
 | **Bridgewater All Weather / Hedgeye GIP / 42 Macro GRID** | 增长 × 通胀四象限 | 见前文：没有独立记录 | 专有 | 前文已建议不要把模块硬塞进一个象限 |
 | **Two Sigma GMM 体制**（2021） | 对因子镜头的 17 个因子收益拟合 4 簇高斯混合模型；事后看簇的均值和波动来命名：Crisis、Steady State、Inflation、Walking on Ice（[Two Sigma](https://www.twosigma.com/articles/a-machine-learning-approach-to-regime-modeling)） | 作者明说模型"不具预测性"；逐期独立判断，常有突然切换；没有样本外验证 | 文章免费 | 适合做描述性标签；切换频繁这一点，说明需要 `regime.py` 那样的滞回机制 |
@@ -186,7 +186,7 @@
 2. **"0 = 正常"的暗示**：在右偏分布上（NFCI），0 不是中位数。最新 NFCI 为 −0.41，对应第 48 百分位 [local]。
 3. **全样本拟合的趋势线偏离**（巴菲特指标的"Strongly Overvalued"）：趋势本身用到了未来数据，而且结构变化会让"高估"持续多年。
 4. **不标窗口的分位**：同一个 TIPS 收益率可以是 P99.75，也可以是 P55。
-5. **相位时钟**（Merrill、Fidelity）：画成圆圈，暗示确定的顺时针轮动和可知的当前相位。实际上相位常常是事后才定，有二手检验称正确率只有 40%。
+5. **相位时钟**（Merrill、Fidelity）画成圆圈，容易让人以为周期必然顺时针轮动、当前阶段实时可知。实际阶段往往要事后才能划定。
 6. **没有校准的"概率"**：probit 给出的"65% 衰退概率"看起来很精确，但估计不确定性很大（NY Fed 2025），而且最近一次没有兑现。概率读数应附上 Brier 分或校准图。
 7. **价格路径叠图类比**：把今天的走势叠在 1929 年、1987 年或 2008 年上。样本只有 1 个，又是按形状挑出来的。本仓库 tips-gold-2026.md 对 2013 / 2022 / 1994 类比已经写明"N 极小，只作叙事"。
 8. **事后调阈值的颜色**：LEI 的阈值漂移，以及任何"重新校准"后的历史回填。颜色看起来一直是对的，但当时并不是这个颜色。
@@ -211,7 +211,7 @@
 
 ## 9. 未能核实与局限
 
-- 本轮没有打开原文、只依赖二手转述的有：Bloomberg FCI 的成分和基期；CISS 的 CDF 转换细节；KCFSI 的 2018 年改版细节；Diebold & Rudebusch 1991 的具体数字；Rapach 等 2010 的 R² 数字；Siegel 2016 和 Asness 2003 的论点；Merrill 时钟"40% 正确率"的方法；台湾景气灯号的逐项计分表；CNN 恐惧贪婪的官方方法页。
+- 本轮没有打开原文、只依赖二手转述的有：Bloomberg FCI 的成分和基期；CISS 的 CDF 转换细节；KCFSI 的 2018 年改版细节；Diebold & Rudebusch 1991 的具体数字；Rapach 等 2010 的 R² 数字；Siegel 2016 和 Asness 2003 的论点；台湾景气灯号的逐项计分表；CNN 恐惧贪婪的官方方法页。
 - NY Fed 收益率曲线模型的参数和 2023 年峰值概率没有拿到一手页面（交互页抓不到），只引用了圣路易斯联储 65% 的同类读数。
 - OECD 是否在 2023 年改过 CLI 方法，没有找到确证。
 - [local] 的警报表用最终版数据（Sahm 除外），会高估实时表现。命中判定窗口（−12 到 +24 个月）、段合并间隔（3 个月）和阈值都是我选的，只跑了一组，没有做敏感性分析。NBER 衰退只有 4–8 次，误报率的置信区间很宽。

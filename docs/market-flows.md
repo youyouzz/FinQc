@@ -31,5 +31,6 @@
 ## 数据与边界
 
 - [上交所](https://www.sse.com.cn/market/funddata/volumn/etfvolumn/)和[深交所](https://www.szse.cn/market/fund/volume/etf/index.html)的万份换算为份。用已有 Tushare 客户端匹配 [fund_nav](https://tushare.pro/document/2?doc_id=119) 公告日与净值日，缺凭据时仍可更新份额。发行人[历史表](https://www.ssga.com/library-content/products/fund-data/etfs/us/navhist-us-en-spy.xlsx)覆盖部分美元基金。VOO、IVV、QQQ 等未核验到可靠日份额时仅展示报价，禁止由市值反推。
+- 上证10年期国债（511260）和境内黄金 ETF（沪市 518880、518800，深市 159934、159937）按人民币估算净创设。行情缺失时回报留空，不用单位净值替代，也不把口径待核的 H11077 当作全收益指数。境内黄金和美元黄金信托 GLD 分组，分别注明样本覆盖。美国通胀保值国债 TIP 仅看行情，未接入份额。
 - 南向单位及日历见[历史核对](macro-modules.md)，北向日成交没有净方向。美国财政部 [TIC](https://home.treasury.gov/data/treasury-international-capital-tic-system-home-page) 按买入方向分别列美国和海外长期证券。短债持有变化含存量影响。银行存款、[OFR 货基](https://www.financialresearch.gov/money-market-funds/)和券商应收不等同申购金额。
 - [英格兰银行黄金](https://www.bankofengland.co.uk/gold)仅指该行托管量。GLD 份额与托管黄金吨数不可相加。[CFTC 分类期货](https://www.cftc.gov/PressRoom/PressReleases/9336-26)使用两次实报日期，不假定间隔为一周，何时可见以取得时刻为准。具体列、时点和使用限制见[采集定义](../finqc/ingest/flow_sources.py)。
