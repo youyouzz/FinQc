@@ -7,6 +7,7 @@ import json
 import math
 import os
 import tempfile
+import zlib
 from calendar import monthrange
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -120,9 +121,12 @@ def periods(spec, now):
 
 
 def missing_fields(spec, label, values):
+    """Fields the release of this period should have had. `optional` drops those a calendar month
+    or quarter never prints, `since` those first printed for a later period."""
     expected = set(spec["fields"])
     if label:
         expected.difference_update(spec.get("optional", {}).get(label[-2:], ()))
+        expected -= {k for k, first in spec.get("since", {}).items() if label < first}
     return sorted(expected - values.keys())
 
 
@@ -346,6 +350,9 @@ def update(
         ArithmeticError,
         RuntimeError,
         HTTPException,
+        # A compressed page cut off in transit. Neither is an OSError or a ValueError.
+        EOFError,
+        zlib.error,
     )
     failures = state.setdefault("failures", {})
     for feed, spec in feeds.items():

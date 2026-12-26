@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import zlib
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from urllib.error import HTTPError
 
 import pytest
@@ -486,6 +486,28 @@ def test_a_page_up_before_its_release_time_waits(site, tmp_path, monkeypatch) ->
     assert [list(group) for group in due] == [["2026-11"]]
     at(15, 10, 0)
     assert len(fetch("nbs_property", site, date(2026, 10, 31), date(2026, 11, 30))) == 2
+
+
+def test_a_row_first_printed_in_september_is_not_missing_before_that() -> None:
+    spec = FEEDS["nbs_property"]
+    resale = {"resale_area", "resale_area_yoy"}
+    without = {k: 1.0 for k in spec["fields"].keys() - resale}
+    assert not storage.missing_fields(spec, "2026-07", without)
+    assert not storage.missing_fields(spec, "2025-11", without)
+    # Later releases have the row, whatever the month: next July is not excused.
+    for period in ("2026-08", "2026-11", "2027-07"):
+        assert storage.missing_fields(spec, period, without) == sorted(resale)
+    assert storage.missing_fields(spec, "2026-07", {}) == sorted(without)
+
+    # Without the rule July would be read again every week for figures it never had.
+    now = datetime(2026, 9, 12, 12, tzinfo=storage.LOCAL)
+    periods = dict(storage.periods(spec, now))
+    checked = {
+        p: {"checked": (now - timedelta(days=8)).isoformat(), "found": True} for p in periods
+    }
+    known = {p: {"values": without} for p in periods}
+    due = storage.due_ranges(checked, spec, known, now)
+    assert [list(group) for group in due] == [["2026-08"]]
 
 
 def test_pauses_follow_requests_and_not_cache_hits(site, pauses) -> None:

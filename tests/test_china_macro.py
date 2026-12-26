@@ -7,6 +7,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import zlib
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -229,6 +230,25 @@ def test_partial_failure_cooldown_and_retry_only_missing(tmp_path):
     assert reader.call_args.args[1:3] == (date(2026, 10, 31),) * 2
     assert len(pit.china_releases([FEED], NOW, root=tmp_path)[FEED]) == 1
     assert not storage.check_state(tmp_path)["failures"]
+
+
+@pytest.mark.parametrize("cut", [EOFError, zlib.error])
+def test_a_page_cut_in_transit_costs_only_its_own_group(tmp_path, cut):
+    def broken(*_args):
+        raise cut("compressed page ended early")
+
+    def healthy(*_args):
+        yield release("2026-11", 7)
+
+    feeds = {
+        "nbs_month": dict(FEEDS["nbs_month"], history=1, fetch=broken),
+        FEED: dict(SPEC, history=1, fetch=healthy),
+    }
+    result = storage.update(tmp_path, feeds, {}, {}, NOW, Mock())
+    assert result["checked"] == ["nbs_month", FEED] and result["new"] == 1
+    assert "compressed page ended early" in result["errors"].pop("nbs_month")
+    assert not result["errors"]
+    assert list(pit.china_releases([FEED], NOW, root=tmp_path)[FEED]) == ["2026-11"]
 
 
 @pytest.mark.parametrize("bad", [float("inf"), float("nan"), True, None, "133"])

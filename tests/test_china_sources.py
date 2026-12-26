@@ -16,7 +16,16 @@ from urllib.error import URLError
 import pytest
 
 from finqc.ingest import china
-from finqc.ingest.china import customs, mof, nbs, nbs_industry, nbs_property, pbc, safe, web
+from finqc.ingest.china import (
+    customs,
+    mof,
+    nbs,
+    nbs_industry,
+    nbs_property,
+    pbc,
+    safe,
+    web,
+)
 
 # ---- registry -------------------------------------------------------------------------
 

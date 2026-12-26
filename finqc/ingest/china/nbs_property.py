@@ -54,6 +54,7 @@ FEEDS: dict[str, dict[str, Any]] = {
         "freq": "M",
         "history": 13,
         "skip_months": (1,),
+        "since": dict.fromkeys(("resale_area", "resale_area_yoy"), f"{RESALE_FROM:%Y-%m}"),
         "fields": {
             key + suffix: (label + name, unit or level, "property")
             for rows, level in ((_FUNDS, "亿元"), (_RESALE, "万平方米"))
