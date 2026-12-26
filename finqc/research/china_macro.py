@@ -59,6 +59,13 @@ def parse(argv):
                 action="store_true",
                 help="立即重试未完成的缺口，保留成功期次",
             )
+        if name == "update":
+            child.add_argument(
+                "--back-to",
+                type=lambda s: datetime.strptime(s, "%Y-%m").date(),
+                metavar="YYYY-MM",
+                help="与 --force 合用，把月度、季度来源的重查窗口向前延长到该月，不早于 2024-01",
+            )
         if name in ("run", "analysis"):
             child.add_argument(
                 "--offline", action="store_true", help="禁用网络，analysis 默认离线"
@@ -112,6 +119,8 @@ def parse(argv):
         getattr(args, "offline", False) or getattr(args, "as_of", None)
     ):
         parser.error("强制联网检查不能与离线或历史模式同时使用")
+    if getattr(args, "back_to", None) and not args.force:
+        parser.error("--back-to 须与 --force 合用")
     return args
 
 
@@ -220,6 +229,36 @@ def _previous_report(root: Path, cache: dict) -> dict:
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else cache
 
 
+def _filled(root: Path, data: dict, previous: dict, when: datetime) -> dict[str, int]:
+    """Known periods per feed that only gained fields since the last report. Not revisions.
+
+    Every edition since then is compared with the one before it, so a figure that changed and
+    changed back, or was corrected after it was first read, still makes the period a revision."""
+    counts = {}
+    for feed, rows in data.items():
+        cursor = previous.get("keys", {}).get(feed, 0)
+        latest = previous.get("latest", {}).get(feed) or ""
+        if not any(r["id"] > cursor and p <= latest for p, r in rows.items()):
+            continue
+        editions: dict[str, dict] = {}
+        reported: set[str] = set()
+        gained: set[str] = set()
+        changed: set[str] = set()
+        for row in pit.china_versions(feed, when, root=root):
+            period, values = row["period"], row["values"]
+            before = editions.get(period, {})
+            editions[period] = values
+            if row["id"] <= cursor:
+                reported.add(period)
+                continue
+            if values.keys() - before.keys():
+                gained.add(period)
+            if storage.revised_fields(before, values):
+                changed.add(period)
+        counts[feed] = len(reported & gained - changed)
+    return counts
+
+
 def _write(path: Path, body: str, *, exclusive=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
@@ -313,7 +352,11 @@ def make_report(root, feeds, data, coverage, when, *, historical=False, preview=
     if not (historical or selected):
         previous = _previous_report(root, cache)
         summary = report.release_summary(
-            data, keys, previous.get("keys"), previous.get("latest", {})
+            data,
+            keys,
+            previous.get("keys"),
+            previous.get("latest", {}),
+            _filled(root, data, previous, when),
         )
     text, sections = report.render(
         feeds,
@@ -386,6 +429,13 @@ def execute(args, now, *, clock=None):
         if cutoff > now.date():
             raise ValueError("历史快照不能选未来日期")
         now = min(now, datetime.combine(cutoff, time.max, tzinfo=LOCAL))
+    if getattr(args, "back_to", None):
+        if not date(2024, 1, 1) <= args.back_to <= now.date():
+            raise ValueError("--back-to 须在 2024-01 至本月之间")
+        feeds = {
+            k: spec if spec["freq"] == "D" else dict(spec, back_to=args.back_to)
+            for k, spec in feeds.items()
+        }
     if args.action == "backtest":
         scores = china_baselines.backtest(now, root)
         return {"scored": sum("actual" in r for r in scores), "forecasts": scores}

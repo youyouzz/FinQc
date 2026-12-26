@@ -26,7 +26,7 @@ from datetime import date
 from finqc.models import china_macro, cohort_factors, demography
 from finqc.models.china_macro import baselines, forward, fx_stats, growth
 
-VERSION = "china_macro_report@2"
+VERSION = "china_macro_report@3"
 
 TITLES = {
     "safe_fx": "美元与港元",
@@ -49,9 +49,58 @@ NO_NEWS = "本次没有新增或修订的观测。"
 EMPTY_SECTION = "没有可用观测，本节不作推断。"
 LIMITS = (
     "同一公报的分项校验只能发现不一致。海关数据取自统计局附表，央行及外汇局披露的外储同源。"
+    "表中“变动”标“公布”的取公报同比，其余按两期原公布值计算，不含基期修订。"
     "月度是自然月，累计从年初起算。金额同比按原值重算时可能受修订、舍入及口径调整影响。"
     "未取得的值不填零。汇率变化取基准日或之前最近报价，超过十天不使用。"
 )
+# A level and the growth its own release prints beside it. Last year's total is restated every
+# year, so dividing two releases gives another figure. A level without an entry is recomputed.
+PUBLISHED = {
+    **{
+        k: k + "_yoy"
+        for k in (
+            "retail",
+            "retail_ytd",
+            "investment",
+            "property_investment",
+            "home_sales_area",
+            "home_sales",
+            "construction_area",
+            "new_starts",
+            "completions",
+            "unsold_area",
+            "export_delivery",
+            "export_delivery_ytd",
+            "gdp",
+            "income",
+            "income_median",
+            "consumption",
+            "wage_income",
+            "business_income",
+            "property_income",
+            "transfer_income",
+            "migrant_workers",
+            "migrant_wage",
+            "m0",
+            "m1",
+            "m2",
+            "loans",
+            "deposits",
+            "tsf",
+            "gov_bonds",
+            "trade_total",
+            "exports",
+            "imports",
+        )
+    },
+    "sales_rate": "sales_rate_change",
+    "sales_rate_ytd": "sales_rate_ytd_change",
+    "trade_total_ytd": "trade_total_yoy_ytd",
+    "exports_ytd": "exports_yoy_ytd",
+    "imports_ytd": "imports_yoy_ytd",
+}
+# Nominal levels whose published growth is real.
+REAL = frozenset({"gdp", "income", "consumption"})
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -162,6 +211,34 @@ def insights(feed: str, rows: dict):
             f"人均消费支出占人均收入 {100 * v['consumption'] / v['income']:.1f}%。"
             "均值变化不一定代表典型家庭。"
         )
+    if has("income_yoy", "income_median_yoy", "consumption_yoy"):
+        yield (
+            f"人均可支配收入累计实际同比 {v['income_yoy']:+g}%，人均消费支出实际同比 "
+            f"{v['consumption_yoy']:+g}%，收入中位数名义同比 {v['income_median_yoy']:+g}%。"
+        )
+    sources = {
+        "wage_income": "工资性收入",
+        "business_income": "经营净收入",
+        "property_income": "财产净收入",
+        "transfer_income": "转移净收入",
+    }
+    if has("income", *sources, *(k + "_yoy" for k in sources)) and v["income"] > 0:
+        yield (
+            "四类收入的名义同比及占比："
+            + "，".join(
+                f"{name} {v[k + '_yoy']:+g}%（占 {100 * v[k] / v['income']:.1f}%）"
+                for k, name in sources.items()
+            )
+            + "。"
+        )
+    if has(
+        "migrant_workers", "migrant_workers_yoy", "migrant_wage", "migrant_wage_yoy"
+    ):
+        yield (
+            f"季末外出务工农村劳动力 {v['migrant_workers']:,.0f} 万人，"
+            f"同比 {v['migrant_workers_yoy']:+g}%，当季月均收入 {v['migrant_wage']:,.0f} 元，"
+            f"同比 {v['migrant_wage_yoy']:+g}%。人数为季末时点，与年报的农民工口径不同，不相减。"
+        )
     if has("cpi_yoy", "ppi_yoy"):
         yield (
             f"CPI 同比 {v['cpi_yoy']:+g}%，PPI 同比 {v['ppi_yoy']:+g}%，"
@@ -169,10 +246,55 @@ def insights(feed: str, rows: dict):
         )
         if v["cpi_yoy"] * v["ppi_yoy"] < 0:
             yield "消费端与出厂价格方向不同，需要分开判断居民购买力和工业企业的价格压力。"
+    if has("core_cpi_yoy"):
+        yield f"扣除食品和能源的核心 CPI 同比 {v['core_cpi_yoy']:+g}%。"
+    stages = {
+        "ppi_mining_yoy": "采掘",
+        "ppi_raw_yoy": "原材料",
+        "ppi_processing_yoy": "加工",
+        "ppi_consumer_yoy": "生活资料",
+    }
+    if has(*stages):
+        yield (
+            "PPI 分环节同比："
+            + "，".join(f"{name} {v[k]:+g}%" for k, name in stages.items())
+            + "。"
+        )
+    if has("ppirm_yoy", "ppi_yoy"):
+        yield (
+            f"工业生产者购进价格同比 {v['ppirm_yoy']:+g}%，减出厂价格为 "
+            f"**{v['ppirm_yoy'] - v['ppi_yoy']:+.1f} 个百分点**。"
+            "两者篮子不同，差额只比较涨幅，不等于企业毛利的变化。"
+        )
     if has("industrial_yoy", "retail_yoy"):
         yield (
             f"当月规上工业增加值实际同比 {v['industrial_yoy']:+g}%，"
             f"社零名义同比 {v['retail_yoy']:+g}%。价格口径和行业范围不同。"
+        )
+    # February has no figures for the month alone.
+    for span, ytd in (("当月", ""), ("年初累计", "_ytd")):
+        rate, gap = f"sales_rate{ytd}", f"sales_rate{ytd}_change"
+        services, export = f"services{ytd}_yoy", f"export_delivery{ytd}_yoy"
+        if has(rate, gap, services, export):
+            yield (
+                f"{span}服务业生产指数同比 {v[services]:+g}%，工业出口交货值同比 "
+                f"{v[export]:+g}%，工业产品销售率 {v[rate]:g}%，较上年同期 {v[gap]:+g} 个百分点。"
+            )
+            break
+    areas = {
+        "new_starts": "房屋新开工",
+        "construction_area": "施工",
+        "completions": "竣工",
+        "unsold_area": "月末商品房待售",
+    }
+    if has(*areas, *(k + "_yoy" for k in areas)):
+        yield (
+            "年初累计"
+            + "，".join(
+                f"{name} {v[k]:,.0f} 万平方米（公布同比 {v[k + '_yoy']:+g}%）"
+                for k, name in areas.items()
+            )
+            + "。施工面积含本年已竣工和中途停工的房屋，待售是存量，都不能用两期相减推算单月。"
         )
     if has("home_sales", "home_sales_area") and v["home_sales_area"] > 0:
         yield (
@@ -280,9 +402,18 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
         if not _number(old):
             old = None
         delta = "—"
-        if old is not None:
-            if unit in ("%", "‰"):
-                delta = f"{v - old:+.2f}" + (" 个百分点" if unit == "%" else " 千分点")
+        announced = row["values"].get(PUBLISHED.get(key, ""))
+        if _number(announced):
+            delta = f"{announced:+g}" + (
+                " 个百分点（公布）"
+                if unit == "%"
+                else "%（公布，实际）"
+                if key in REAL
+                else "%（公布）"
+            )
+        elif old is not None:
+            if unit in ("%", "‰", "个百分点"):
+                delta = f"{v - old:+.2f}" + (" 千分点" if unit == "‰" else " 个百分点")
             elif old <= 0 or v < 0:
                 delta = f"{v - old:+,.2f} {unit}"
             else:
@@ -340,12 +471,14 @@ def synthesis(data: dict):
     gdp = quarters[q]["values"].get("gdp")
     if not _number(gdp) or not gdp:
         return
-    income = change(quarters, "income_median", q)
+    income = quarters[q]["values"].get("income_median_yoy")
+    if not _number(income):
+        income = change(quarters, "income_median", q)
     nominal = change(quarters, "gdp", q)
     if income is not None and nominal is not None:
         yield (
             f"{q} 累计名义 GDP 与人均收入中位数分别变化 {nominal:+.1f}%、{income:+.1f}%。"
-            "按原发布数计算，未校正历史修订与人口变化。"
+            "GDP 按原发布数计算，中位数优先取公布的名义同比，未校正人口变化。"
         )
     if int(q[-1]) < 4:
         prev = quarters.get(forward(q, -1), {}).get("values", {}).get("gdp")
@@ -375,11 +508,18 @@ def release_keys(feeds: dict, data: dict) -> dict[str, int]:
     }
 
 
-def release_summary(data: dict, keys: dict, previous: dict | None, prior: dict) -> str:
+def release_summary(
+    data: dict,
+    keys: dict,
+    previous: dict | None,
+    prior: dict,
+    filled: dict[str, int] | None = None,
+) -> str:
     """相对上份综合报告的变化文字。纯函数，存储查询由调用方完成。
 
     ``keys`` 为本次 :func:`release_keys`；``previous`` 为上份综合报告的 keys，首次为
-    ``None``；``prior[feed]`` 为上份报告时该组已有的最大期间（没有则省略或 ``None``）。
+    ``None``；``prior[feed]`` 为上份报告时该组已有的最大期间（没有则省略或 ``None``）；
+    ``filled[feed]`` 为其中只补读了新字段、旧值未变的期数，单独列出，不算修订。
     """
     if previous is None:
         return "初次建立本地观察基线。"
@@ -389,9 +529,11 @@ def release_summary(data: dict, keys: dict, previous: dict | None, prior: dict) 
         if end <= old:
             continue
         periods = [p for p, row in data[k].items() if row["id"] > old]
-        revised = sum(1 for p in periods if p <= (prior.get(k) or ""))
+        added = (filled or {}).get(k, 0)
+        revised = sum(1 for p in periods if p <= (prior.get(k) or "")) - added
+        extra = f"，旧期补读新字段 {added} 期" if added else ""
         news.append(
-            f"{TITLES.get(k, k)}更新 {len(periods)} 期（其中历史补录或修订 {revised} 期），"
+            f"{TITLES.get(k, k)}更新 {len(periods)} 期（其中历史补录或修订 {revised} 期{extra}），"
             f"最新到 {max(data[k])}"
         )
     return "。".join(news) + "。" if news else NO_NEWS

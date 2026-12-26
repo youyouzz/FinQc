@@ -12,7 +12,7 @@ from finqc.features import pit
 from finqc.ingest.china import FEEDS
 from finqc.ingest.china.storage import LOCAL
 
-VERSION = "china_official_panel@1"
+VERSION = "china_official_panel@2"
 MONTHLY = {
     "nbs_month": (
         "unemployment",
@@ -20,8 +20,19 @@ MONTHLY = {
         "property_investment_yoy",
         "home_sales_yoy",
         "home_sales_area_yoy",
+        "new_starts_yoy",
+        "construction_area_yoy",
+        "completions_yoy",
+        "unsold_area_yoy",
     ),
-    "nbs_quarter": ("income", "income_median", "consumption", "gdp_yoy"),
+    "nbs_quarter": (
+        "income",
+        "income_yoy",
+        "income_median",
+        "consumption",
+        "consumption_yoy",
+        "gdp_yoy",
+    ),
     "mof_fiscal": ("fiscal_revenue", "tax_revenue", "land_revenue", "interest"),
     "mof_debt": (
         "local_debt",
