@@ -440,8 +440,9 @@ def update(
     )
     failures = state.setdefault("failures", {})
     # A group whose own request failed is asked last. If its page has changed for good, it ends
-    # the requests to the site every time, and the others would never get theirs.
-    for feed in sorted(feeds, key=lambda feed: failures.get(feed, {}).get("own", False)):
+    # the requests to the site every time, and the others would never get theirs. Several such
+    # groups take turns: the one asked longest ago comes first.
+    for feed in sorted(feeds, key=lambda feed: failures.get(feed, {}).get("asked", "")):
         spec = feeds[feed]
         failure = failures.get(feed)
         if (
@@ -502,8 +503,11 @@ def update(
         if error is not None:
             detail = f"{type(error).__name__} {str(error)[:180]}"
             result["errors"][feed] = detail
-            own = not isinstance(error, Stopped) or bool(failure and failure.get("own"))
-            failures[feed] = {"checked": now.isoformat(), "detail": detail, "own": own}
+            # Stopped along with another group, it was not asked and keeps its place.
+            asked = (failure or {}).get("asked") if isinstance(error, Stopped) else now.isoformat()
+            failures[feed] = {"checked": now.isoformat(), "detail": detail}
+            if asked:
+                failures[feed]["asked"] = asked
         else:
             failures.pop(feed, None)
         _refuse_mismatches(spec, existing, updates)

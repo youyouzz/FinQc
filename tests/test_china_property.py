@@ -727,6 +727,40 @@ def test_a_release_in_a_new_layout_does_not_hold_up_the_others_for_good(site, tm
     assert asked[:2] == [prop.URL, prop.URL + HOMES] and asked[-1] == prop.URL + NOV
 
 
+def test_groups_that_fail_themselves_take_turns_after_the_others(site, tmp_path) -> None:
+    """Two releases in a new layout. The one stopped along keeps the place of its own last try."""
+    feeds = {k: FEEDS[k] | {"history": 1} for k in ("nbs_property", "nbs_cpi", "nbs_home_prices")}
+    core = "202612/t20261209_7.html"
+    listed = ("2026-12-09", core, "2026年11月份居民消费价格同比上涨0.6%")
+    site[prop.URL] = site[prop.URL].replace("</ul>", "") + index(listed)
+    healthy = dict(site)
+    broken = {prop.URL + NOV: "<p>新的版面</p>", prop.URL + core: "<p>新的版面</p>"}
+    now = datetime(2026, 12, 26, 12, tzinfo=storage.LOCAL)
+
+    def run(hours: float, pages: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+        prop._refused.clear()  # each run is a process of its own
+        get, when = Site((healthy | pages).__getitem__), now + timedelta(hours=hours)
+        known = pit.china_releases(feeds, when, root=tmp_path)
+        state = storage.check_state(tmp_path)
+        storage.update(tmp_path, feeds, known, state, when, get)
+        names = {prop.URL + NOV: "nbs_property", prop.URL + core: "nbs_cpi"}
+        marks = {k: v["asked"] for k, v in state["failures"].items() if "asked" in v}
+        return [names.get(url, "") for url in get.asked if url in names], marks
+
+    def at(hours: float) -> str:
+        return (now + timedelta(hours=hours)).isoformat()
+
+    assert run(0, broken) == (["nbs_property"], {"nbs_property": at(0)})
+    # Stopped with the first, the other two go before it. The prices are stored on the way.
+    assert run(24, broken) == (["nbs_cpi"], {"nbs_property": at(0), "nbs_cpi": at(24)})
+    assert run(48, broken) == (["nbs_property"], {"nbs_property": at(48), "nbs_cpi": at(24)})
+    assert "nbs_home_prices" in pit.china_releases(feeds, now + timedelta(hours=48), root=tmp_path)
+    asked, marks = run(72, broken)
+    assert (asked, marks) == (["nbs_cpi"], {"nbs_property": at(48), "nbs_cpi": at(72)})
+    # A group that is well again gets its page in its next turn and loses the mark.
+    assert run(96, {}) == (["nbs_property", "nbs_cpi"], {"nbs_cpi": at(96)})
+
+
 @pytest.mark.parametrize("error", [web.OffSite("x"), UnicodeDecodeError("gb18030", b"", 0, 1, "")])
 def test_an_answer_that_is_no_page_of_the_site_is_a_refusal(error, site) -> None:
     def answer(url: str) -> str:
