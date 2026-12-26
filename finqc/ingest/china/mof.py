@@ -1,4 +1,4 @@
-"""财政部国库司、债务管理司。财政收支为年内累计，地方债为当月流量或月末存量。
+"""财政部国库司、债务管理司。财政收支为年内累计，地方债分当月发行与偿付、累计还本来源和月末存量。
 
 Migrated from PersonalAgent `sources/macro/mof.py`.
 """
@@ -31,6 +31,17 @@ _FISCAL = {
     "land_revenue": "国有土地使用权出让收入",
     "land_spending": "国有土地使用权出让收入相关支出",
 }
+_SPENDING = {
+    "education": "教育支出",
+    "science": "科学技术支出",
+    "social_security": "社会保障和就业支出",
+    "health": "卫生健康支出",
+    "environment": "节能环保支出",
+    "urban": "城乡社区支出",
+    "agriculture": "农林水支出",
+    "transport": "交通运输支出",
+}
+_SPENDING_YOY = ("fiscal_spending", "fund_spending", "local_fund_spending")
 _TAX = {
     "tax_revenue": "税收收入",
     "vat": "国内增值税",
@@ -59,6 +70,9 @@ _DEBT = {
     "special_debt": "地方政府专项债务余额（月末）",
     "local_issuance": "地方政府债券发行（当月）",
     "local_new": "新增地方政府债券发行（当月）",
+    "new_special": "新增地方政府专项债券发行（当月）",
+    "principal_refinanced_ytd": "地方政府债券发行再融资债券还本（累计）",
+    "principal_fiscal_ytd": "地方政府债券安排财政资金等还本（累计）",
     "local_refinancing": "再融资债券发行（当月）",
     "local_principal": "地方政府债券到期偿还本金（当月）",
     "local_interest": "地方政府债券支付利息（当月）",
@@ -71,15 +85,29 @@ FEEDS: dict[str, dict[str, Any]] = {
         "skip_months": (1,),
         "fields": {
             key: (name + "（累计）", "亿元", group)
-            for group, fields in (("fiscal", _FISCAL), ("tax", _TAX))
+            for group, fields in (
+                ("fiscal", _FISCAL),
+                ("fiscal", _SPENDING),
+                ("tax", _TAX),
+            )
             for key, name in fields.items()
+        }
+        | {
+            key + "_yoy": (_FISCAL[key] + "累计同比", "%", "fiscal")
+            for key in _SPENDING_YOY
         },
     },
     "mof_debt": {
         "lag": 15,
         "freq": "M",
         "history": 24,
-        "fields": {key: (name, "亿元", "debt") for key, name in _DEBT.items()},
+        "fields": {key: (name, "亿元", "debt") for key, name in _DEBT.items()}
+        | {
+            "issue_rate": ("地方政府债券平均发行利率（当月）", "%", "debt"),
+            "issue_term": ("地方政府债券平均发行期限（当月）", "年", "debt"),
+            "stock_rate": ("地方政府债券平均利率（月末）", "%", "debt"),
+            "stock_term": ("地方政府债券剩余平均年限（月末）", "年", "debt"),
+        },
     },
 }
 
@@ -119,6 +147,21 @@ def _fiscal(text: str, period: date) -> dict[str, float]:
         match = re.search(r"(?<!证券交易)" + name + _AMOUNT, text)
         if match:
             values[key] = float(match[1])
+    # Limit spending functions to the general budget, before the fund budget.
+    spending = text.partition("全国一般公共预算支出")[2]
+    general = spending.partition("全国政府性基金预算")[0]
+    for key, name in _SPENDING.items():
+        match = re.search(name + _AMOUNT, general)
+        if match:
+            values[key] = float(match[1])
+    for key in _SPENDING_YOY:
+        match = re.search(
+            _FISCAL[key] + _AMOUNT + r"，同比(?:(增长|下降)([\d.]+)%|持平|零增长)", text
+        )
+        if match:
+            values[key + "_yoy"] = float(match[3] or 0) * (
+                -1 if match[2] == "下降" else 1
+            )
     if not {"fiscal_revenue", "fiscal_spending", "tax_revenue"} <= values.keys():
         raise ValueError("财政收支主要金额或单位缺失")
     return values
@@ -134,9 +177,17 @@ def _debt(text: str, period: date) -> dict[str, float]:
         if period.month == 1
         else f"(?<!\\d){period.month}月当月"
     )
+    span = month if period.month == 1 else f"{period.year}年1-{period.month}月"
+    service = text.partition(span + "，地方政府债券到期偿还本金")[2].partition("。")[0]
     patterns = {
         "local_issuance": (issue, "全国发行地方政府债券(?:合计)?"),
         "local_new": (issue, "^新增(?:地方政府)?债券"),
+        "new_special": (
+            issue,
+            r"^新增(?:地方政府)?债券[\d.]+亿元，其中一般债券[\d.]+亿元、专项债券",
+        ),
+        "principal_refinanced_ytd": (service, "发行再融资债券偿还本金"),
+        "principal_fiscal_ytd": (service, "安排财政资金等偿还本金"),
         "local_refinancing": (issue, "全国发行再融资债券"),
         "local_principal": (text, paid + "到期偿还本金"),
         "local_interest": (text, paid + "(?:地方政府债券)?支付利息"),
@@ -146,6 +197,20 @@ def _debt(text: str, period: date) -> dict[str, float]:
     values = {}
     for key, (section, pattern) in patterns.items():
         match = re.search(pattern + _AMOUNT, section)
+        if match:
+            values[key] = float(match[1])
+    # Repeated issuance statistics later in the bulletin cover the whole year to date.
+    stock = balance.partition(f"截至{month}末，地方政府债券")[2].partition("。")[0]
+    for key, section, label, unit in (
+        ("issue_rate", text, month + "，地方政府债券平均发行利率", "%"),
+        ("issue_term", text, month + "，地方政府债券平均发行期限", "年"),
+        ("stock_rate", stock, "平均利率", "%"),
+        ("stock_term", stock, "剩余平均年限", "年"),
+    ):
+        match = re.search(
+            label + r"(\d+(?:\.\d+)?)" + unit,
+            section,
+        )
         if match:
             values[key] = float(match[1])
     # 个别公报的余额简写为“亿。”，其余分项仍标明“亿元”。
