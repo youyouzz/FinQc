@@ -74,7 +74,7 @@ def weekly(when: datetime, root: Path) -> dict:
             row["spread"] = row["near_settlement"] - row["far_settlement"]
         quotes[code] = {"name": name, "unit": unit, **row}
     stocks = {}
-    for code, (name, _) in shfe.STOCKS.items():
+    for code, (name, *_) in shfe.STOCKS.items():
         stamp, values, frame = _report(("shfe_stock", shfe.STOCK_HISTORY), code, when, root)
         stocks[code] = {"name": name, **stamp, **values, **_trend(frame)}
     return {"report": meta, "quotes": quotes, "stocks": stocks}

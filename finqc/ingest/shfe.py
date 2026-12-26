@@ -45,17 +45,17 @@ PRODUCTS = {
     "ag": ("沪银", "元/千克"),
     "hc": ("热卷", "元/吨"),
 }
-#: Warehouse reports in tonnes: name and the exchange folder of the page. Bonded copper trades
-#: on INE, whose warehouses are bonded ones, but SHFE serves its page. The steel pages list
-#: warrants only, without a stock total, and are not read.
+#: Warehouse reports in tonnes: name, the exchange folder of the page, and the product as the
+#: page prints it. Bonded copper trades on INE, whose warehouses are bonded ones, but SHFE serves
+#: its page. The steel pages list warrants only, without a stock total, and are not read.
 STOCKS = {
-    "al": ("沪铝", "shfe"),
-    "ao": ("氧化铝", "shfe"),
-    "cu": ("沪铜", "shfe"),
-    "zn": ("沪锌", "shfe"),
-    "ni": ("沪镍", "shfe"),
-    "sn": ("沪锡", "shfe"),
-    "bc": ("国际铜保税仓库", "ine"),
+    "al": ("沪铝", "shfe", "铝"),
+    "ao": ("氧化铝", "shfe", "氧化铝(仓库)"),
+    "cu": ("沪铜", "shfe", "铜"),
+    "zn": ("沪锌", "shfe", "锌"),
+    "ni": ("沪镍", "shfe", "镍"),
+    "sn": ("沪锡", "shfe", "锡"),
+    "bc": ("国际铜保税仓库", "ine", "铜(BC)"),
 }
 FIELDS = (
     "contract", "close", "change", "settlement",
@@ -163,8 +163,10 @@ def _single_region(rows: list[list[str]]) -> list[list[str]]:
     return subtotals if sums == [_number(x) for x in subtotals[0][1:]] else []
 
 
-def parse_stock(content: bytes, day: date) -> pd.DataFrame:
-    """Extract the warehouse total, excluding the separate factory warrant table."""
+def parse_stock(content: bytes, day: date, code: str) -> pd.DataFrame:
+    """Extract the warehouse total, excluding the separate factory warrant table.
+
+    Every page has the same layout, so the table must name the product of `code` in tonnes."""
     page = html.fromstring(content.decode("utf-8"))
     if day.isoformat() not in page.text_content():
         raise ValueError("SHFE stock date mismatch")
@@ -175,6 +177,10 @@ def parse_stock(content: bytes, day: date) -> pd.DataFrame:
         ["".join(c.itertext()).strip() for c in tr.xpath("./td|./th")]
         for tr in tables[0].xpath(".//tr")
     ]
+    product = [r for r in rows if any("单位" in cell for cell in r)]
+    expected = [STOCKS[code][2], "单位：吨"]
+    if product != [expected]:
+        raise ValueError(f"SHFE page for {code} shows {product}, expected {expected}")
     totals = [r for r in rows if r and r[0] == "总计"] or _single_region(rows)
     if (
         len(totals) != 1
@@ -219,7 +225,7 @@ def _week(series: str, friday: date, pause: float = 0) -> Fetched | None:
             raise
         if series == "weekly":
             return path, parse_quotes(response.json(), day)
-        return path, parse_stock(response.content, day)
+        return path, parse_stock(response.content, day, series)
     return None
 
 

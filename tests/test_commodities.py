@@ -60,7 +60,7 @@ def stock() -> bytes:
                 "<th>本周库存</th><th>库存增减</th><th>可用库容量</th></tr><tr>"
             ),
             "<th>小计</th><th>期货</th>" * 3,
-            "</tr><tr><td>总计</td>",
+            "</tr><tr><td>铝</td><td>单位：吨</td></tr><tr><td>总计</td>",
             "".join(f"<td>{n}</td>" for n in (100, 40, 95, 44, -5, 4, 20, 21, 1)),
             "</tr></table><table><tr><td>厂库</td></tr><tr><td>总计</td><td>999</td></tr></table>",
         )
@@ -75,8 +75,14 @@ def page(day: date, total: int, change: int = 0) -> bytes:
     cells = (total - change, 0, total, 0, change, 0, 9, 9, 0)
     old = "".join(f"<td>{n}</td>" for n in (100, 40, 95, 44, -5, 4, 20, 21, 1))
     new = "".join(f"<td>{n}</td>" for n in cells)
-    text = stock().decode().replace(old, new)
+    text = stock().decode().replace(old, new).replace("铝", "锡")
     return text.replace(DAY.isoformat(), day.isoformat()).encode()
+
+
+def answer(status: int, body: bytes | None = b"") -> requests.Response:
+    r = requests.Response()
+    r.status_code, r._content = status, body
+    return r
 
 
 def missing() -> requests.HTTPError:
@@ -89,7 +95,7 @@ def test_shfe_asof_contract_and_separate_inventory(tmp_path: Path) -> None:
     root = tmp_path / "macro"
     prices = shfe.parse_quotes(quotes(), DAY)
     macro.store(root, "shfe", "weekly", "sample", prices, NOW)
-    macro.store(root, "shfe_stock", "al", "sample", shfe.parse_stock(stock(), DAY), NOW)
+    macro.store(root, "shfe_stock", "al", "sample", shfe.parse_stock(stock(), DAY, "al"), NOW)
     macro.store(
         root,
         "shfe",
@@ -132,9 +138,9 @@ def test_shfe_asof_contract_and_separate_inventory(tmp_path: Path) -> None:
 
 def test_bad_dates_stock_totals_and_missing_legs() -> None:
     with pytest.raises(ValueError):
-        shfe.parse_stock(stock(), DAY - timedelta(days=1))
+        shfe.parse_stock(stock(), DAY - timedelta(days=1), "al")
     with pytest.raises(ValueError):
-        shfe.parse_stock(stock().replace(b"-5", b"-4"), DAY)
+        shfe.parse_stock(stock().replace(b"-5", b"-4"), DAY, "al")
     with pytest.raises(ValueError):
         shfe.parse_quotes(quotes(), DAY - timedelta(days=1))
     data = quotes()
@@ -202,22 +208,23 @@ def test_bonded_copper_page_and_its_single_region_layout() -> None:
         body = "".join(
             "<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows
         )
-        head = stock().decode().split("<tr><td>总计</td>")[0]
+        head = stock().decode().split("<tr><td>铝</td>")[0]
         return (head + body + "</table>").encode()
 
     product = ("铜(BC)", "单位：吨")
     first = ("上海", "甲库", 60, 40, 50, 44, -10, 4, 20, 21, 1)
     second = ("乙库", 40, 0, 45, 0, 5, 0, 0, 0, 0)
     subtotal = ("合计", 100, 40, 95, 44, -5, 4, 20, 21, 1)
-    row = shfe.parse_stock(table(product, first, second, subtotal), DAY).iloc[0]
+    row = shfe.parse_stock(table(product, first, second, subtotal), DAY, "bc").iloc[0]
     assert list(row[1:]) == [95, 44, -5, 4]
     for bad in (
         (product, first, subtotal),  # a warehouse is missing
         (product, first, ("广东", *second), subtotal),  # two regions need 总计
         (product, first, second, subtotal, subtotal),
+        (("铜", "单位：吨"), first, second, subtotal),  # copper is not bonded copper
     ):
         with pytest.raises(ValueError):
-            shfe.parse_stock(table(*bad), DAY)
+            shfe.parse_stock(table(*bad), DAY, "bc")
 
 
 def test_stock_changes_come_from_every_stored_week(tmp_path: Path) -> None:
@@ -268,6 +275,22 @@ def test_stock_changes_come_from_every_stored_week(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         weekly = pit.Release("W", 0)
         pit.released_history(("shfe_stock",), "zn", weekly, NOW, root=tmp_path)
+
+
+def test_a_page_of_another_product_or_unit_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = stock()
+    monkeypatch.setattr(shfe, "http_get", lambda _: answer(200, body))
+    found = shfe._week("al", DAY)
+    assert found and found[1].iloc[0]["stock"] == 95
+    # Every page has the same layout, so copper would pass for bonded copper.
+    for code in set(shfe.STOCKS) - {"al"}:
+        with pytest.raises(ValueError, match="铝"):
+            shfe._week(code, DAY)
+    label = "<td>铝</td><td>单位：吨</td>"
+    for wrong in ("<td>铝</td><td>单位：千克</td>", "<td>铝</td>", label + label, "<td>铅</td>"):
+        body = stock().decode().replace(label, wrong).encode()
+        with pytest.raises(ValueError):
+            shfe._week("al", DAY)
 
 
 def test_backfill_asks_only_for_missing_weeks_and_keeps_weekly_files(
