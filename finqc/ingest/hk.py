@@ -2,7 +2,8 @@
 
 Prices come from IndexOne (raw, split-adjusted and fully adjusted EOD); see `finqc.ingest.indexone`.
 Tushare supplies reference data that IndexOne lacks: board-lot sizes (`trade_unit`), the full
-delisting list, and the HKEX trading calendar.
+delisting list, and the HKEX trading calendar. FINQC_HK_FUNDS=1 admits registered HKD
+funds. Verify coverage in an isolated root first: recorded ids stay in daily updates.
 
 Usage (TUSHARE_TOKEN and INDEXONE_API_KEY in the environment):
 
@@ -16,6 +17,9 @@ Usage (TUSHARE_TOKEN and INDEXONE_API_KEY in the environment):
 from __future__ import annotations
 
 import os
+import tomllib
+from collections import Counter
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -46,10 +50,29 @@ def fetch_reference(root: Path, config: dict[str, str]) -> None:
         )
 
 
+def _fund_symbols() -> set[str]:
+    # Read only the public configuration. Ingest must not import the features layer.
+    path = resources.files("finqc").joinpath("features", "instruments.toml")
+    groups = tomllib.loads(path.read_text("utf-8"))["funds"]
+    return {s for g in groups.values() for s in g["symbols"] if s.endswith(".HK")}
+
+
 def universe(source: IndexOneDataSource) -> list[dict[str, Any]]:
-    rows = [
-        r for r in securities(source, ["XHKG"]) if r["security_type"] in SECURITY_TYPES
-    ]
+    listed = securities(source, ["XHKG"])
+    rows = [r for r in listed if r["security_type"] in SECURITY_TYPES]
+    if os.environ.get("FINQC_HK_FUNDS") == "1":
+        registered = _fund_symbols()
+        funds = [
+            r
+            for r in listed
+            if r["security_type"] == "Mutual Fund"
+            and r["currency"] == "HKD"
+            and r["mic"] == "XHKG"
+            and r["symbol"] in registered
+        ]
+        # Do not add another id under a reused or ambiguous ticker.
+        counts = Counter(r["symbol"] for r in rows + funds)
+        rows.extend(r for r in funds if counts[r["symbol"]] == 1)
     return sorted(rows, key=lambda r: r["id"])
 
 
