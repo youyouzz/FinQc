@@ -15,9 +15,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import customs, mof, nbs, pbc, safe, web
+from . import customs, mof, nbs, nbs_industry, pbc, safe, web
 
-SOURCES = (safe, mof, pbc, nbs, customs)
+SOURCES = (safe, mof, pbc, nbs, customs, nbs_industry)
 FEEDS: dict[str, dict[str, Any]] = {
     k: dict(spec, fetch=source.fetch)
     for source in SOURCES
@@ -49,6 +49,7 @@ __all__ = [
     "customs",
     "mof",
     "nbs",
+    "nbs_industry",
     "pbc",
     "safe",
     "select",

@@ -1,0 +1,291 @@
+"""Synthetic industrial releases, with no access to the network or the real store."""
+
+from datetime import date, datetime, timedelta
+from unittest.mock import Mock
+
+import pytest
+
+from finqc.features import pit
+from finqc.ingest.china import FEEDS, select, storage
+from finqc.ingest.china import nbs_industry as nbs
+
+NOV = date(2026, 11, 30)
+FEB = date(2026, 2, 28)
+OCT = date(2026, 10, 31)
+
+
+def table(caption, rows):
+    html = "".join(
+        "<tr>" + "".join(f"<td><span>{v}</span></td>" for v in row) + "</tr>"
+        for row in rows
+    )
+    return f"<p>{caption}</p><table>{html}</table>"
+
+
+def article(pages, title, published, body, number=0):
+    url = f"{published:%Y%m}/t{published:%Y%m%d}_{len(pages)}.html"
+    index = nbs.URL + (f"index_{number}.html" if number else "")
+    pages[index] = pages.get(index, "") + (
+        f'<li><a href="./{url}" title="{title}">省略…</a><span>{published}</span></li>'
+    )
+    pages[nbs.URL + url] = (
+        f'<meta name="ArticleTitle" content="{title}">'
+        f'<meta name="PubDate" content="{published:%Y/%m/%d} 09:30">{body}'
+    )
+    return nbs.URL + url
+
+
+def output(m=11, combined=False):
+    header = ["指标", f"1—{m}月"] if combined else ["指标", f"{m}月", f"1—{m}月"]
+    rows = [header, ["绝对量", "同比增长（%）"] * (len(header) - 1)]
+    for name in nbs.VALUE_ADDED.values():
+        rows.append([name, *([] if combined else ["…", 3.7]), "…", 4.2])
+    for i, (name, unit) in enumerate(nbs.PRODUCTS.values()):
+        label = "其中：" + name if "原铝" in name else name
+        rows.append(
+            [f"{label}（{unit}）", *([] if combined else [20 + i, -2]), 123 + i, 5.5]
+        )
+    return (
+        "41个大类行业中有31个行业增加值保持同比增长。621种产品中有302种产品产量同比增长。"
+        + table(f"2026年1—{m}月份规模以上工业生产主要数据", rows)
+    )
+
+
+def capacity(q="三"):
+    head = ["产能利用率（%）", "比上年同期增减（百分点）"]
+    if q == "一":
+        rows = [["行业", *head]]
+    else:
+        rows = [["行业", f"{q}季度", "前三季度"], head * 2]
+    rows.extend(
+        [name, 70 + i / 10, -1.3, *([] if q == "一" else [90, 0.1])]
+        for i, name in enumerate(nbs.CAPACITY.values())
+    )
+    return table(f"2026年{q}季度规模以上工业产能利用率", rows)
+
+
+def profit(m=10, annual=False):
+    period = "2026年" + ("" if annual else f"1—{m}月份") + "规模以上工业企业"
+    body = (
+        "营业收入利润率为5.20%，同比提高0.23个百分点。资产负债率为59%，同比持平。"
+        "应收账款3.4万亿元，同比下降1.9%；产成品存货1.3万亿元，增长4.5%。"
+        "产成品存货周转天数为22天，同比减少0.2天；应收账款平均回收期为70天，同比增加1.4天。"
+    )
+    if m != 2:
+        body += f"{m}月份，受原材料价格影响，规模以上工业企业利润同比下降3.7%。"
+    columns = ["营业收入", "营业成本", "利润总额"]
+    total = ["总计", 4000, 8.2, 3000, 2, 410, 5.3]
+    summary = [["分组", *columns], ["金额(亿元)", "同比增长(%)"] * 3, total]
+    for name, value in zip(nbs.SECTORS.values(), (70, 310, 30), strict=True):
+        summary.append([name, 100, 1, 80, 2, value, 1.1])
+    ratios = [
+        [
+            "分组",
+            "营业收入利润率",
+            "资产负债率",
+            "产成品存货周转天数",
+            "应收账款平均回收期",
+        ],
+        ["全年" if annual else f"1-{m}月", *[f"{m}月末"] * 3],
+        ["（%）", "（%）", "（天）", "（天）"],
+        ["总计", 5.2, 59, 22, 70],
+    ]
+    detail = [
+        ["行业", *columns],
+        ["金额", "同比增长"] * 3,
+        ["(亿元)", "(%)"] * 3,
+        total,
+    ]
+    for code, label in reversed(nbs.DIVISIONS.items()):
+        growth = {"25": "（注1）", "39": 50, "36": -8}.get(code, 1)
+        detail.append([label, 100, 1, 80, 2, 10, growth])
+    return (
+        body
+        + table(period + "主要财务指标", summary)
+        + table(period + "经济效益指标", ratios)
+        + table(period + "主要财务指标（分行业）", detail)
+    )
+
+
+def survey(last=NOV, revised=49.3):
+    html = ""
+    dates = [
+        date(
+            last.year - 1 + (last.month - 1 + i) // 12, (last.month - 1 + i) % 12 + 1, 1
+        )
+        for i in range(13)
+    ]
+    for i, labels in enumerate(
+        (list(nbs.SURVEY.values())[:6], list(nbs.SURVEY.values())[6:]), 1
+    ):
+        rows = (
+            [["单位：%"], ["", "PMI", ""], labels[1:]]
+            if i == 1
+            else [["单位：%"], ["", *labels]]
+        )
+        for d in dates:
+            values = [41 + j + i for j in range(len(labels))]
+            if i == 1 and d.month == 10:
+                values[0] = revised
+            rows.append([f"{d.year}年{d.month}月", *values])
+        html += table(f"表{i}中国制造业PMI指数（经季节调整）", rows)
+    return html + table("表3中国非制造业主要分类指数（经季节调整）", [["新订单", 85]])
+
+
+def test_shared_listing_and_periods():
+    pages = {}
+    article(
+        pages,
+        "2026年1—11月份规模以上工业增加值增长3.7%",
+        date(2026, 12, 15),
+        output() * 2,
+    )
+    article(pages, "2026年11月中国采购经理指数运行情况", NOV, survey() * 2, 1)
+    article(
+        pages,
+        "2026年1—10月份全国规模以上工业企业利润增长5.3%",
+        date(2026, 11, 27),
+        profit() * 2,
+        1,
+    )
+    article(
+        pages,
+        "2026年三季度全国规模以上工业产能利用率为70%",
+        date(2026, 10, 19),
+        capacity() * 2,
+        1,
+    )
+    get = Mock(side_effect=pages.__getitem__)
+    assert set(select("industry")) == set(nbs.FEEDS)
+    for feed, day in (
+        ("nbs_output", NOV),
+        ("nbs_profit", OCT),
+        ("nbs_pmi", NOV),
+        ("nbs_capacity", date(2026, 9, 30)),
+    ):
+        (row,) = FEEDS[feed]["fetch"](feed, day, day, get)
+        assert not storage.missing_fields(FEEDS[feed], row["period"], row["values"])
+        storage.validate(
+            feed, FEEDS[feed], row, datetime(2026, 12, 26, tzinfo=storage.LOCAL)
+        )
+    assert get.call_count == 6
+    assert row["period"] == "2026-Q3"
+    assert row["values"]["capacity_39"] == 71.8
+    assert row["values"]["capacity_39_yoy_change"] == -1.3
+    assert len(row["values"]) == 38
+
+
+def test_output_monthly_and_combined_columns():
+    values = nbs._output(output(), NOV)
+    assert [
+        values["primary_aluminium" + s] for s in ("", "_yoy", "_ytd", "_ytd_yoy")
+    ] == [24, -2, 127, 5.5]
+    assert values["electronics_yoy"] == 3.7 and values["electronics_ytd_yoy"] == 4.2
+    assert values["industries_total"] == 41 and values["products_growing"] == 302
+    assert values["hydropower"] == 32
+    for combined in (False, True):
+        feb = nbs._output(output(2, combined), FEB)
+        assert feb["cement_ytd"] == 128 and feb["cement_ytd_yoy"] == 5.5
+        assert not {"cement", "cement_yoy", "auto_yoy"} & feb.keys()
+        assert not storage.missing_fields(FEEDS["nbs_output"], "2026-02", feb)
+
+
+def test_profit_uses_published_changes_and_handles_notes():
+    v = nbs._profit(profit(), OCT)
+    assert (v["profit_ytd"], v["profit_ytd_yoy"], v["profit_yoy"]) == (410, 5.3, -3.7)
+    assert (v["revenue_ytd"], v["revenue_ytd_yoy"]) == (4000, 8.2)
+    assert (v["profit_margin_yoy_change"], v["debt_ratio_yoy_change"]) == (0.23, 0)
+    assert (v["inventory_days_yoy_change"], v["receivable_days_yoy_change"]) == (
+        -0.2,
+        1.4,
+    )
+    assert (v["receivables_yoy"], v["finished_inventory_yoy"]) == (-1.9, 4.5)
+    assert v["profit_39_ytd_yoy"] == 50 and v["profit_36_ytd_yoy"] == -8
+    assert v["profit_25_ytd"] == 10 and "profit_25_ytd_yoy" not in v
+    assert v["profit_mining_ytd"] == 70 and v["profit_utilities_ytd_yoy"] == 1.1
+    feb = nbs._profit(profit(2), FEB)
+    assert "profit_yoy" not in feb
+    assert not storage.missing_fields(FEEDS["nbs_profit"], "2026-02", feb)
+    assert nbs._profit(profit(12, True), date(2026, 12, 31)) == v
+    assert nbs._capacity(capacity("一"), date(2026, 3, 31))["capacity"] == 70
+
+
+@pytest.mark.parametrize(
+    "func,page,last,before,after",
+    [
+        (nbs._output, output(), NOV, "万吨", "千吨"),
+        (nbs._output, output(), NOV, "同比增长", "环比增长"),
+        (nbs._capacity, capacity(), date(2026, 9, 30), "三季度", "四季度"),
+        (nbs._capacity, capacity(), date(2026, 9, 30), "百分点", "%"),
+        (nbs._profit, profit(), OCT, "亿元", "万元"),
+        (nbs._profit, profit(), OCT, "同比减少0.2天", "同比减少0.2%"),
+        (nbs._profit, profit(), OCT, "为70天", "为79天"),
+        (nbs._profit, profit(), OCT, "（注1）", "异常"),
+        (nbs._profit, profit(), OCT, "其他制造业", "其他行业"),
+        (nbs._pmi, survey(), NOV, "出厂价格", "存货价格"),
+        (nbs._pmi, survey(), NOV, "2026年1月", "2026年2月"),
+    ],
+)
+def test_drift_rejected(func, page, last, before, after):
+    with pytest.raises((ValueError, KeyError)):
+        func(page.replace(before, after), last)
+
+
+def test_mobile_conflict_and_directory_failures():
+    with pytest.raises(ValueError, match="重复版本"):
+        nbs._output(output() + output().replace("5.5", "6.1"), NOV)
+    get = Mock(return_value="验证")
+    for feed in nbs.FEEDS:
+        with pytest.raises(ValueError, match="目录"):
+            list(nbs.fetch(feed, NOV, NOV, get))
+    get.assert_called_once()
+    for before, after in (("2026/12/15", "2026/12/16"), ("2026年11月", "2025年11月")):
+        pages = {}
+        url = article(
+            pages, "2026年11月份规模以上工业增加值", date(2026, 12, 15), output()
+        )
+        pages[url] = pages[url].replace(before, after)
+        with pytest.raises(ValueError, match="标题|发布日期"):
+            list(nbs.fetch("nbs_output", NOV, NOV, pages.__getitem__))
+
+
+def test_survey_one_page_and_revised_overlap_are_point_in_time(tmp_path):
+    feeds = select("industry")
+    feed = "nbs_pmi"
+    feeds = {feed: feeds[feed]}
+    now = datetime(2026, 12, 3, 10, tzinfo=storage.LOCAL)
+    state = {}
+    for day, value in ((now, 49.3), (now + timedelta(days=31), 49.7)):
+        pages = {}
+        last = NOV if day == now else date(2026, 12, 31)
+        article(
+            pages,
+            f"2026年{last.month}月中国采购经理指数运行情况",
+            last,
+            survey(last, value),
+        )
+        client = Mock(side_effect=pages.__getitem__, requests=2)
+        known = pit.china_releases(feeds, day, root=tmp_path)
+        result = storage.update(tmp_path, feeds, known, state, day, client)
+        assert not result["errors"] and client.call_count == 2
+    assert not pit.china_releases(feeds, now - timedelta(seconds=1), root=tmp_path)
+    first = pit.china_releases(feeds, now, root=tmp_path)[feed]
+    assert len(first) == 13 and len(first["2026-11"]["values"]) == 14
+    assert first["2025-11"]["published"] == "2026-11-30"
+    assert first["2026-10"]["values"]["pmi"] == 49.3
+    assert first["2026-11"]["values"]["pmi_finished_inventory"] == 48
+    latest = pit.china_releases(feeds, day, root=tmp_path)[feed]
+    assert latest["2026-10"]["values"]["pmi"] == 49.7
+    assert latest["2026-10"]["published"] == "2026-12-31"
+    assert latest["2026-11"]["seen"] == now.isoformat()
+
+
+def test_survey_delayed_february_is_not_dated_as_month_end():
+    pages = {}
+    article(pages, "2026年2月中国采购经理指数运行情况", date(2026, 3, 4), survey(FEB))
+    (row,) = nbs.fetch("nbs_pmi", FEB, FEB, pages.__getitem__)
+    assert row["published"] == "2026-03-04" and row["period"] == "2026-02"
+    assert nbs._issue("2026年全国规模以上工业企业利润增长1%") == (
+        "nbs_profit",
+        date(2026, 12, 31),
+    )
