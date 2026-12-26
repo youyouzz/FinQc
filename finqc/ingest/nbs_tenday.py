@@ -82,9 +82,17 @@ def url(page_day: float, page_id: float) -> str:
     return f"{URL}{int(page_day) // 100}/t{int(page_day)}_{int(page_id)}.html"
 
 
-def _time(value: float, form: str, digits: int) -> pd.Timestamp | None:
+def _whole(value: Any) -> int | None:
+    """A stored whole number, None for a gap, a fraction or an infinity. Nothing is rounded."""
+    try:
+        return int(value) if float(value).is_integer() else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _time(value: Any, form: str, digits: int) -> pd.Timestamp | None:
     """A time stored as digits, None when the cell does not hold one."""
-    text = f"{value:.0f}"
+    text = str(_whole(value))
     stamp = pd.to_datetime(text, format=form, errors="coerce")
     return None if pd.isna(stamp) or len(text) != digits else stamp
 
@@ -99,7 +107,7 @@ def fault(row: pd.Series) -> str | None:
     bad = {
         "发布时间": released(row) is None,
         "原页日期": _time(row["page_day"], "%Y%m%d", 8) is None,
-        "原页编号": not row["page_id"] > 0,
+        "原页编号": (_whole(row["page_id"]) or 0) <= 0,
         "署名": row["signed"] not in SIGNERS,
     }
     names = [name for name, wrong in bad.items() if wrong]

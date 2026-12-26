@@ -37,13 +37,16 @@ def prices(when: datetime, root: Path = pit.DATA) -> dict:
     `prices[key]` has `name`, `spec` and `unit`; `value`, `change` and `pct` are absent when the
     release did not print that specification. `history` lists earlier rows, oldest first.
 
-    When the page data of the latest period are unusable there are no prices, and the report has
-    only `gap`, the reason. An earlier period is never passed off as the latest one.
+    When the file lacks a column, or the page data of the latest period are unusable, there are no
+    prices and the report has only `gap`, the reason. An earlier period is never passed off as the latest one.
     """
     try:
         frame = pit.released_frame("nbs_tenday", "prices", RELEASE, when, root=root)
     except FileNotFoundError:
         return {"report": {}, "prices": {}}
+    if absent := [c for c in nbs_tenday.COLUMNS if c not in frame]:
+        why = f"旬价文件缺 {len(absent)} 列：{'、'.join(absent)}"
+        return {"report": {"gap": why}, "prices": {}}
     # The lag counts days. A page can be up, and fetched, before its printed release time.
     now = when.astimezone(pit.SHANGHAI).replace(tzinfo=None)
     stamps = {day: nbs_tenday.released(row) for day, row in frame.iterrows()}

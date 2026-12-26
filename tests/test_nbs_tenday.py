@@ -392,7 +392,12 @@ def test_commodity_panel_and_weekly_table_show_spot_beside_futures(site, tmp_pat
 
 
 BAD = [("published", None), ("page_day", None), ("page_id", None), ("signed", None),
-       ("signed", 9.0), ("published", 202613240930.0), ("page_day", 2026122.0)]
+       ("signed", 9.0), ("published", 202613240930.0), ("page_day", 2026122.0),
+       # Nothing is rounded into a page that may not exist.
+       ("page_id", 123.5), ("page_day", 20261224.4), ("published", 202612240930.4),
+       ("page_id", 0.0), ("signed", 1.5)]
+#: Storing refuses these before it looks at the page, so only a damaged file has them.
+INFINITE = [(column, float("inf")) for column in ("published", "page_day", "page_id", "signed")]
 NAMES = {"published": "发布时间", "page_day": "原页日期", "page_id": "原页编号", "signed": "署名"}
 
 
@@ -412,7 +417,7 @@ def test_a_row_without_its_page_is_not_stored(site, tmp_path, column, value, lin
     assert not list(tmp_path.rglob("*.parquet"))
 
 
-@pytest.mark.parametrize(("column", "value"), BAD)
+@pytest.mark.parametrize(("column", "value"), BAD + INFINITE)
 def test_a_stored_bad_page_costs_the_ten_day_prices_only(site, tmp_path, column, value) -> None:
     fetched = datetime(2026, 12, 26, 4, tzinfo=UTC)
     folder = tmp_path / "macro/nbs_tenday/prices"
@@ -441,6 +446,21 @@ def test_a_stored_bad_page_costs_the_ten_day_prices_only(site, tmp_path, column,
     spot, text, table = read(0)
     assert spot["report"]["period"] == "2026-12 中旬" and "-12 上旬" not in text + table
     assert "旬价 6/6" in table
+
+
+@pytest.mark.parametrize("lost", [["page_id"], ["published", "coke_change"], ["rebar"]])
+def test_a_file_without_a_column_costs_the_ten_day_prices_only(site, tmp_path, lost) -> None:
+    fetched = datetime(2026, 12, 26, 4, tzinfo=UTC)
+    folder = tmp_path / "macro/nbs_tenday/prices"
+    folder.mkdir(parents=True)
+    frame = two_periods(site).drop(columns=lost)
+    macro_common.write_vintage(folder / "20261225T000000Z.parquet", frame)
+    panel = commodities.weekly(fetched, tmp_path)
+    names = "、".join(c for c in nbs_tenday.COLUMNS if c in lost)
+    why = f"旬价文件缺 {len(lost)} 列：{names}"
+    assert panel["tenday"] == {"report": {"gap": why}, "prices": {}}
+    assert f"统计局旬价缺失（{why}）" in "\n".join(commodities.readings(panel, {}))
+    json.dumps(panel, allow_nan=False)
 
 
 @pytest.mark.parametrize(
