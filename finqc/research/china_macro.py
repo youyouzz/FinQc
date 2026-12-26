@@ -169,11 +169,13 @@ def refresh_due(root: Path) -> list[str]:
             result = refresh(root, FEEDS, datetime.now(LOCAL), clock=lambda: datetime.now(LOCAL))
     except (OSError, ValueError):
         return ["cn_official"]
-    return [
-        f"cn_official/{feed}"
-        for feed, detail in sorted(result["errors"].items())
-        if detail != result.get("gaps", {}).get(feed)
-    ]
+    return [f"cn_official/{feed}" for feed in _failed(result)]
+
+
+def _failed(result: dict) -> list[str]:
+    """Feeds that could not be brought up to date, not those with a figure left out."""
+    gaps = result.get("gaps", {})
+    return sorted(k for k, detail in result.get("errors", {}).items() if detail != gaps.get(k))
 
 
 def refresh(
@@ -548,7 +550,8 @@ def main(argv=None):
     try:
         result = execute(args, clock(), clock=clock)
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
-        return int(bool(result.get("errors")))
+        # A figure that was left out is told among the errors, but the release did come in.
+        return int(bool(_failed(result)))
     except (ValueError, OSError) as exc:
         print(f"宏观分析未完成，{exc}", file=sys.stderr)
         return 2

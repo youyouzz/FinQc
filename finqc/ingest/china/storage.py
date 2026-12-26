@@ -168,13 +168,16 @@ def due_ranges(checks, spec, known, now, force=False):
             elapsed = (now.date() - last.date()).days
             if rec["found"]:
                 # Recheck a recent release occasionally, never re-download the whole series.
+                # What it prints in words the parser does not know reads the same next week.
                 due = (
                     label not in known
                     or (label in recent_known and elapsed >= 30)
                     or (
                         elapsed >= 7
                         and label in recent_known
-                        and bool(missing_fields(spec, label, known[label]["values"]))
+                        and not {*known[label].get("unread", ())}.issuperset(
+                            missing_fields(spec, label, known[label]["values"])
+                        )
                     )
                 )
             elif freq == "D":

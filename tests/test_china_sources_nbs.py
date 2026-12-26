@@ -12,6 +12,7 @@ import pytest
 
 from finqc.features import pit
 from finqc.ingest.china import FEEDS, nbs, nbs_property, storage, web
+from finqc.ingest.china.comparison import gap
 from finqc.ingest.china.storage import missing_fields
 from finqc.research import china_macro
 
@@ -157,7 +158,7 @@ CORE = "扣除食品和能源价格后的核心CPI同比"
 
 def test_separate_month_and_ytd_columns() -> None:
     rows = month_rows()
-    body = f"3月份，全国居民消费价格（CPI）同比持平。分类别看，衣着价格上涨1.6%。{CORE}上涨0.7%。"
+    body = f"3月份，全国居民消费价格（CPI）同比持平。分类别看，衣着价格上涨1.6%。3月份{CORE}上涨0.7%。"
     pages = release(date(2026, 4, 15), rows, body)
     (month,) = fetch("month", pages, date(2026, 3, 31))
     values = month["values"]
@@ -275,36 +276,10 @@ def test_migrant_rows_must_name_the_quarter_of_the_release(
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
-        # An ordinary month inherits the month of the sentence that opens the paragraph.
-        (f"11月份，全国居民消费价格同比上涨0.6%。{CORE}下降0.2%。", -0.2),
-        (f"11月份，全国居民消费价格同比上涨0.6%。{CORE}持平。", 0),
-        # Quarter-end wording leads with the cumulative rate and then names the month.
-        (
-            (
-                f"11月份，全国居民消费价格同比下降0.3%。前三季度，{CORE}上涨0.6%。"
-                "其中，11月份核心CPI同比上涨1.0%。"
-            ),
-            1,
-        ),
-        # Cumulative only, although an earlier paragraph names the month.
-        (
-            (
-                "11月份，全国城镇调查失业率为5.1%。全年居民消费价格（CPI）与上年持平。"
-                "扣除食品和能源价格后的核心CPI上涨0.7%。11月份，居民消费价格同比上涨0.8%。"
-            ),
-            None,
-        ),
-        (f"1—11月份，全国居民消费价格同比上涨0.9%。{CORE}上涨0.8%。", None),
-        ("核心CPI温和回升。", None),
-        # Wording of 2024-11, 2025-10 and 2026-09, with month-on-month and last month's rate.
-        (
-            (
-                "11月份，全国居民消费价格（CPI）同比上涨0.2%，上月为下降0.3%；环比下降0.6%。"
-                f"分类别看，衣着价格上涨1.1%。{CORE}上涨0.3%，涨幅比上月扩大0.1个百分点。"
-                "1—11月份，全国居民消费价格同比上涨0.3%。"
-            ),
-            0.3,
-        ),
+        # The sentence with the figure names the month itself.
+        (f"11月份{CORE}下降0.2%。", -0.2),
+        (f"11月份，{CORE}持平。", 0),
+        # Wording of 2025-09 and 2026-09: the cumulative rate first, then the month.
         (
             (
                 "<p>前三季度，全国居民消费价格（CPI）同比上涨0.9%。</p>"
@@ -314,40 +289,47 @@ def test_migrant_rows_must_name_the_quarter_of_the_release(
             ),
             1,
         ),
-        # Every other way of writing a span is cumulative too.
-        (f"1至11月份，全国居民消费价格同比上涨0.9%。{CORE}上涨0.6%。", None),
-        (f"1–11月份{CORE}上涨0.6%。", None),
-        (f"前11个月，全国居民消费价格同比上涨0.9%。{CORE}上涨0.6%。", None),
-        # The month does not carry over to the next paragraph, nor past a change of span.
+        # Wording of 2024-11, 2025-10 and 2026-11. The month stands at the head of the paragraph
+        # only, and is not carried over.
         (
             (
-                "<p>11月份，全国居民消费价格同比上涨0.9%。</p>"
-                f"<p>前三季度，物价总体平稳。{CORE}上涨0.6%。</p>"
+                "11月份，全国居民消费价格（CPI）同比上涨0.2%，上月为下降0.3%；环比下降0.6%。"
+                f"分类别看，衣着价格上涨1.1%。{CORE}上涨0.3%，涨幅比上月扩大0.1个百分点。"
+                "1—11月份，全国居民消费价格同比上涨0.3%。"
             ),
             None,
         ),
+        (f"11月份，全国居民消费价格同比上涨0.6%。{CORE}下降0.2%。", None),
+        # Whatever span comes in between, in whatever words.
+        *(
+            (f"11月份，全国居民消费价格同比上涨0.9%。{span}，{CORE}上涨1.1%。", None)
+            for span in ("前三季度", "前11个月", "前十一个月", "前三季", "上月", "全年", "今年以来")
+        ),
+        *(
+            (f"11月份，{CORE[:-4]}比年初回落。{span}，{CORE}上涨1.1%。其中，11月份同比上涨1.0%。", None)
+            for span in ("前三季度", "前十一个月", "上月")
+        ),
+        (f"11月份，全国居民消费价格同比上涨0.9%，前十一个月{CORE}上涨1.1%。", None),
+        (f"11月份，全国居民消费价格同比上涨0.9%，{CORE}上涨0.8%。", None),
+        # Cumulative only.
         (
-            f"<p>11月份，全国居民消费价格同比上涨0.9%。</p><p>{CORE}上涨0.6%。</p>",
+            (
+                "11月份，全国城镇调查失业率为5.1%。全年居民消费价格（CPI）与上年持平。"
+                "扣除食品和能源价格后的核心CPI上涨0.7%。11月份，居民消费价格同比上涨0.8%。"
+            ),
             None,
         ),
-        (
-            f"11月份，全国居民消费价格同比上涨0.9%。全年物价平稳。{CORE}上涨0.6%。",
-            None,
-        ),
+        (f"1—11月份，全国居民消费价格同比上涨0.9%。{CORE}上涨0.8%。", None),
+        (f"1–11月份{CORE}上涨0.6%。", None),
         # Month-on-month, with and without saying so in the same clause.
         ("从环比看，11月份核心CPI上涨0.2%。", None),
         ("11月份核心CPI环比上涨0.2%。", None),
-        (
-            (
-                "11月份，全国居民消费价格同比上涨0.9%。从环比看，物价上涨0.2%。"
-                "核心CPI上涨0.2%。"
-            ),
-            None,
-        ),
+        ("11月份核心CPI上涨0.2%。", None),
         # Another year.
         ("上年11月份核心CPI同比上涨0.6%。", None),
         ("2025年11月份核心CPI同比上涨0.6%。", None),
         (f"上年前三季度{CORE}上涨0.5%。其中，11月份核心CPI同比上涨0.6%。", None),
+        (f"上年前三季度{CORE}上涨0.5%。<br>其中，11月份核心CPI同比上涨0.6%。", None),
         # Not one plain figure of its own.
         ("11月份核心CPI同比上涨1.0%左右。", None),
         ("11月份核心CPI同比上涨1.0%和0.9%。", None),
@@ -360,6 +342,31 @@ def test_core_cpi_is_the_month_alone(body: str, expected: float | None) -> None:
     pages = release(date(2026, 12, 15), month_rows(), body)
     (month,) = fetch("month", pages, date(2026, 11, 30))
     assert month["values"].get("core_cpi_yoy") == expected
+    # A figure is printed, so a gap has its reason.
+    assert month.get("unread") == (["core_cpi_yoy"] if expected is None else None)
+    if expected is None:
+        assert "写明本期月份" in gap(month, "core_cpi_yoy")
+
+
+def test_a_core_cpi_without_a_figure_is_not_an_unread_one() -> None:
+    pages = release(date(2026, 12, 15), month_rows(), "核心CPI温和回升。")
+    (month,) = fetch("month", pages, date(2026, 11, 30))
+    assert "core_cpi_yoy" not in month["values"] and "unread" not in month
+
+
+def test_a_core_cpi_left_out_is_no_reason_to_ask_again_every_week() -> None:
+    spec, now = nbs.FEEDS["nbs_month"], datetime(2026, 12, 26)
+    known = {
+        p: {"values": dict.fromkeys(spec["fields"], 1)} for p, _ in storage.periods(spec, now)
+    }
+    checks = {
+        p: {"checked": (now - timedelta(days=8)).isoformat(), "found": True} for p in known
+    }
+    del known["2026-11"]["values"]["core_cpi_yoy"]
+    known["2026-11"]["unread"] = ["core_cpi_yoy"]
+    assert not storage.due_ranges(checks, spec, known, now)
+    del known["2026-11"]["values"]["services_yoy"]
+    assert [list(g) for g in storage.due_ranges(checks, spec, known, now)] == [["2026-11"]]
 
 
 def test_dropped_row_is_a_gap_but_an_unreadable_one_stops_the_release() -> None:

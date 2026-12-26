@@ -513,10 +513,14 @@ def test_a_figure_given_up_is_no_measure_for_the_next_year() -> None:
     assert updates["2026-11"] == rows["2026-11"]
 
 
-def test_a_release_with_a_gap_is_not_a_failed_download(tmp_path, monkeypatch) -> None:
+def test_a_release_with_a_gap_is_not_a_failed_download(tmp_path, monkeypatch, capsys) -> None:
     result = {
         "errors": {"mof_fiscal": "gap", "pbc_money": "HTTP 403；gap", "mof_debt": "HTTP 403"},
         "gaps": {"mof_fiscal": "gap", "pbc_money": "gap"},
     }
     monkeypatch.setattr(cli, "refresh", lambda *_, **__: result)
     assert cli.refresh_due(tmp_path) == ["cn_official/mof_debt", "cn_official/pbc_money"]
+    monkeypatch.setattr(cli, "execute", lambda *_, **__: result)
+    assert cli.main(["update"]) == 1
+    result["errors"] = dict(result["gaps"])
+    assert cli.main(["update"]) == 0 and "gap" in capsys.readouterr().out

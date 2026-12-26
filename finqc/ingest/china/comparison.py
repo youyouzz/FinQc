@@ -22,6 +22,8 @@ from unicodedata import normalize
 UNREAD = "原文有同比，未能识别"
 UNREAD_ITEM = "原文有此项，句式不同，未能识别"
 MISMATCH = "公布值与库内上年值不符，未采用，请核对原文"
+#: Fields that are left out for a reason of their own.
+_WHY = {"core_cpi_yoy": "原文没有一句写明本期月份的核心 CPI 同比，未采用"}
 
 #: Percentage points by which an announced growth may miss the one worked out from the two
 #: stored amounts. In the six fiscal releases on file (2025-03 to 2026-11) the total, the central
@@ -150,7 +152,10 @@ def gap(row: Mapping, *fields: str | None) -> str | None:
     if not set(row.get("mismatch", ())).isdisjoint(fields):
         return MISMATCH
     unread = set(row.get("unread", ())).intersection(fields)
-    return (UNREAD if any("_yoy" in f for f in unread) else UNREAD_ITEM) if unread else None
+    if not unread:
+        return None
+    own = next((_WHY[f] for f in fields if f in unread and f in _WHY), None)
+    return own or (UNREAD if any("_yoy" in f for f in unread) else UNREAD_ITEM)
 
 
 def _half_unit(amount: float) -> float:
