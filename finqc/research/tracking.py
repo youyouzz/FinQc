@@ -10,6 +10,7 @@ Rules:
 - The current judgement of a thread is its latest note at the cutoff. An "open" one is due when its
   ``next_review`` has come or, without a date, after ``IDLE_DAYS`` without a new record. The local
   universe file may set another number as ``idle_days``. The weekly brief and ``due`` share this rule.
+  ``due --as-of`` takes the number that was known then, from that file or from the packet of the time.
   ``due`` also lists what waits for a ``next_event`` without a date, marked as not due yet.
 - ``created_at`` is the real clock at writing time and cannot be supplied. Reads keep only packets
   and notes made by the cutoff, through ``archive.records`` and ``pit.local_record``.
@@ -139,6 +140,23 @@ def idle_limit(universe: dict[str, Any]) -> int:
     if type(value) is not int or value < 1:
         raise ValueError("idle_days must be a positive whole number")
     return value
+
+
+def limit_at(folder: Path, when: datetime) -> tuple[int, str | None]:
+    """The idle limit as known at the cutoff, and a note where nothing recorded it.
+
+    The local file counts if it already stood then. Later, only the packets can tell."""
+    local = folder / UNIVERSE
+    if not local.exists():
+        return IDLE_DAYS, None
+    if local.stat().st_mtime <= when.timestamp():
+        return idle_limit(pit.local_record(local, when)), None
+    packet = archive.previous(folder, KIND, when) or {}
+    if limit := packet.get("tracking", {}).get("idle_limit"):
+        return limit, None
+    return IDLE_DAYS, (
+        f"no idle limit on record at the cutoff, using the default of {IDLE_DAYS} days"
+    )
 
 
 def standing(
@@ -412,9 +430,11 @@ def main(argv: list[str] | None = None) -> int:
             result = history(folder, _cutoff(args.as_of), args.instrument)
         else:
             day = date.fromisoformat(args.on) if args.on else None
-            local = folder / UNIVERSE
-            universe = pit.local_record(local, _now()) if local.exists() else {}
-            result = due(folder, _cutoff(args.as_of), day, idle_limit(universe))
+            when = _cutoff(args.as_of)
+            limit, note = limit_at(folder, when)
+            if note:
+                print(f"note: {note}", file=sys.stderr)
+            result = due(folder, when, day, limit)
     except json.JSONDecodeError:
         return _fail("invalid JSON")
     except PermissionError as exc:

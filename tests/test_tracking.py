@@ -407,7 +407,7 @@ def test_retired_security_can_only_continue_earlier_questions(
 
 
 def test_undated_questions_come_due_when_idle(
-    folder: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    folder: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     name = packet(folder, 0, {"us-aapl": AAPL, "us-xom": XOM})
     entry = {"snapshot": name, "instrument_id": "us-aapl"}
@@ -438,20 +438,55 @@ def test_undated_questions_come_due_when_idle(
     write(folder, monkeypatch, 29.5, follows=a["id"], thesis="checked", **entry)
     assert due(30) == [(event["id"], True, 28)]
 
-    # The command line reads the same local setting as the weekly brief.
+
+def test_due_uses_the_idle_limit_known_at_the_cutoff(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name = packet(folder, 0, {"us-aapl": AAPL})
+    note = write(folder, monkeypatch, 1, thesis="x", snapshot=name, instrument_id="us-aapl")
     universe = folder / tracking.UNIVERSE
-    command = ["due", "--as-of", at(20).isoformat()]
-    monkeypatch.setattr(tracking, "_now", lambda: datetime.now(LOCAL))
-    for days, expected in ((None, 1), (10, 2)):
-        config = {"as_of": "2020-01-01"} | ({"idle_days": days} if days else {})
+
+    def configure(days: Any, written: datetime | None = None) -> None:
+        config = {"as_of": "2020-01-01"} | ({"idle_days": days} if days is not None else {})
         universe.write_text(json.dumps(config))
-        assert tracking.main(command) == 0
-        rows = json.loads(capsys.readouterr().out)
-        assert sum(not r["next_review"] for r in rows) == expected
+        if written:
+            os.utime(universe, (written.timestamp(),) * 2)
+
+    def due(*args: str) -> tuple[bool, str]:
+        assert tracking.main(["due", *args]) == 0
+        out, err = capsys.readouterr()
+        return [r["id"] for r in json.loads(out)] == [note["id"]], err
+
+    monkeypatch.setattr(tracking, "_now", lambda: datetime.now(LOCAL))
+    past = ["--as-of", at(20).isoformat()]  # idle for 19 days
+    assert due(*past) == (False, "")  # no local file, so the rule itself
+    # Written after the cutoff, a setting says nothing about that day.
+    for days in (28, 7):
+        configure(days)
+        listed, note_on_limit = due(*past)
+        assert not listed and "28 days" in note_on_limit
+    # Without a cutoff it counts, like in the weekly brief.
+    assert due() == (True, "")
+    configure(90)
+    assert due() == (False, "")
+    # The packet of the time recorded its limit.
+    stamp = at(15)
+    snapshot = {"instruments": {"us-aapl": AAPL}, "tracking": {"idle_limit": 14}}
+    report = archive.publish(folder, "research", stamp, snapshot, "synthetic")
+    os.utime(report.with_name("snapshot.private.json"), (stamp.timestamp(),) * 2)
+    assert due(*past) == (True, "")
+    # The file itself is better evidence, if it already stood then.
+    configure(10, at(18))
+    assert due(*past) == (True, "")
+    configure(25, at(18))
+    assert due(*past) == (False, "")
+    # `--on` moves the planned day only.
+    assert due(*past, "--on", at(27).date().isoformat()) == (True, "")
     for bad in (0, -1, 2.5, "28", True):
-        universe.write_text(json.dumps({"as_of": "2020-01-01", "idle_days": bad}))
-        assert tracking.main(command) == 2
-        assert "idle_days" in capsys.readouterr().err
+        configure(bad, at(18))
+        for command in (["due"], ["due", *past]):
+            assert tracking.main(command) == 2
+            assert "idle_days" in capsys.readouterr().err
 
 
 def test_a_thread_needs_one_way_to_be_wrong(
