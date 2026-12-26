@@ -127,6 +127,24 @@ def test_unusable_base_and_missing_amount_stay_blank():
     assert "其他制造（含修理、废弃资源）|—|—|—|—|" in text
 
 
+def test_the_paragraph_on_unrated_divisions_fits_the_table_above_it():
+    named = (
+        "\n制造业里原表未列可比同比的行业：石油、煤炭及其他燃料加工业。所在的组拉动留空，"
+    )
+    *rows, method, unrated = report._profit_distribution(profits())
+    assert rows[-1].startswith("|未列拉动的组") and not rows[-1].endswith("|—|")
+    assert "末行的金额是尾差" in method
+    assert unrated == named + "该组全部行业的增量都在末行。"
+
+    # Without one amount there is no last row, without the total's growth it has no pull.
+    for lost in ("profit_41_ytd", "profit_ytd_yoy"):
+        v = profits()
+        del v[lost]
+        *rows, method, unrated = report._profit_distribution(v)
+        assert rows[-1].endswith("|—|") and "末行" not in method
+        assert unrated == named + "本期不列拉动的余数，该组的增量没有单独列出。"
+
+
 def test_the_rest_of_the_profit_table_names_whole_groups():
     v = profits()
     for code in ("12", "31", "39"):

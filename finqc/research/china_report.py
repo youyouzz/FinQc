@@ -742,7 +742,7 @@ def _profit_distribution(v):
         "组内有行业反推不出基数时，该组拉动留空。"
         + (
             "末行的金额是尾差，拉动是全部工业减去已列各组的余数，包含未列拉动的各组全部行业和舍入差。"
-            if last
+            if last and denominator
             else ""
         )
     )
@@ -758,7 +758,12 @@ def _profit_distribution(v):
         yield (
             "\n制造业里原表未列可比同比的行业："
             + "；".join(unrated)
-            + "。所在的组拉动留空，该组全部行业的增量都在末行。"
+            + "。所在的组拉动留空，"
+            + (
+                "该组全部行业的增量都在末行。"
+                if last and denominator
+                else "本期不列拉动的余数，该组的增量没有单独列出。"
+            )
         )
 
 
