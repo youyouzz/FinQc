@@ -289,3 +289,63 @@ def test_survey_delayed_february_is_not_dated_as_month_end():
         "nbs_profit",
         date(2026, 12, 31),
     )
+
+
+@pytest.mark.parametrize(
+    "phrase, expected",
+    [
+        ("由上月下降1.5%转为增长20.4%", 20.4),
+        ("由上月增长2.8%转为下降1.5%", -1.5),
+        ("由负转正，增长4.9%", 4.9),
+        ("由正转负，同比下降1.6%", -1.6),
+        ("由上月增长2%转为持平", 0),
+        ("持平", 0),
+        ("下降4.3%，降幅比上月收窄1.2个百分点", -4.3),
+        ("增长5.1%，增速比上月回落1.2个百分点", 5.1),
+        ("降幅较上月收窄0.8个百分点，下降1.1%", -1.1),
+        ("由负转正", None),
+        ("增速加快2.5个百分点", None),
+        ("增速回落2.5个百分点", None),
+        ("降幅收窄1.2个百分点", None),
+        ("由上月下降1.5%转为正增长", None),
+        ("低于上月，汽车制造业增长6.8%", None),
+        ("增长约两成", None),
+        ("增长2.5个百分点", None),
+    ],
+)
+def test_monthly_profit_takes_only_the_current_signed_rate(phrase, expected):
+    text = profit().replace("利润同比下降3.7%", "利润同比" + phrase)
+    v = nbs._profit(text, OCT)
+    assert v.get("profit_yoy") == expected
+    assert v["profit_ytd_yoy"] == 5.3 and v["profit_39_ytd"] == 10
+    assert storage.missing_fields(FEEDS["nbs_profit"], "2026-10", v) == (
+        ["profit_yoy"] if expected is None else []
+    )
+
+
+def test_annual_profit_comparisons_and_unknown_change():
+    body = (
+        profit(12, True)
+        .replace("同比提高", "比上年提高")
+        .replace("同比持平", "比上年末上升0.3个百分点")
+        .replace("同比下降1.9%", "比上年末下降1.9%")
+        .replace("，增长4.5%", "，比上年增长4.5%")
+        .replace("同比减少", "比上年末减少")
+        .replace("同比增加", "比上年增加")
+    )
+    v = nbs._profit(body, date(2026, 12, 31))
+    assert v["profit_margin_yoy_change"] == 0.23 and v["debt_ratio_yoy_change"] == 0.3
+    assert v["receivables_yoy"] == -1.9 and v["finished_inventory_yoy"] == 4.5
+    assert (
+        v["receivable_days_yoy_change"] == 1.4
+        and v["inventory_days_yoy_change"] == -0.2
+    )
+    assert v["profit_yoy"] == -3.7
+    partial = nbs._profit(
+        body.replace("比上年提高0.23个百分点", "比上年略有提高"), date(2026, 12, 31)
+    )
+    assert (
+        partial.pop("profit_margin") == 5.2
+        and "profit_margin_yoy_change" not in partial
+    )
+    assert len(partial) == len(v) - 2

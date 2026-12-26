@@ -183,7 +183,7 @@ FEEDS: dict[str, dict[str, Any]] = {
         | {f"{m:02}": tuple(_BREADTH) for m in range(3, 13)},
     },
     "nbs_profit": {
-        "version": "nbs_profit@1",
+        "version": "nbs_profit@2",
         "freq": "M",
         "lag": 27,
         "history": 13,
@@ -359,19 +359,33 @@ def _pmi(page: str, last: date) -> dict[date, dict[str, float]]:
     return values
 
 
-def _change(body: str, prefix: str, unit: str) -> re.Match:
-    change = rf"(?:持平|(增长|上升|提高|增加|下降|降低|减少)(\d+(?:\.\d+)?){unit})"
-    match = re.search(prefix + change, body)
-    if not match:
-        raise ValueError(f"统计局工业利润稿同比或单位未识别：{prefix}")
-    return match
-
-
-def _signed(match: re.Match) -> float:
-    direction, amount = match.groups()[-2:]
-    if not direction:
+def _change(text: str, unit: str) -> float | None:
+    if re.match(r"持平(?=[，。；]|$)", text):
         return 0.0
-    return float(amount) * (-1 if direction in ("下降", "降低", "减少") else 1)
+    match = re.match(
+        r"(增长|上升|提高|增加|下降|降低|减少)(\d+(?:\.\d+)?)(%|天|个百分点)", text
+    )
+    if not match:
+        return None
+    if match[3] != unit:
+        if unit == "%":
+            return None
+        raise ValueError("统计局工业利润稿同比单位变化")
+    return float(match[2]) * (-1 if match[1] in ("下降", "降低", "减少") else 1)
+
+
+def _monthly_profit(body: str, month: int) -> float | None:
+    # Only the signed rate for this month is a level. Never search past an
+    # unrecognised clause for a rate that may belong to another industry.
+    prefix = (
+        rf"(?<![\d-]){month}月份?，(?:受[^。；]*?影响，)?(?:全国)?规模以上工业企业利润(?:总额)?"
+        r"(?:同比|与上年同期(?=持平))"
+        r"(?:由上月(?:(?:增长|下降)\d+(?:\.\d+)?%|持平)转为"
+        r"|由(?:负转正|正转负|增转降|降转增)，(?:同比)?"
+        r"|(?:增速|降幅|增幅)(?:比上月|较上月)?(?:加快|回落|收窄|扩大)\d+(?:\.\d+)?个百分点，(?:同比)?)?"
+    )
+    match = re.search(prefix, body)
+    return _change(body[match.end() :], "%") if match else None
 
 
 def _profit(page: str, last: date) -> dict[str, float]:
@@ -409,16 +423,21 @@ def _profit(page: str, last: date) -> dict[str, float]:
         values[key + "_yoy"] = _number(growth)
 
     body = _text(page)
-    if m != 2:
-        prefix = rf"(?<![\d-]){m}月份?，(?:受[^。]*?影响，)?(?:全国)?规模以上工业企业利润(?:总额)?同比"
-        values["profit_yoy"] = _signed(_change(body, prefix, "%"))
+    if m != 2 and (rate := _monthly_profit(body, m)) is not None:
+        values["profit_yoy"] = rate
+    comparison = r"(?:同比|比上年(?:同期|末)?)" if m == 12 else "(?:同比)"
     for key, name in (
         ("receivables", "应收账款"),
         ("finished_inventory", "产成品存货"),
     ):
-        match = _change(body, name + r"(?:为)?(\d+(?:\.\d+)?)万亿元，(?:同比)?", "%")
+        match = re.search(
+            name + r"(?:为)?(\d+(?:\.\d+)?)万亿元，" + comparison + "?", body
+        )
+        if not match:
+            raise ValueError(f"统计局工业企业余额或单位未识别：{name}")
         values[key] = _number(match[1])
-        values[key + "_yoy"] = _signed(match)
+        if (rate := _change(body[match.end() :], "%")) is not None:
+            values[key + "_yoy"] = rate
 
     levels = _named(ratios[3:], len(ratios[0]))["总计"]
     for key, name, unit in (
@@ -434,14 +453,13 @@ def _profit(page: str, last: date) -> dict[str, float]:
         if ratios[1][col] not in dates or ratios[2][col] != f"({unit})":
             raise ValueError(f"统计局工业效益表统计期或单位变化：{name}")
         values[key] = _number(levels[col])
-        match = _change(
-            body,
-            name + rf"为(\d+(?:\.\d+)?){unit}，同比",
-            "个百分点" if unit == "%" else "天",
-        )
-        if _number(match[1]) != values[key]:
-            raise ValueError(f"统计局工业效益正文与附表不符：{name}")
-        values[key + "_yoy_change"] = _signed(match)
+        match = re.search(name + rf"为(\d+(?:\.\d+)?){unit}，" + comparison, body)
+        if match:
+            if _number(match[1]) != values[key]:
+                raise ValueError(f"统计局工业效益正文与附表不符：{name}")
+            delta = _change(body[match.end() :], "个百分点" if unit == "%" else "天")
+            if delta is not None:
+                values[key + "_yoy_change"] = delta
     return values
 
 
