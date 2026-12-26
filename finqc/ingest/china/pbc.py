@@ -1,4 +1,4 @@
-"""人民银行调查统计司月报。社融仅取金融统计报告中直接披露的存量。
+"""人民银行金融统计报告及金融机构人民币信贷收支表。
 
 Migrated from PersonalAgent `sources/macro/pbc.py`.
 """
@@ -9,6 +9,7 @@ import re
 from calendar import monthrange
 from collections.abc import Callable, Iterator
 from datetime import date
+from html import unescape
 from html.parser import HTMLParser
 from typing import Any
 from unicodedata import normalize
@@ -32,6 +33,32 @@ FEEDS: dict[str, dict[str, Any]] = {
             "deposits": ("人民币存款余额", "万亿元", "money"),
             "deposits_yoy": ("人民币存款余额同比", "%", "money"),
             "household_loans_ytd": ("住户人民币贷款年内累计增减", "万亿元", "debt"),
+            "hh_short_ytd": ("住户人民币短期贷款累计增减", "万亿元", "debt"),
+            "hh_ml_ytd": ("住户人民币中长期贷款累计增减", "万亿元", "debt"),
+            "hh_deposits_ytd": ("住户人民币存款累计增减", "万亿元", "money"),
+            "nonbank_deposits_ytd": (
+                "非银行业金融机构人民币存款累计增减",
+                "万亿元",
+                "money",
+            ),
+            "corp_loans_ytd": ("企（事）业单位人民币贷款累计增减", "万亿元", "debt"),
+            "corp_short_ytd": ("企（事）业单位短期贷款累计增减", "万亿元", "debt"),
+            "corp_ml_ytd": ("企（事）业单位中长期贷款累计增减", "万亿元", "debt"),
+            "bills_ytd": ("企（事）业单位票据融资累计增减", "万亿元", "debt"),
+            "tsf_flow_ytd": ("社会融资规模累计增量", "万亿元", "debt"),
+            "gov_bond_net_ytd": ("政府债券累计净融资", "万亿元", "debt"),
+            "gov_bond_net_yoy_diff": (
+                "政府债券累计净融资同比增减（公报）",
+                "亿元",
+                "debt",
+            ),
+            "real_rmb_loans_ytd": (
+                "对实体经济发放的人民币贷款累计增减",
+                "万亿元",
+                "debt",
+            ),
+            "corp_bond_net_ytd": ("企业债券累计净融资", "万亿元", "debt"),
+            "equity_ytd": ("非金融企业境内股票融资（累计）", "万亿元", "debt"),
             "tsf": ("社会融资规模存量", "万亿元", "debt"),
             "tsf_yoy": ("社会融资规模存量同比", "%", "debt"),
             "gov_bonds": ("社融中政府债券余额", "万亿元", "debt"),
@@ -40,7 +67,24 @@ FEEDS: dict[str, dict[str, Any]] = {
             "interbank_rate": ("同业拆借月加权平均利率", "%", "money"),
             "repo_rate": ("质押式回购月加权平均利率", "%", "money"),
         },
-    }
+    },
+    "pbc_household": {
+        "lag": 12,
+        "freq": "M",
+        "history": 13,
+        "fields": {
+            "hh_deposits": ("住户存款余额", "亿元", "money"),
+            "hh_demand": ("住户活期存款余额", "亿元", "money"),
+            "hh_time_other": ("住户定期及其他存款余额", "亿元", "money"),
+            "hh_loans": ("住户贷款余额", "亿元", "debt"),
+            "hh_short": ("住户短期贷款余额", "亿元", "debt"),
+            "hh_short_consumer": ("住户短期消费贷款余额", "亿元", "debt"),
+            "hh_short_operating": ("住户短期经营贷款余额", "亿元", "debt"),
+            "hh_ml": ("住户中长期贷款余额", "亿元", "debt"),
+            "hh_ml_consumer": ("住户中长期消费贷款余额", "亿元", "debt"),
+            "hh_ml_operating": ("住户中长期经营贷款余额", "亿元", "debt"),
+        },
+    },
 }
 
 _MONTHS = {"一季度": 3, "第一季度": 3, "上半年": 6, "前三季度": 9, "全年": 12, "": 12}
@@ -104,6 +148,74 @@ def _url(path: str) -> str:
     return url
 
 
+def _flows(text: str, when: date) -> dict[str, float]:
+    # Only January's monthly figure is also a year-to-date figure.
+    months = (*"一二三四五六七八九十", "十一", "十二")
+    spans = [f"前{months[when.month - 1]}个月"]
+    spans.extend(k for k, m in _MONTHS.items() if k and m == when.month)
+    if when.month == 1:
+        spans.append("1月份?")
+    elif when.month == 2:
+        spans.append("前两个月")
+    span = "(?:" + "|".join(spans) + ")"
+    values: dict[str, float] = {}
+
+    def read(key, section, label, sign="(增加|减少)", unit="万亿元"):
+        match = re.search(label + sign + _NUMBER + "(万?亿元)", section)
+        if match:
+            value = float(match[2])
+            if match[3] != unit:
+                value = value / 10000 if unit == "万亿元" else round(value * 10000, 6)
+            values[key] = -value if match[1] in ("减少", "-", "−", "少") else value
+
+    cumulative = "(?:累计)?" if when.month == 1 else "累计"
+    flow = re.search(
+        f"{when.year}年"
+        + span
+        + "社会融资规模增量"
+        + cumulative
+        + r"为([\d.]+万?亿元[^。]*。其中,[^。]+)",
+        text,
+    )
+    if flow:
+        body = flow[1]
+        read("tsf_flow_ytd", body, "^", "([-−+]?)")
+        read("real_rmb_loans_ytd", body, "对实体经济发放的人民币贷款")
+        for key, label in (
+            ("corp_bond_net_ytd", "企业债券净融资"),
+            ("gov_bond_net_ytd", "政府债券净融资"),
+            ("equity_ytd", "非金融企业境内股票融资"),
+        ):
+            read(key, body, label + "为?", "([-−+]?)")
+        # Use the announced difference: subtracting rounded totals loses precision.
+        read(
+            "gov_bond_net_yoy_diff",
+            body,
+            r"政府债券净融资[^,;]*,同比",
+            "(多|少)",
+            "亿元",
+        )
+
+    # A department paragraph may omit the year, but must not describe last year.
+    span = rf"(?<!\d)(?<!\d{{4}}年)(?:{when.year}年)?" + span
+    change = r"(?:增加|减少)[\d.]+万?亿元。"
+    loans = re.search(span + "人民币贷款" + change + r"分部门看,(住户贷款[^。]+)", text)
+    if loans:
+        household, _, corporate = loans[1].partition("企(事)业单位贷款")
+        read("household_loans_ytd", household, "^住户贷款")
+        corporate = corporate.partition(";")[0]
+        read("corp_loans_ytd", corporate, "^")
+        read("bills_ytd", corporate, "票据融资")
+        for key, section in (("hh", household.partition(";")[0]), ("corp", corporate)):
+            read(key + "_short_ytd", section, "短期贷款")
+            read(key + "_ml_ytd", section, "中长期贷款")
+    deposits = re.search(span + "人民币存款" + change + r"其中,([^。]+)", text)
+    if deposits:
+        read("hh_deposits_ytd", deposits[1], "住户存款")
+        read("nonbank_deposits_ytd", deposits[1], "非银行业金融机构存款")
+    return values
+
+
 def _values(page: _Page, when: date) -> dict[str, float]:
     title = page.meta.get("ArticleTitle")
     if title and _report(title) != when:
@@ -134,16 +246,7 @@ def _values(page: _Page, when: date) -> dict[str, float]:
                 )
     if "m2" not in values:
         raise ValueError("央行金融统计报告未找到M2余额")
-    # 只采集有年内累计时间说明的住户增减，亿元统一换为万亿元。
-    change = re.search(
-        r"(?<!\d)(?:1月份?|前[一二两三四五六七八九十]+个月|一季度|上半年|前三季度|全年)"
-        r"人民币贷款(?:增加|减少)[\d.]+万?亿元。分部门看,住户贷款"
-        r"(增加|减少)" + _NUMBER + "(万?亿元)",
-        text,
-    )
-    if change:
-        amount = float(change[2]) / (10000 if change[3] == "亿元" else 1)
-        values["household_loans_ytd"] = -amount if change[1] == "减少" else amount
+    values.update(_flows(text, when))
     for key, pattern in (
         ("fx_reserves", "国家外汇储备余额为?" + _NUMBER + "万亿美元"),
         ("interbank_rate", "同业拆借月?加权平均利率为" + _NUMBER + "%"),
@@ -155,10 +258,141 @@ def _values(page: _Page, when: date) -> dict[str, float]:
     return values
 
 
+_CREDIT_INDEX = "https://www.pbc.gov.cn/diaochatongjisi/116219/116319/index.html"
+_CREDIT_TITLE = "金融机构人民币信贷收支表"
+_ROWS = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.DOTALL | re.IGNORECASE)
+_CELLS = re.compile(r"<td\b[^>]*>(.*?)</td>", re.DOTALL | re.IGNORECASE)
+
+
+def _plain(fragment: str) -> str:
+    return "".join(unescape(re.sub(r"<[^>]+>", "", fragment)).split())
+
+
+def _credit_table(html: str, year: int) -> dict[date, dict[str, float]]:
+    rows = [[_plain(c) for c in _CELLS.findall(row)] for row in _ROWS.findall(html)]
+    rows = [r for r in rows if r and any(r)]
+    if not any(r[0] == _CREDIT_TITLE for r in rows) or not any(
+        "单位：亿元" in r for r in rows
+    ):
+        raise ValueError("央行信贷收支表名称或单位不符")
+    header = next((r for r in rows if r[0].startswith("项目")), [])
+    if header[1:13] != [f"{year}.{m:02}" for m in range(1, 13)]:
+        raise ValueError("央行信贷收支表月份不符")
+
+    def block(fields):
+        labels = list(fields.values())
+        starts = [i for i, row in enumerate(rows) if row[0].startswith(labels[0])]
+        if len(starts) != 1:
+            raise ValueError(f"央行信贷收支表缺少或重复列示{labels[0]}")
+        part = rows[starts[0] : starts[0] + len(labels)]
+        if len(part) != len(labels) or any(
+            not r[0].startswith(label) or len(r) < 13 for r, label in zip(part, labels)
+        ):
+            raise ValueError(f"央行信贷收支表{labels[0]}分项不符")
+        return dict(zip(fields, part, strict=True))
+
+    # Consumption and operating loans repeat under both maturities.
+    fields = block(
+        {
+            "hh_deposits": "1.住户存款",
+            "hh_demand": "（1）活期存款",
+            "hh_time_other": "（2）定期及其他存款",
+        }
+    ) | block(
+        {
+            "hh_loans": "1.住户贷款",
+            "hh_short": "（1）短期贷款",
+            "hh_short_consumer": "消费贷款",
+            "hh_short_operating": "经营贷款",
+            "hh_ml": "（2）中长期贷款",
+            "hh_ml_consumer": "消费贷款",
+            "hh_ml_operating": "经营贷款",
+        }
+    )
+    result = {}
+    for month in range(1, 13):
+        cells = {key: row[month] for key, row in fields.items()}
+        if not any(cells.values()):
+            continue
+        if any(not re.fullmatch(_NUMBER, c) for c in cells.values()):
+            raise ValueError("央行住户存贷款金额缺失或格式异常")
+        amounts = {key: float(c) for key, c in cells.items()}
+        for total, a, b in (
+            ("hh_deposits", "hh_demand", "hh_time_other"),
+            ("hh_loans", "hh_short", "hh_ml"),
+            ("hh_short", "hh_short_consumer", "hh_short_operating"),
+            ("hh_ml", "hh_ml_consumer", "hh_ml_operating"),
+        ):
+            # Each amount is rounded to the nearest 0.01 hundred million yuan.
+            if abs(amounts[total] - amounts[a] - amounts[b]) >= 0.015:
+                raise ValueError("央行住户存贷款分项与合计不符")
+        day = date(year, month, monthrange(year, month)[1])
+        result[day] = amounts
+    if not result:
+        raise ValueError("央行住户存贷款无有效月份")
+    return result
+
+
+def _household(
+    start: date, end: date, get: Callable[..., Any]
+) -> Iterator[dict[str, Any]]:
+    # The navigation tree links to each year's directory, including older numeric paths.
+    links = re.findall(
+        r"""href=['"](/diaochatongjisi/116219/116319/[\w/]+/index\.html)['"][^>]*>\s*([^<]+?)\s*</a>""",
+        get(_CREDIT_INDEX),
+    )
+    years = {
+        int(label[:4]): path
+        for path, label in links
+        if re.fullmatch(r"\d{4}年统计数据", label)
+    }
+    if not years:
+        raise ValueError("未识别央行统计数据年度目录")
+    for year in range(end.year, start.year - 1, -1):
+        if year > max(years):
+            continue
+        base = years[year].removesuffix("index.html")
+        paths = {
+            path
+            for path, label in links
+            if path.startswith(base) and label == "金融机构信贷收支统计"
+        }
+        if len(paths) != 1:
+            raise ValueError(f"未识别央行{year}年金融机构信贷收支统计目录")
+        index = get(urljoin(_CREDIT_INDEX, paths.pop()))
+        tables = [
+            row for row in _ROWS.findall(index) if _plain(row).startswith(_CREDIT_TITLE)
+        ]
+        if len(tables) != 1:
+            raise ValueError("未识别唯一的金融机构人民币信贷收支表")
+        link = re.search(
+            r"""href=['"](/diaochatongjisi/attachDir/\d{4}/\d{2}/(\d{8})\d+\.htm)['"]""",
+            tables[0],
+        )
+        if not link:
+            raise ValueError("央行信贷收支表缺少带日期的 HTM 链接")
+        url = urljoin(_CREDIT_INDEX, link[1])
+        published = date.fromisoformat(link[2])
+        data = _credit_table(get(url, encoding="gb18030"), year)
+        if max(data) > published:
+            raise ValueError("央行信贷收支表版本日期早于观测期末")
+        for day, values in data.items():
+            if start <= day <= end:
+                yield {
+                    "period": day.strftime("%Y-%m"),
+                    "published": published.isoformat(),
+                    "url": url,
+                    "values": values,
+                }
+
+
 def fetch(
     feed_id: str, start: date, end: date, get: Callable[..., Any]
 ) -> Iterator[dict[str, Any]]:
     """Filter by observation month-end, not the publication day in the following month."""
+    if feed_id == "pbc_household":
+        yield from _household(start, end, get)
+        return
     url: str | None = INDEX
     seen = set()
     while url:

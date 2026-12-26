@@ -39,6 +39,7 @@ _INDUSTRY_TITLES = {
 TITLES = {
     "safe_fx": "美元与港元",
     "safe_reserves": "外汇储备",
+    "safe_gold": "黄金储备",
     "safe_flows": "银行结售汇",
     "nbs_year": "人口",
     "nbs_quarter": "经济与居民收入",
@@ -46,6 +47,7 @@ TITLES = {
     "nbs_property": "房企到位资金与二手房网签",
     "nbs_home_prices": "70 城住宅价格",
     "pbc_money": "货币与信用",
+    "pbc_household": "住户人民币存贷款余额",
     "mof_debt": "地方政府债务",
     "mof_fiscal": "财政与税收",
     "customs_trade": "货物贸易",
@@ -247,6 +249,88 @@ def home_prices(rows: dict):
     yield "\n2026 年 1 月起改用 2025 年基期和新权数，更早的期次没有接入。"
 
 
+def _spending_table(rows: dict, p: str):
+    year, month = map(int, p.split("-"))
+    if month < 2:
+        return
+
+    def endpoint(key, m):
+        label = f"{year}-{m:02}"
+        current = rows.get(label, {}).get("values", {})
+        prior = rows.get(forward(label, -1), {}).get("values", {})
+        raw, announced = change(rows, key, label), current.get(key + "_yoy")
+        if raw is None or not _number(announced) or abs(raw - announced) > 0.1 + 1e-9:
+            return current.get(key), None
+        return current[key], prior[key]
+
+    def spending(key, first, last):
+        # Both endpoints must pass the cumulative base check before differencing.
+        value, base = endpoint(key, last)
+        if not _number(value):
+            return "—"
+        rate = None
+        if first == 1:
+            rate = rows[p]["values"].get(key + "_yoy")
+        else:
+            before, old = endpoint(key, first - 1)
+            if not _number(before):
+                return "—"
+            value -= before
+            if base is not None and old is not None and base > old:
+                rate = growth(value, base - old)
+        shown = f"{rate:+.1f}%" if _number(rate) else "—"
+        return f"{value:,.0f}（{shown}）"
+
+    if month == 2:
+        periods = [(1, 2)]
+        yield "1—2 月合并发布，单位为亿元，括号内为公报累计同比。"
+    else:
+        periods = [(month, month)]
+        if month >= 4:
+            periods = [(month - 1, month - 1), (month, month), (month - 1, month)]
+        yield (
+            "支出按累计原值差分，单位为亿元，括号内为重算同比。"
+            "基数缺失或非正、公报累计同比缺失，或任一端累计同比与公报相差超过 0.1 个百分点时，"
+            "不列重算同比。1—2 月合并发布。政府性基金预算支出可能含银行注资。"
+        )
+    lines = [
+        "|统计期|全国一般公共预算|全国政府性基金预算|其中地方基金预算|",
+        "|---|---:|---:|---:|",
+    ]
+    for first, last in periods:
+        label = f"{year}-{first:02}" + (
+            f" 至 {last:02} 月合计" if first != last else ""
+        )
+        cells = [
+            spending(key, first, last)
+            for key in ("fiscal_spending", "fund_spending", "local_fund_spending")
+        ]
+        lines.append(f"|{label}|" + "|".join(cells) + "|")
+    yield "\n".join(lines)
+
+
+def _balance_table(spec: dict, rows: dict, p: str) -> str:
+    year, month = map(int, p.split("-"))
+    previous = f"{year}-{month - 1:02}" if month > 1 else f"{year - 1}-12"
+    table = ["|指标|本月末|上月末|较上月增减|上年同期|", "|---|---:|---:|---:|---:|"]
+    prior = rows.get(previous, {}).get("values", {})
+    annual = rows.get(forward(p, -1), {}).get("values", {})
+    for key, (name, unit, _) in spec["fields"].items():
+        value = rows[p]["values"].get(key)
+        if not _number(value):
+            continue
+        old = prior.get(key)
+        cells = [
+            f"{name}（{unit}）",
+            fmt(value),
+            fmt(old) if _number(old) else "—",
+            f"{value - old:+,.2f}" if _number(old) else "—",
+            fmt(annual[key]) if _number(annual.get(key)) else "—",
+        ]
+        table.append("|" + "|".join(cells) + "|")
+    return "\n".join(table)
+
+
 def insights(feed: str, rows: dict):
     p = max(rows)
     v = rows[p]["values"]
@@ -261,11 +345,15 @@ def insights(feed: str, rows: dict):
     if feed == "nbs_home_prices":
         yield from home_prices(rows)
     if has("settled", "sold"):
-        diff = v["settled"] - v["sold"]
-        yield (
-            f"当月银行结汇减售汇为 **{diff:+,.0f} 亿元**。"
-            "这个差额还受企业结汇时点影响，无法单独推断资本流动。"
-        )
+        text = f"{p} 银行结售汇差额 **{v['settled'] - v['sold']:+,.0f} 亿元**"
+        if has("receipts", "payments"):
+            text += (
+                f"，银行代客涉外收付款差额 **{v['receipts'] - v['payments']:+,.0f} 亿元**。"
+                "结售汇含银行自身和客户，按兑换时点统计。涉外收付款只计代客业务，按收付时点统计"
+            )
+        yield text + "。"
+    if feed == "safe_gold":
+        yield "来源为国家外汇管理局《官方储备资产》。数量和美元价值分别列示，仅供本机研究。"
     if has("reserves"):
         yield f"月末外储 {v['reserves']:,.0f} 亿美元，汇率折算和资产价格变化也会影响余额。"
     if has("births", "deaths", "population") and v["population"] > 0:
@@ -401,16 +489,33 @@ def insights(feed: str, rows: dict):
             f"社融存量中政府债券占 {100 * v['gov_bonds'] / v['tsf']:.1f}%。"
             "此余额已包含地方政府债券，不与地方债务余额相加。"
         )
+    if (
+        has("tsf_flow_ytd", "gov_bond_net_ytd", "gov_bond_net_yoy_diff")
+        and v["tsf_flow_ytd"] > 0
+    ):
+        yield (
+            f"截至 {p}，年内社融增量 {fmt(v['tsf_flow_ytd'])} 万亿元，"
+            f"其中政府债券净融资 {fmt(v['gov_bond_net_ytd'])} 万亿元，"
+            f"占 {100 * v['gov_bond_net_ytd'] / v['tsf_flow_ytd']:.1f}%，"
+            f"政府债券净融资同比 {v['gov_bond_net_yoy_diff']:+,.0f} 亿元（公报）。"
+        )
+    if has("corp_loans_ytd"):
+        yield "企（事）业单位含机关团体。按部门列示的人民币贷款与社融中的实体贷款统计范围不同。"
+    if feed == "pbc_household":
+        yield "人民银行《金融机构人民币信贷收支表》按期限和用途分列月末余额。中长期消费贷款还包括住房贷款以外的消费贷款。"
     if has("local_refinancing", "local_issuance") and v["local_issuance"] > 0:
         yield (
-            f"再融资债券占当月地方债发行的 **{100 * v['local_refinancing'] / v['local_issuance']:.1f}%**，"
-            "续债情况还需对照到期本金。"
+            f"{p} 地方债发行 {fmt(v['local_issuance'])} 亿元，"
+            f"其中再融资债券 {fmt(v['local_refinancing'])} 亿元，"
+            f"占 {100 * v['local_refinancing'] / v['local_issuance']:.1f}%。"
         )
-    if has("local_debt"):
+    if has("issue_rate", "stock_rate"):
         yield (
-            f"若地方债余额的 20% 以低 50 个基点的利率重新定价，"
-            f"一年少付约 {v['local_debt'] * 0.2 * 0.005:,.1f} 亿元。该情景不减少本金。"
+            f"{p} 地方政府债券当月平均发行利率 {v['issue_rate']:.2f}%，"
+            f"月末存量平均利率 {v['stock_rate']:.2f}%。"
         )
+    if has("fiscal_spending", "fund_spending"):
+        yield from _spending_table(rows, p)
     if (
         has("fiscal_revenue", "fiscal_spending", "tax_revenue", "interest")
         and v["fiscal_revenue"] > 0
@@ -419,11 +524,6 @@ def insights(feed: str, rows: dict):
         yield (
             f"累计支出减收入为 **{spend - rev:,.0f} 亿元**，未计调入资金及结转，不能等同法定赤字。"
             f"税收占收入 {100 * v['tax_revenue'] / rev:.1f}%，付息占收入 {100 * interest / rev:.1f}%。"
-        )
-        yield (
-            f"同口径收入若减少 5%，付息与其他支出不变，收支差额将扩大 {rev * 0.05:,.0f} 亿元，"
-            f"付息占比升至 {100 * interest / (rev * 0.95):.1f}%。"
-            "卖地收入属于政府性基金预算，未并入这一计算。"
         )
     if has("exports", "imports"):
         yield (
@@ -660,6 +760,9 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
     if feed in ("safe_fx", "nbs_property", "nbs_home_prices"):  # own tables
         return lines[0] + "\n\n" + "\n".join(notes)
     lines += notes
+    if feed in ("pbc_household", "safe_gold"):
+        lines.append(_balance_table(spec, rows, p))
+        return "\n\n".join(lines)
     table = ["|指标|本期|上年同期|变动|", "|---|---:|---:|---:|"]
     prior = rows.get(forward(p, -1), {}).get("values", {})
     for key, (name, unit, _) in spec["fields"].items():
@@ -686,6 +789,15 @@ def section(feed: str, spec: dict, rows: dict, day: str) -> str:
                 delta = f"{v - old:+,.2f} {unit}"
             else:
                 delta = f"{growth(v, old):+.2f}%"
+        # Signed credit flows need absolute differences even with a positive base.
+        if feed == "pbc_money":
+            reported = row["values"].get("gov_bond_net_yoy_diff")
+            if key == "gov_bond_net_yoy_diff":
+                delta = "—"
+            elif key == "gov_bond_net_ytd" and _number(reported):
+                delta = f"{reported:+,.0f} 亿元（公布）"
+            elif key.endswith("_ytd") and old is not None:
+                delta = f"{v - old:+,.4f} {unit}"
         shown = fmt(old) if old is not None else "—"
         table.append(f"|{name}（{unit}）|{fmt(v)}|{shown}|{delta}|")
     lines.append("\n".join(table))

@@ -145,3 +145,67 @@ def test_reject_invalid_index() -> None:
     day = date(2025, 6, 30)
     with pytest.raises(ValueError):
         list(mof.fetch("mof_fiscal", day, day, lambda _: "<html>异常</html>"))
+
+
+def test_spending_functions_are_general_budget_ytd_and_growth_is_published() -> None:
+    text = (
+        "1-2月，全国一般公共预算收入9亿元，税收收入8亿元。"
+        "1-2月，全国一般公共预算支出15亿元，同比增长1.2%。"
+        "教育支出1亿元。科学技术支出2亿元。社会保障和就业支出3亿元。"
+        "卫生健康支出4亿元。节能环保支出5亿元。城乡社区支出6亿元。"
+        "农林水支出7亿元。交通运输支出8亿元。"
+        "1-2月，全国政府性基金预算支出4亿元，同比下降0.3%。"
+        "地方政府性基金预算支出2亿元，同比零增长。交通运输支出12亿元。"
+    )
+    day = date(2026, 2, 28)
+    values = mof._fiscal(text, day)
+    assert [values[key] for key in mof._SPENDING] == list(range(1, 9))
+    assert values["fiscal_spending_yoy"] == 1.2
+    assert values["fund_spending_yoy"] == -0.3
+    assert values["local_fund_spending_yoy"] == 0
+    assert "transport" not in mof._fiscal(text.replace("交通运输支出8亿元。", ""), day)
+
+
+def test_annual_spending_growth_uses_full_year_wording() -> None:
+    text = (
+        "2025年，全国一般公共预算收入90亿元，税收收入80亿元。"
+        "全国一般公共预算支出105亿元，比上年增长1%。"
+        "全国政府性基金预算支出40亿元，比上年下降5.3%。"
+        "地方政府性基金预算支出20亿元，比上年同期增长11.3%。"
+    )
+    day = date(2025, 12, 31)
+    values = mof._fiscal(text, day)
+    assert values["fiscal_spending_yoy"] == 1
+    assert values["fund_spending_yoy"] == -5.3
+    assert values["local_fund_spending_yoy"] == 11.3
+    multiple = mof._fiscal(text.replace("增长11.3%", "增长1.3倍"), day)
+    assert multiple["local_fund_spending_yoy"] == 130
+
+
+@pytest.mark.parametrize(("m", "label"), [(1, "新增债券"), (10, "新增地方政府债券")])
+def test_debt_monthly_issuance_and_stock_are_distinct_from_ytd_service(
+    m, label
+) -> None:
+    month = f"2026年{m}月"
+    span = month if m == 1 else "2026年1-10月"
+    body = (
+        f"{month}，全国发行{label}50亿元，其中一般债券30亿元、专项债券20亿元。"
+        "全国发行再融资债券30亿元，其中一般债券10亿元、专项债券20亿元。"
+        "全国发行地方政府债券合计80亿元。"
+        f"{month}，地方政府债券平均发行期限15.1年。"
+        f"{month}，地方政府债券平均发行利率1.9%。"
+        "2026年1-10月，地方政府债券平均发行利率2.5%。"
+        f"{span}，地方政府债券到期偿还本金60亿元，其中发行再融资债券偿还本金45亿元、"
+        "安排财政资金等偿还本金15亿元。10月当月到期偿还本金5亿元。"
+        f"截至{month}末，全国地方政府债务余额100亿元。"
+        f"截至{month}末，地方政府债券剩余平均年限8.9年，其中一般债券5年；平均利率2.7%。"
+    )
+    day = date(2026, m, 31)
+    values = mof._debt(body, day)
+    assert values["new_special"] == 20
+    assert values["issue_rate"] == 1.9 and values["issue_term"] == 15.1
+    assert values["stock_rate"] == 2.7 and values["stock_term"] == 8.9
+    assert values["principal_refinanced_ytd"] == 45
+    assert values["principal_fiscal_ytd"] == 15
+    assert values["local_principal"] == (60 if m == 1 else 5)
+    assert "issue_rate" not in mof._debt(body.replace("1.9%", "190基点"), day)

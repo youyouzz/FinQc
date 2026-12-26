@@ -50,10 +50,15 @@ def test_modules_are_sorted_field_groups() -> None:
 
 def test_select_by_module() -> None:
     assert china.select(None) is china.FEEDS
-    assert set(china.select("forex")) == {"safe_fx", "safe_reserves", "safe_flows"}
+    assert set(china.select("forex")) == {
+        "safe_fx",
+        "safe_reserves",
+        "safe_flows",
+        "safe_gold",
+    }
     assert set(china.select("trade,tax")) == {"customs_trade", "mof_fiscal"}
     # a whole bulletin is selected when any of its fields is in the module
-    assert set(china.select("debt")) == {"mof_debt", "pbc_money"}
+    assert set(china.select("debt")) == {"mof_debt", "pbc_money", "pbc_household"}
     with pytest.raises(ValueError, match="未知模块"):
         china.select("forex,bogus")
 
@@ -125,6 +130,84 @@ def test_safe_monthly_reserves_and_flows() -> None:
                 "safe_flows", date(2026, 11, 30), date(2026, 11, 30), lambda _: ""
             )
         )
+
+
+def test_safe_flows_only_use_same_month_rmb_client_settlements() -> None:
+    day = date(2026, 11, 30)
+    index = _safe_index(("2026年11月银行结售汇", ""))
+    article = (
+        '<meta name="PubDate" content="2026-12-14">'
+        "2026年11月，银行结汇50亿元人民币，售汇40亿元人民币。"
+        "2026年1-11月，银行代客累计涉外收入900亿元人民币，累计对外付款800亿元人民币。"
+        "2026年11月，银行代客涉外收入10亿美元，对外付款20亿美元。"
+        "2026年10月，银行代客涉外收入30亿元人民币，对外付款50亿元人民币。"
+        "2026年11月，银行代客涉外收入70亿元人民币，对外付款80亿元人民币。"
+    )
+    (row,) = safe.fetch("safe_flows", day, day, Mock(side_effect=[index, article]))
+    assert row["values"] == {"settled": 50, "sold": 40, "receipts": 70, "payments": 80}
+    (partial,) = safe.fetch(
+        "safe_flows",
+        day,
+        day,
+        Mock(side_effect=[index, article.replace("70亿元", "70万元")]),
+    )
+    assert set(partial["values"]) == {"settled", "sold"}
+
+
+def _gold_grid():
+    months = {chr(64 + m * 2): f"2026.{m:02}" for m in range(1, 13)}
+    return {
+        1: {"A": " 官方储备资产"},
+        4: {"A": "项目  Item", **months},
+        5: {**dict.fromkeys(months, "亿美元"), "U": "亿SDR"},
+        14: {"A": "4.  黄金", "B": "200", "T": "234.56 ", "U": "123"},
+        16: {"B": "50万盎司", "T": "55万盎司", "U": "55万盎司"},
+    }
+
+
+def test_gold_uses_annual_attachment_date_and_usd_column() -> None:
+    index = '<a href="/safe/2026/0201/1.html" title="官方储备资产（2026年）">'
+    page = (
+        '<meta name="ArticleTitle" content="官方储备资产（2026年）">'
+        '<meta name="PubDate" content="2026-11-07">'
+        '<a href="/safe/file/file/20261107/sheet.xlsx">xlsx</a>'
+    )
+    get = Mock(side_effect=[index, page, b"workbook"])
+    with patch.object(safe, "xlsx_grid", return_value=_gold_grid()) as grid:
+        (row,) = safe.fetch("safe_gold", date(2026, 10, 31), date(2026, 11, 30), get)
+    grid.assert_called_once_with(b"workbook", "Sheet1")
+    get.assert_called_with(
+        "https://www.safe.gov.cn/safe/file/file/20261107/sheet.xlsx", encoding="bytes"
+    )
+    assert row["period"] == "2026-10" and row["published"] == "2026-11-07"
+    assert row["values"] == {"gold_ounces": 55, "gold_usd": 234.56}
+    with pytest.raises(ValueError, match="工作簿"):
+        list(
+            safe.fetch(
+                "safe_gold",
+                date(2026, 1, 1),
+                date(2026, 11, 30),
+                Mock(side_effect=[index, page, b"blocked"]),
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "value"),
+    [
+        (4, "T", "2026.1"),
+        (5, "T", "亿SDR"),
+        (14, "A", "5.其他储备"),
+        (16, "T", "55吨"),
+        (14, "T", ""),
+        (14, "T", "NaN"),
+    ],
+)
+def test_gold_rejects_bad_labels_and_incomplete_pairs(row, column, value) -> None:
+    grid = _gold_grid()
+    grid[row][column] = value
+    with pytest.raises(ValueError):
+        safe._gold_table(grid, 2026)
 
 
 # ---- HTTP boundary --------------------------------------------------------------------

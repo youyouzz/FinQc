@@ -424,7 +424,9 @@ def test_fx_section_rates() -> None:
     assert body.startswith("观察期 **2026-12-23**")
     assert "|美元|7|" in body and "|港元|0.9|" in body
     assert "**7.7778 港元/美元**" in body
-    assert "macro_watch" in body  # the year's actual return is computed once, over there
+    assert (
+        "macro_watch" in body
+    )  # the year's actual return is computed once, over there
     assert "|指标|本期|" not in body  # FX section has no generic table
     # Under three years of history: no percentile is shown.
     assert body.count("|—|—|—|") == 2
@@ -579,3 +581,162 @@ def test_section_version_tracks_population_vintage() -> None:
     assert cr.section_version("pbc_money", changed, vintage) != cr.section_version(
         "pbc_money", money, vintage
     )
+
+
+@pytest.mark.parametrize(
+    ("feed", "key", "delta"),
+    [
+        ("pbc_money", "m2_yoy", "+1.00 个百分点"),
+        ("mof_fiscal", "tax_revenue", "+10.00%"),
+        ("mof_debt", "local_debt", "+10.00%"),
+        ("safe_flows", "settled", "+10.00%"),
+    ],
+)
+def test_financial_sections_keep_annual_changes(feed, key, delta) -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    rows = _rows({"2025-11": {key: 10}, "2026-11": {key: 11}})
+    text = cr.section(feed, registered[feed], rows, "2026-12-20")
+    assert "|指标|本期|上年同期|变动|" in text
+    assert f"|11|10|{delta}|" in text
+
+
+def test_credit_share_requires_the_announced_signed_difference() -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    rows = _rows(
+        {
+            "2025-11": {
+                "gov_bond_net_ytd": 6.7,
+                "gov_bond_net_yoy_diff": 3000,
+                "hh_deposits_ytd": 1.5,
+            },
+            "2026-11": {
+                "gov_bond_net_ytd": 6,
+                "tsf_flow_ytd": 15,
+                "gov_bond_net_yoy_diff": -6930,
+                "hh_deposits_ytd": 1,
+                "corp_loans_ytd": 5,
+            },
+        }
+    )
+    text = cr.section("pbc_money", registered["pbc_money"], rows, "2026-12-20")
+    assert "占 40.0%" in text and "同比 -6,930 亿元" in text
+    assert (
+        "企（事）业单位含机关团体" in text
+        and "住户人民币存款累计增减（万亿元）|1|1.5|-0.5000 万亿元|" in text
+    )
+    assert "|6|6.7|-6,930 亿元（公布）|" in text
+    assert "|-6,930|3,000|—|" in text
+    assert "-7,000" not in text
+    del rows["2026-11"]["values"]["gov_bond_net_yoy_diff"]
+    assert "占 40.0%" not in "\n".join(cr.insights("pbc_money", rows))
+
+
+def test_monthly_balance_tables_compare_exact_previous_month_across_years() -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    rows = _rows(
+        {
+            "2025-12": {"gold_ounces": 100, "gold_usd": 190.5},
+            "2026-01": {"gold_ounces": 105, "gold_usd": 181},
+        }
+    )
+    text = cr.section("safe_gold", registered["safe_gold"], rows, "2026-02-10")
+    assert "国家外汇管理局《官方储备资产》" in text
+    assert "|105|100|+5.00|" in text and "|181|190.5|-9.50|" in text
+    rows = _rows(
+        {
+            "2025-01": {"hh_ml_consumer": 75},
+            "2025-11": {"hh_ml_consumer": 50},
+            "2026-01": {"hh_ml_consumer": 90},
+        }
+    )
+    text = cr.section("pbc_household", registered["pbc_household"], rows, "2026-02-10")
+    assert "住房贷款以外" in text and "|较上月增减|上年同期|" in text
+    assert "|90|—|—|75|" in text
+
+
+def test_client_flows_and_bank_conversions_stay_separate() -> None:
+    rows = _rows(
+        {"2026-10": {"settled": 30, "sold": 20, "receipts": 40, "payments": 60}}
+    )
+    text = "\n".join(cr.insights("safe_flows", rows))
+    assert "银行结售汇差额 **+10 亿元**" in text
+    assert "银行代客涉外收付款差额 **-20 亿元**" in text
+    assert "兑换时点" in text and "收付时点" in text and "未结汇" not in text
+
+
+def test_budget_differences_check_both_bases_and_do_not_average_rates() -> None:
+    rows = _rows(
+        {
+            "2025-09": {"fiscal_spending": 100, "fund_spending": 100},
+            "2025-10": {"fiscal_spending": 200, "fund_spending": 150},
+            "2025-11": {"fiscal_spending": 300, "fund_spending": 250},
+            "2026-09": {
+                "fiscal_spending": 100,
+                "fiscal_spending_yoy": 0,
+                "fund_spending": 100,
+                "fund_spending_yoy": 0,
+            },
+            "2026-10": {
+                "fiscal_spending": 220,
+                "fiscal_spending_yoy": 10,
+                "fund_spending": 180,
+                "fund_spending_yoy": 20,
+            },
+            "2026-11": {
+                "fiscal_spending": 330,
+                "fiscal_spending_yoy": 10,
+                "fund_spending": 255,
+                "fund_spending_yoy": 2,
+            },
+        }
+    )
+    text = "\n".join(cr.insights("mof_fiscal", rows))
+    assert "|2026-10|120（+20.0%）|80（+60.0%）|—|" in text
+    assert "|2026-11|110（+10.0%）|75（-25.0%）|—|" in text
+    assert "|2026-10 至 11 月合计|230（+15.0%）|155（+3.3%）|—|" in text
+    rows["2026-10"]["values"]["fund_spending_yoy"] = 19.8
+    del rows["2026-09"]["values"]["fiscal_spending_yoy"]
+    text = "\n".join(cr.insights("mof_fiscal", rows))
+    assert "|2026-11|110（+10.0%）|75（—）|" in text
+    assert "|2026-10 至 11 月合计|230（—）|155（+3.3%）|" in text
+    del rows["2026-10"]
+    assert "|2026-11|—|—|—|" in "\n".join(cr.insights("mof_fiscal", rows))
+
+
+def test_budget_does_not_invent_january_or_february_spending() -> None:
+    rows = _rows(
+        {
+            "2025-02": {"fiscal_spending": 100, "fund_spending": 100},
+            "2026-02": {
+                "fiscal_spending": 105,
+                "fund_spending": 90,
+                "fiscal_spending_yoy": 4.7,
+                "fund_spending_yoy": -10,
+            },
+        }
+    )
+    text = "\n".join(cr.insights("mof_fiscal", rows))
+    assert "|2026-01 至 02 月合计|105（+4.7%）|90（-10.0%）|" in text
+    assert "|2026-01|" not in text and "|2026-02|" not in text
+    rows.update(_rows({"2026-03": {"fiscal_spending": 110, "fund_spending": 100}}))
+    text = "\n".join(cr.insights("mof_fiscal", rows))
+    assert "|2026-03|5（—）|10（—）|" in text and "|2026-02" not in text
+
+
+def test_local_issuance_uses_the_months_own_rate_and_amount() -> None:
+    rows = _rows(
+        {
+            "2026-08": {
+                "issue_rate": 2.3,
+                "stock_rate": 3.1,
+                "local_refinancing": 30,
+                "local_issuance": 120,
+            }
+        }
+    )
+    text = "\n".join(cr.insights("mof_debt", rows))
+    assert "再融资债券 30 亿元，占 25.0%" in text
+    assert "当月平均发行利率 2.30%，月末存量平均利率 3.10%" in text
