@@ -285,7 +285,9 @@ def member_sides(
             side = p.high if min(scores) > 0 else p.low if max(scores) < 0 else mixed
             line = "，过线" if side != mixed and min(map(abs, scores)) >= LABEL_THRESHOLD else ""
             pcts = " / ".join("—" if math.isnan(w.pct) else f"P{pct5(w.pct)}" for w in r.windows)
-            sides[side].append(f"{r.factor.label} {fmt(r)}（{r.data_date}，{pcts}{line}）")
+            unit = "" if r.factor.unit in ("%", "pp") else r.factor.unit  # `fmt` prints these two
+            value = f"{fmt(r)}{' ' if len(unit) > 1 else ''}{unit}"
+            sides[side].append(f"{r.factor.label} {value}（{r.data_date}，{pcts}{line}）")
         try:
             extra = p.beside(ctx) if p.beside else ""
         except MissingInput:

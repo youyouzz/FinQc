@@ -301,8 +301,8 @@ def test_check_state_reports_since() -> None:
 
 def _reading(*, signed: list[float] | None = None, side: int = 0, extremity: float = 0.0,
              direction: int = 1, grade: str = "A", stale: bool = False,
-             windows: list[mp.WindowReading] | None = None, fid: str = "f") -> mp.Reading:
-    factor = mp.Factor(fid, "1", "p", fid, "", (), lambda c: None, direction=direction)  # type: ignore[arg-type,return-value]
+             windows: list[mp.WindowReading] | None = None, fid: str = "f", unit: str = "") -> mp.Reading:
+    factor = mp.Factor(fid, "1", "p", fid, unit, (), lambda c: None, direction=direction)  # type: ignore[arg-type,return-value]
     windows = windows or [mp.WindowReading(n, None, 200, 50.0) for n in ("a", "b", "c")]
     nan = float("nan")
     return mp.Reading(factor, 1.0, None, grade, windows, None, extremity, side,  # type: ignore[arg-type]
@@ -337,8 +337,8 @@ def test_weak_pillar_lists_its_members_by_side() -> None:
         return _reading(signed=[(p - 50) * direction for p in pcts], windows=windows,
                         direction=direction, fid=fid, **kw)
 
-    readings = [member("hot", [75, 85, 90]), member("inverse", [20, 25, 30], direction=-1),
-                member("cool", [40, 45, 20]), member("split", [30, 60, 55]),
+    readings = [member("hot", [75, 85, 90], unit="千人"), member("inverse", [20, 25, 30], direction=-1, unit="%"),
+                member("cool", [40, 45, 20], unit="σ"), member("split", [30, 60, 55]),
                 member("old", [90, 90, 90], stale=True), member("display", [50, 50, 50], direction=0)]
     weak = mp.Pillar("p", "toy", "pillar", "偏热", "偏冷", weak=True, beside=lambda c: "a line")
     state = report.pillar_state(weak, readings)
@@ -347,7 +347,8 @@ def test_weak_pillar_lists_its_members_by_side() -> None:
     rows = {side: text for _, side, text in table.rows}
     assert {name for name, *_ in table.rows} == {"美国toy 中性（缺 1 票）"}
     assert list(rows) == ["偏热", "偏冷", "各窗口不一", "没有投票", "只列读数"]
-    assert "hot" in rows["偏热"] and "inverse" in rows["偏热"]  # low is hot for an inverse member
+    assert "hot 1.00 千人（" in rows["偏热"] and "cool 1.00σ（" in rows["偏冷"]
+    assert "inverse 1.00%（" in rows["偏热"]  # low is hot for an inverse member; no second unit
     assert rows["偏热"].count("过线") == 2 and "过线" not in rows["偏冷"]
     assert "split" in rows["各窗口不一"] and "已过期" in rows["没有投票"]
     assert "display" not in str(table.rows) and rows["只列读数"] == "a line"
