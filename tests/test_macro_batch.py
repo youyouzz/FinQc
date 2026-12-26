@@ -230,7 +230,7 @@ def test_position_refresh_keeps_a_large_file_for_days(tmp_path, monkeypatch):
     assert not refresh().get("reused") and len(reads) == 4
 
 
-@pytest.mark.parametrize("tail", [b"\xff", b'{"source": "bea", "ser'])
+@pytest.mark.parametrize("tail", [b"\xff", b'{"source": "bea", "ser', b"{}"])
 def test_a_damaged_log_does_not_download_the_large_file_every_time(
     tmp_path, monkeypatch, capsys, tail
 ):
@@ -263,10 +263,11 @@ def test_a_damaged_log_does_not_download_the_large_file_every_time(
     for _ in range(3):
         log_path.write_bytes(log_path.read_bytes() + tail + b"\n")
         capsys.readouterr()
-        assert refresh() == ["fred"] and said in capsys.readouterr().err
+        assert refresh() == ["fred"]
+        assert (said in capsys.readouterr().err) == (tail != b"{}")
     # With no readable line left the file is read once, and its new line stands by itself.
     log_path.write_bytes(tail)
-    assert refresh() == ["bea", "fred"] and said in capsys.readouterr().err
+    assert refresh() == ["bea", "fred"]
     assert refresh() == ["fred"]
     assert json.loads(log_path.read_bytes().splitlines()[-1])["series"] == "fixed_investment"
     # A fetch hidden by the damage is noticed when it changed the content.

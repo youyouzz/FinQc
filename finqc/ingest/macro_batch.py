@@ -93,7 +93,7 @@ def last_record(directory: Path, *, past_damage: bool = False) -> dict[str, Any]
             if past_damage:
                 continue
             return None
-        if isinstance(record, dict):
+        if isinstance(record, dict) and ("sha256" in record or not past_damage):
             return record
         if not past_damage:
             return None
