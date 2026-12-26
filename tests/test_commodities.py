@@ -12,7 +12,7 @@ import requests
 
 from finqc.ai.briefs import long_term
 from finqc.features import commodities, monitor, pit
-from finqc.ingest import macro, shfe
+from finqc.ingest import macro, macro_common, shfe
 from finqc.research import valuation
 
 DAY = date(2025, 12, 19)
@@ -260,6 +260,8 @@ def test_stock_changes_come_from_every_stored_week(tmp_path: Path) -> None:
     assert row["stock_4w"] == -1000 and row["stock_13w"] == -3000
     assert line(row).endswith("库存近 4 周 -1,000（-50.0%），近 13 周 -3,000（-75.0%）")
     json.dumps(row, allow_nan=False)
+    # Backfilled weeks do not make a new product an old one.
+    assert row["weeks_stored"] == 1
     # A corrected week replaces the earlier print of the same date.
     add("shfe_stock", week(DAY, 900, -200), 20)
     assert read(20)["stock_4w"] == -1100 and read(10)["stock_4w"] == -1000
@@ -268,13 +270,13 @@ def test_stock_changes_come_from_every_stored_week(tmp_path: Path) -> None:
     row = read(14 * 86400)
     assert "stock_4w" not in row and row["history_weeks"] == 15
     assert "缺 4 周前的周报" in line(row) and "缺 13 周前的周报" in line(row)
-    # A damaged file costs its own week only.
-    newest = max((root / "shfe_stock/sn").glob("*.parquet"))
-    newest.write_bytes(b"broken")
-    assert read(14 * 86400)["stock"] == 900
+    assert row["weeks_stored"] == 2
+    # A damaged past file costs its own week only.
+    (root / "shfe_stock/sn/20251220T020020Z.parquet").write_bytes(b"broken")
+    row = read(14 * 86400)
+    assert row["stock"] == 800 and row["stock_change"] == 0
     with pytest.raises(FileNotFoundError):
-        weekly = pit.Release("W", 0)
-        pit.released_history(("shfe_stock",), "zn", weekly, NOW, root=tmp_path)
+        pit.released_history("shfe_stock", "zn", pit.Release("W", 0), NOW, root=tmp_path)
 
 
 def test_a_page_of_another_product_or_unit_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,6 +293,86 @@ def test_a_page_of_another_product_or_unit_is_refused(monkeypatch: pytest.Monkey
         body = stock().decode().replace(label, wrong).encode()
         with pytest.raises(ValueError):
             shfe._week("al", DAY)
+
+
+def test_backfilled_weeks_never_become_the_current_report(tmp_path: Path) -> None:
+    root = tmp_path / "macro"
+
+    def add(source: str, seconds: int, *frames: pd.DataFrame) -> None:
+        when = NOW + timedelta(seconds=seconds)
+        columns = shfe.STOCK_COLUMNS
+        macro.store(root, source, "zn", "sample", pd.concat(frames), when, columns=columns)
+
+    def read(seconds: int) -> dict:
+        panel = commodities.weekly(NOW + timedelta(seconds=seconds), tmp_path)
+        gap = commodities.coverage(panel, {})["gaps"].get("stock/zn")
+        return panel["stocks"]["zn"] | {"gap": gap}
+
+    past, last = week(DAY - timedelta(weeks=1), 900, 0), week(DAY, 700, -200)
+    # Without a report of the weekly job there is no current one.
+    add(shfe.STOCK_HISTORY, 0, last)
+    assert read(0) == {"name": "沪锌", "gap": "缺失"}
+    # The job stopped a fortnight ago. A newer backfilled week does not hide that.
+    add("shfe_stock", 1, week(DAY - timedelta(weeks=2), 900, -100))
+    row = read(1)
+    assert row["day"] == "2025-12-05" and row["stale"] and row["gap"] == "过期 2025-12-05"
+    assert row["stock"] == 900 and row["history_weeks"] == 1
+    # A correction stored by the job outlives a later backfill that copies the older print.
+    add("shfe_stock", 2, week(DAY - timedelta(weeks=1), 800, -100))
+    later = 21 * 86400
+    add("shfe_stock", later, week(DAY + timedelta(weeks=3), 1000, 0))
+    assert read(later)["stock_4w"] == 200
+    add(shfe.STOCK_HISTORY, later + 1, past, last)
+    assert read(later + 1)["stock_4w"] == 200
+
+
+def test_incomplete_history_leaves_a_change_out(tmp_path: Path) -> None:
+    folder = tmp_path / "macro/shfe_stock/sn"
+    folder.mkdir(parents=True)
+
+    def write(n: int, frame: pd.DataFrame) -> None:
+        # Not `macro.store`: these are files it refuses or never saw.
+        macro_common.write_vintage(folder / f"20251220T02000{n}Z.parquet", frame)
+
+    def read(n: int) -> dict:
+        panel = commodities.weekly(NOW + timedelta(seconds=n), tmp_path)
+        json.dumps(panel, allow_nan=False)
+        return panel["stocks"]["sn"]
+
+    base, after = DAY - timedelta(weeks=4), DAY - timedelta(weeks=3)
+    write(0, week(after, 75, 0).assign(stock_change=float("nan")))
+    write(1, week(DAY, 100, 0))
+    row = read(1)
+    assert "stock_4w" not in row and row["history_weeks"] == 3
+    assert commodities.spans(row) == "历史不足 4 周"
+    # The week after prints a valid level, which an empty row of the week itself does not hide.
+    write(2, week(after, 75, 15))
+    write(3, week(base, 0, 0).assign(stock=float("nan")))
+    write(4, week(DAY, 100, 0))
+    assert read(4)["stock_4w"] == 40
+    # A file without a column keeps what it has.
+    write(5, week(DAY, 100, 0).drop(columns="stock_change"))
+    row = read(5)
+    assert row["stock"] == 100 and row["stock_4w"] == 40 and "stock_change" not in row
+    panel = commodities.weekly(NOW + timedelta(seconds=5), tmp_path)
+    assert commodities.coverage(panel, {})["gaps"]["stock/sn"] == "缺少 stock_change"
+    assert any("库存 100，周 —" in x for x in commodities.readings(panel, {}))
+    write(6, week(DAY, 100, 0).assign(stock=float("nan")))
+    assert "stock" not in read(6) and "history_weeks" not in read(6)
+
+
+def test_first_weeks_of_a_product_are_marked(tmp_path: Path) -> None:
+    root = tmp_path / "macro"
+    first = shfe.parse_quotes(quotes(), DAY)
+    macro.store(root, "shfe", "weekly", "sample", first, NOW)
+    # The same week fetched again, for instance with a new column, is still one week.
+    macro.store(root, "shfe", "weekly", "sample", first.assign(al_close=1), NOW + timedelta(1))
+    later = first.assign(date=DAY + timedelta(weeks=1), hc_close=3000.0, hc_contract=2605.0)
+    macro.store(root, "shfe", "weekly", "sample", later, NOW + timedelta(weeks=1))
+    rows = commodities.weekly(NOW + timedelta(1), tmp_path)["quotes"]
+    assert rows["al"]["weeks_stored"] == 1 and "weeks_stored" not in rows["hc"]
+    rows = commodities.weekly(NOW + timedelta(weeks=1), tmp_path)["quotes"]
+    assert rows["al"]["weeks_stored"] == 2 and rows["hc"]["weeks_stored"] == 1
 
 
 def test_backfill_asks_only_for_missing_weeks_and_keeps_weekly_files(

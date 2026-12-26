@@ -701,29 +701,26 @@ def released_frame(
 
 
 def released_history(
-    sources: Iterable[str],
+    source: str,
     series: str,
     release: Release,
     when: datetime,
     *,
     root: Path = DATA,
 ) -> pd.DataFrame:
-    """All stored observations of a bulletin whose vintages hold one report each.
+    """All stored observations of a bulletin whose vintages may hold one report each.
 
     `released_frame` reads one vintage, which for such a source is a single week. Here each date
-    takes its row from the last vintage fetched by `when` that has it, and the `vintage` column
-    names that file. `sources` are folders of the same series, such as a job's and a backfill's.
-    An unreadable vintage costs only its own dates."""
+    takes its row from the last vintage fetched by `when` that has it. An unreadable vintage
+    costs only its own dates."""
     cutoff = _utc(when)
-    versions = sorted(
-        v for s in sources for v in _vintages(root / "macro" / s / series) if v[0] <= cutoff
-    )
     frames = []
-    for _, path in versions:
-        with suppress(FileNotFoundError):
-            frames.append(_dated(path).assign(vintage=path.name))
+    for fetched, path in _vintages(root / "macro" / source / series):
+        if fetched <= cutoff:
+            with suppress(FileNotFoundError):
+                frames.append(_dated(path))
     if not frames:
-        raise FileNotFoundError(f"no readable vintage of {series}")
+        raise FileNotFoundError(f"no readable vintage of {source}/{series}")
     frame = pd.concat(frames)
     frame = frame[~frame.index.duplicated(keep="last")].sort_index()
     today = pd.Timestamp(cutoff.astimezone(SHANGHAI).date())

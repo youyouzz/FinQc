@@ -68,6 +68,7 @@ QUOTE_COLUMNS = tuple(f"{code}_{key}" for code in PRODUCTS for key in FIELDS)
 STOCK_COLUMNS = ("stock", "warrants", "stock_change", "warrants_change")
 #: Backfilled weeks. A vintage of `shfe_stock` is one report and its last vintage is the current
 #: week, so past weeks fetched later go to a series of their own, with all of them in one vintage.
+#: They only lengthen the history of a product and never become its current report.
 STOCK_HISTORY = "shfe_stock_history"
 PAUSE = 5.0  # seconds before each request of a backfill
 
