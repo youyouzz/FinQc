@@ -351,6 +351,7 @@ def panel(
         when, root, prices, calendars["hk"]
     )
     prices = {s: dict(q, from_high=highs.get(s)) for s, q in prices.items()}
+    hk_errors = pit.hk_fund_errors(when, root=root)
     errors = set(failed)
     rows = {}
     for key, group in groups.items():
@@ -366,6 +367,14 @@ def panel(
         }
         if market != "hk":  # HK has exchange prices only, no shares or NAV feed.
             row.update(_funds(group, when, root, errors, calendar))
+        elif reason := hk_errors.get(group["symbols"][0]):
+            # A failed update may have left an older clean quote in the weekly batch.
+            row["quote"] = {
+                "status": "missing",
+                "source": group["symbols"][0],
+                "refresh_failed": True,
+                "error": reason,
+            }
         quote = row["quote"]
         # Preserve each listed product's return without counting the same benchmark twice.
         if not group.get("tr") and len(group["symbols"]) > 1:

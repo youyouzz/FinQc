@@ -212,3 +212,36 @@ def test_missing_calendar_or_non_session_never_accepts_unchecked_hk_windows(tmp_
         assert not ({"week", "twenty", "from_high"} & quote.keys())
         assert "恒生指数（2800.HK） — / 缺交易日历" in market_flows.render(packet)
         assert not market_flows.covered_benchmarks(packet)
+
+
+def test_hk_fund_issues_follow_update_completion_and_clear_without_reusing_a_quote(
+    tmp_path,
+):
+    path = tmp_path / "market/hk/updates.jsonl"
+    path.parent.mkdir(parents=True)
+    entries = [
+        {
+            "finished_at": "2026-12-24T05:00:00+00:00",
+            "hk_funds": {
+                "2800.HK": {"status": "permission"},
+                "3033.HK": {"status": "empty"},
+                "3110.HK": {"status": "unmatched"},
+            },
+        },
+        {"finished_at": "2026-12-24T07:00:00+00:00", "hk_funds": {}},
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in entries))
+    prices = {"2800.HK": {"day": "2026-12-23", "week": 0.1}}
+    assert pit.hk_fund_errors(NOW.replace(hour=4), root=tmp_path) == {}
+    packet = market_flows.build(NOW, tmp_path, prices=prices)
+    quote = packet["groups"]["hsi"]["quote"]
+    assert quote["refresh_failed"] and "day" not in quote and "week" not in quote
+    for compact in (False, True):
+        lines = market_flows.render(packet, compact=compact).splitlines()
+        for code, message in [
+            ("2800.HK", "凭据或权限错误"),
+            ("3033.HK", "返回空表"),
+            ("3110.HK", "未唯一匹配"),
+        ]:
+            assert any(code in row and message in row for row in lines)
+    assert pit.hk_fund_errors(NOW.replace(hour=7), root=tmp_path) == {}

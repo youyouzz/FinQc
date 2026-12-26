@@ -328,6 +328,19 @@ def _product_lines(rows: dict) -> list[str]:
     return lines
 
 
+def _hk_failure(reason: str) -> str:
+    if reason.startswith("http_") and len(reason) == 8 and reason[5:].isdigit():
+        return f"供应商返回 HTTP {reason[5:]}"
+    return {
+        "unmatched": "证券清单未唯一匹配港元基金",
+        "empty": "供应商返回空表",
+        "missing_session": "供应商未返回最新交易日",
+        "permission": "供应商凭据或权限错误",
+        "request": "供应商请求失败",
+        "response": "供应商响应或数据异常",
+    }.get(reason, "行情请求异常")
+
+
 def render(packet: dict, *, compact: bool = False) -> str:
     """`compact` leaves out the table of single products."""
     rows = packet["groups"]
@@ -413,6 +426,9 @@ def render(packet: dict, *, compact: bool = False) -> str:
         if row["currency"] == "HKD":
             symbol = row["quote"].get("source") or row["expected"][0]
             name += f"（{symbol}）"
+            if reason := row["quote"].get("error"):
+                lines.append(f"- 港股基金{name}尚未取得行情，{_hk_failure(reason)}。")
+                continue
             if "day" not in row["quote"]:
                 missing_hk.append(name)
                 continue
