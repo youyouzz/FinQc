@@ -53,9 +53,9 @@ description: 在 FinQc 中做长期资产配置研究和跨期跟踪。每期复
 
 ## 跨期追踪
 
-`tracking.routine` 列出本期例行检查的标的，`alerts` 给出触发原因，`pending` 保留未结案问题。优先复核 `due` 为真或有新证据的问题。`next_event` 要查原公告，不能把提醒当成事件已发生。维护方式和字段说明见[运行手册](../../docs/long-term-research.md)，不要自行编造命令或改写快照。
+`tracking.routine` 列出本期例行检查的标的，`alerts` 给出触发原因，`pending` 保留未结案问题。优先复核 `due` 为真或有新证据的问题。没约定日期的问题久无记录也会到期，复核后给出下次日期或事件。`alerts` 是送到问题下的行情和库存提醒，先查原因，不当作论点得到验证。`untestable` 为真时，本期补上反证条件。`next_event` 要查原公告，不能把提醒当成事件已发生。维护方式和字段说明见[运行手册](../../docs/long-term-research.md)，不要自行编造命令或改写快照。
 
-- 从当期快照的 `research.reports`、`research.events` 和各问题的 `triggers` 查新证据。引用固定的 `ref` 和对象 id，说明实际公布期与修订。缺少有效报告时保留缺口，不另行刷新。补写旧期只用原快照。跨专题开题、显式关注 `watch` 和跟进引用 `references` 见[跨专题研究手册](../../docs/shared-research.md)。
+- 从当期快照的 `research.reports`、`research.events` 和各问题的 `triggers` 查新证据。引用固定的 `ref` 和对象 id，说明实际公布期与修订。`research.unobserved` 是本期没有观察到的旧警报和极端项，写成“未观察到”，不写成解除。确认解除的在 `closed`。缺少有效报告时保留缺口，不另行刷新。补写旧期只用原快照。跨专题开题、显式关注 `watch` 和跟进引用 `references` 见[跨专题研究手册](../../docs/shared-research.md)。
 - 按 `tracking.pending[].macro_updates` 的键查 `macro_watch.rows`，引用统计期、来源和基期。即使本周没有独立专题报告，也要复核这些变化。将同一份公报的原值、派生比率和专题引用合并说明。
 - 引用论点时保留它最早出现的期次与原表述，新证据只追加在后面。判断变化时写清是结论、机制还是量级变了，不回头改写当时的判断。
 - 每期对到期或有新证据的待办给出最新事实、支持或反对原论点的依据、状态和下一个可核验的事件或日期。待验证或部分证实用 `open`，已验证用 `confirmed`，被证伪用 `refuted`，前提消失用 `closed`。证据不足时明确仍待验证，不为结案而结案。

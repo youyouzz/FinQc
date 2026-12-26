@@ -68,9 +68,9 @@ JSON
 ```
 
 1. `append` 仅读取和校验。正式登记时用相同输入运行 `append --write`，保存正式返回的 `id`。用 `report_ref` 时对象必须出现在报告中，`watch` 只接受公开对象。本机专题或行业以最新研究目录名 `snapshot` 开题，使用该期的对象清单。两种入口二选一。
-2. 新一期快照的 `research.reports` 固定证据版本，`research.events` 列新增变化。公报按来源和版本识别补录或修订。宏观位置保留符合条件的极端项和已开启的警报。事后数据、C 级、过期和缺失读数不触发。相同事件持续出现时不重复提醒。
-3. 在 `tracking.pending` 看 `original`、`citations` 和公开报告的 `triggers`。本地数据变化另列在 `macro_updates`，按键查 `macro_watch.rows`，同一公报版本已触发公开提醒时合并。只跟踪企业所得税用 `cn:mof_fiscal.corporate_tax`，需要整个税收专题用 `topic:cn_tax`，也可通过 `watch` 关注利率等其他专题。提醒只安排核查，论点与结案状态须另行判断。文字形式的 `next_event` 仍需人工查证。
-4. 用 `.venv/bin/python -m finqc.research.tracking history --subject cn:mof_fiscal.fiscal_revenue` 查原判断。跟进时沿用 `subject_id`，以最新研究目录名作 `snapshot`，用 `follows` 指向该问题最新记录。可用 `references` 数组附上该快照截止时可见的公开报告引用，填写 `thesis`、`actual`、`deviation` 和 [状态](long-term-research.md#追加和复盘)。旧版 `instrument_id` 及原记录仍可用。
+2. 新一期快照的 `research.reports` 固定证据版本，`research.events` 列新增变化。公报按来源和版本识别补录或修订。宏观位置保留符合条件的极端项和已开启的警报。事后数据、C 级、过期和缺失读数不触发。相同事件持续出现时不重复提醒。`research.active` 只列本期有效报告支持的事件，`research.memory` 记住每个事件最近一次确认的日期。没有新报告、只报了部分地区、读数过期或历史不足时，原有警报和极端项进 `unobserved`，不代表已经解除。以后再次看到进 `reobserved`，不算新事件。只有报告能判断且条件不再成立才进 `closed`，此后重现才重新提醒。因子升版本后按新事件处理。
+3. 在 `tracking.pending` 看 `original`、`citations` 和公开报告的 `triggers`。行情和库存提醒列在 `alerts`，[送达范围和到期规则](long-term-research.md#标的与跨期跟踪)见运行手册。本地数据变化另列在 `macro_updates`，按键查 `macro_watch.rows`，同一公报版本已触发公开提醒时合并。只跟踪企业所得税用 `cn:mof_fiscal.corporate_tax`，需要整个税收专题用 `topic:cn_tax`，也可通过 `watch` 关注利率等其他专题。提醒只安排核查，论点与结案状态须另行判断。文字形式的 `next_event` 仍需人工查证。
+4. 用 `.venv/bin/python -m finqc.research.tracking history --subject cn:mof_fiscal.fiscal_revenue` 查原判断，关注这个对象的问题也会列出。跟进时沿用 `subject_id`，以最新研究目录名作 `snapshot`，用 `follows` 指向该问题最新记录。可用 `references` 数组附上该快照截止时可见的公开报告引用，填写 `thesis`、`actual`、`deviation` 和 [状态](long-term-research.md#追加和复盘)。旧版 `instrument_id` 及原记录仍可用。
 
 追踪记录独占追加在本机研究区。以公开报告开题时文件在研究区根目录，以快照登记时在对应期次目录。不要写入账户、持仓或交易资料。
 
@@ -78,4 +78,4 @@ JSON
 
 - [原始列定义](../finqc/features/macro_inputs.py)统一公布滞后及是否会修订。历史分位研究允许标注事后数据，严格时点读取保持首次取得前不可见。指标口径和投票资格由各研究模块决定。
 - [基础统计](../finqc/features/basic_stats.py)提供并列值按一半计的分位，以及相对变化和百分数变化。各模块选择各自的历史窗口和基期。过期统一从观察期末计算，天数由 `macro_inputs.max_age` 按公布滞后和频率给出，中国公报用 `BULLETIN_MAX_AGE`。宏观位置的天数还决定哪些历史月末计入分位，在该模块单独维护。
-- [采集计划](../finqc/ingest/macro.py)只请求指定的来源和序列组合。`jobs/long_term.sh --sync` 为日常更新与随后刷新生成同一个批次号。按序列加锁，仅在同根目录、同批次、最近一次抓取成功且最新版本通过结构与内容校验时[复用](../finqc/ingest/macro_batch.py)。批次最多 6 小时。手工刷新默认独立抓取。中国公报沿用专门的到期检查和写锁。
+- [采集计划](../finqc/ingest/macro.py)只请求指定的来源和序列组合。`jobs/long_term.sh --sync` 为日常更新与随后刷新生成同一个批次号。按序列加锁，仅在同根目录、同批次、最近一次抓取成功且最新版本通过结构与内容校验时[复用](../finqc/ingest/macro_batch.py)。批次最多 6 小时。手工刷新默认独立抓取。行数不足上一版九成、末日倒退，或必填列变空、倒退、在共同日期内少一成以上时拒绝入库，旧版继续可用。必填列见 `macro.REQUIRED`，其余列变少只记在 `fetch.jsonl` 的 `lost`。中国公报沿用专门的到期检查和写锁。
