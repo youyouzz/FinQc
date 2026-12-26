@@ -151,19 +151,23 @@ def test_spending_functions_are_general_budget_ytd_and_growth_is_published() -> 
     text = (
         "1-2月，全国一般公共预算收入9亿元，税收收入8亿元。"
         "1-2月，全国一般公共预算支出15亿元，同比增长1.2%。"
-        "教育支出1亿元。科学技术支出2亿元。社会保障和就业支出3亿元。"
+        "教育支出1亿元，同比增长1.5%。科学技术支出2亿元。社会保障和就业支出3亿元，同比零增长。"
         "卫生健康支出4亿元。节能环保支出5亿元。城乡社区支出6亿元。"
-        "农林水支出7亿元。交通运输支出8亿元。"
+        "农林水支出7亿元。交通运输支出8亿元，同比下降5.6%。"
         "1-2月，全国政府性基金预算支出4亿元，同比下降0.3%。"
-        "地方政府性基金预算支出2亿元，同比零增长。交通运输支出12亿元。"
+        "地方政府性基金预算支出2亿元，同比零增长。交通运输支出12亿元，同比增长9%。"
     )
     day = date(2026, 2, 28)
     values = mof._fiscal(text, day)
-    assert [values[key] for key in mof._SPENDING] == list(range(1, 9))
+    assert [values[key] for key in mof.SPENDING_ITEMS] == list(range(1, 9))
     assert values["fiscal_spending_yoy"] == 1.2
     assert values["fund_spending_yoy"] == -0.3
     assert values["local_fund_spending_yoy"] == 0
-    assert "transport" not in mof._fiscal(text.replace("交通运输支出8亿元。", ""), day)
+    assert (values["education_yoy"], values["social_security_yoy"]) == (1.5, 0)
+    assert values["transport_yoy"] == -5.6 and "science_yoy" not in values
+    # The fund budget's own transport line never stands in.
+    cut = mof._fiscal(text.replace("交通运输支出8亿元，同比下降5.6%。", ""), day)
+    assert not {"transport", "transport_yoy"} & cut.keys()
 
 
 def test_annual_spending_growth_uses_full_year_wording() -> None:

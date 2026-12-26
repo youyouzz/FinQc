@@ -31,7 +31,7 @@ _FISCAL = {
     "land_revenue": "国有土地使用权出让收入",
     "land_spending": "国有土地使用权出让收入相关支出",
 }
-_SPENDING = {
+SPENDING_ITEMS = {
     "education": "教育支出",
     "science": "科学技术支出",
     "social_security": "社会保障和就业支出",
@@ -41,7 +41,13 @@ _SPENDING = {
     "agriculture": "农林水支出",
     "transport": "交通运输支出",
 }
-_SPENDING_YOY = ("fiscal_spending", "fund_spending", "local_fund_spending")
+#: Spending whose announced growth is kept too, for restated bases.
+_SPENDING_YOY = (
+    "fiscal_spending",
+    "fund_spending",
+    "local_fund_spending",
+    *SPENDING_ITEMS,
+)
 _TAX = {
     "tax_revenue": "税收收入",
     "vat": "国内增值税",
@@ -87,13 +93,13 @@ FEEDS: dict[str, dict[str, Any]] = {
             key: (name + "（累计）", "亿元", group)
             for group, fields in (
                 ("fiscal", _FISCAL),
-                ("fiscal", _SPENDING),
+                ("fiscal", SPENDING_ITEMS),
                 ("tax", _TAX),
             )
             for key, name in fields.items()
         }
         | {
-            key + "_yoy": (_FISCAL[key] + "累计同比", "%", "fiscal")
+            key + "_yoy": ((_FISCAL | SPENDING_ITEMS)[key] + "累计同比", "%", "fiscal")
             for key in _SPENDING_YOY
         },
     },
@@ -150,16 +156,16 @@ def _fiscal(text: str, period: date) -> dict[str, float]:
     # Limit spending functions to the general budget, before the fund budget.
     spending = text.partition("全国一般公共预算支出")[2]
     general = spending.partition("全国政府性基金预算")[0]
-    for key, name in _SPENDING.items():
+    for key, name in SPENDING_ITEMS.items():
         match = re.search(name + _AMOUNT, general)
         if match:
             values[key] = float(match[1])
     for key in _SPENDING_YOY:
         match = re.search(
-            _FISCAL[key]
+            (_FISCAL | SPENDING_ITEMS)[key]
             + _AMOUNT
             + r"，(?:同比|比上年(?:同期)?)(?:(增长|下降)(\d+(?:\.\d+)?)(%|倍)|持平|零增长)",
-            text,
+            general if key in SPENDING_ITEMS else text,
         )
         if match:
             rate = float(match[3] or 0) * (100 if match[4] == "倍" else 1)
