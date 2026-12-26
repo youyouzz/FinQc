@@ -42,7 +42,8 @@ def page(title: str, when: str, rows: list[list[str]] = ROWS, head=HEAD) -> str:
         for row in [head, *rows]
     )
     byline = "<p>中国统计信息服务中心</p><p>卓创资讯</p>"
-    body = f"{byline}<p>{title}</p><table>{table}</table>"
+    text = f"{byline}<p>{title}</p><table>{table}</table>"
+    body = f'<div class="txt-content">{text}</div>'
     return f'<meta name="PubDate" content="{when}">{body}{body}'
 
 

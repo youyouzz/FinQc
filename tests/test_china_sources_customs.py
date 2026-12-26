@@ -10,7 +10,17 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from finqc.ingest.china import customs
+from finqc.ingest.china import customs, nbs_property
+
+
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch) -> list[float]:
+    """A run of its own: no earlier refusal by the site, and no real waiting."""
+    waits: list[float] = []
+    monkeypatch.setattr(nbs_property, "_refused", [])
+    monkeypatch.setattr(nbs_property.time, "sleep", waits.append)
+    return waits
+
 
 INDEX = """
 <li><a href="./202603/t20260316_2.html">1—2月份国民经济</a><span>2026-03-16</span></li>
@@ -27,7 +37,7 @@ def bulletin(month: int, missing: bool = False) -> str:
     stamp, year = ("2026/01/19", 2025) if month == 12 else ("2026/03/16", 2026)
     prefix = (
         f'<meta name="PubDate" content="{stamp} 10:00">'
-        f"<p>附表 {year}年1—{month}月份主要指标</p>"
+        f'<div class="txt-content"><p>附表 {year}年1—{month}月份主要指标</p>'
     )
     return (
         prefix
@@ -41,7 +51,7 @@ def bulletin(month: int, missing: bool = False) -> str:
                 row("　进口额", *(monthly or [60, 0.8]), 200, 8),
             ]
         )
-        + "</table>"
+        + "</table></div>"
     )
 
 

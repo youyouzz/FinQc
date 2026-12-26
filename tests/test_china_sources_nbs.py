@@ -5,12 +5,24 @@ Migrated from PersonalAgent `tests/test_macro_nbs.py`.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from urllib.error import HTTPError
 
 import pytest
 
-from finqc.ingest.china import nbs
+from finqc.features import pit
+from finqc.ingest.china import FEEDS, nbs, nbs_property, storage, web
 from finqc.ingest.china.storage import missing_fields
+from finqc.research import china_macro
+
+
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch) -> list[float]:
+    """A run of its own: no earlier refusal by the site, and no real waiting."""
+    waits: list[float] = []
+    monkeypatch.setattr(nbs_property, "_refused", [])
+    monkeypatch.setattr(nbs_property.time, "sleep", waits.append)
+    return waits
 
 
 def release(when: date, rows: list[list[str]], body: str = "") -> dict[str, str]:
@@ -28,8 +40,8 @@ def release(when: date, rows: list[list[str]], body: str = "") -> dict[str, str]
     )
     page = (
         f'<title>{last.year}年经济运行</title><meta name="PubDate" '
-        f'content="{when:%Y/%m/%d} 10:00"><p>{body}</p>'
-        f"<p>附表 {last.year}年1—{last.month}月份主要指标数据</p><table>{table}</table>"
+        f'content="{when:%Y/%m/%d} 10:00"><div class="txt-content"><p>{body}</p>'
+        f"<p>附表 {last.year}年1—{last.month}月份主要指标数据</p><table>{table}</table></div>"
     )
     return {nbs.URL: item, nbs.URL + link: page}
 
@@ -389,6 +401,40 @@ def test_invalid_page_date_headers_and_units_raise(
     bad = {k: v.replace(before, after) for k, v in pages.items()}
     with pytest.raises(ValueError, match=message):
         fetch("quarter", bad, date(2025, 12, 31))
+
+
+@pytest.mark.parametrize("answer", [403, "<p>请证明您不是机器人</p>"])
+def test_a_refused_release_keeps_the_ones_before_and_ends_the_run(
+    answer, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(nbs, "_values", lambda *args: {"cpi_yoy": 1.0})
+    pages = release(date(2026, 12, 15), [])
+    older = release(date(2026, 11, 16), [])
+    pages[nbs.URL] += older.pop(nbs.URL)
+    refused, asked = next(iter(older)), []
+
+    def download(client, url, data, encoding):
+        client.requests += 1
+        asked.append(url)
+        if url == refused:
+            if isinstance(answer, str):
+                return answer
+            raise HTTPError(url, answer, "", None, None)
+        return pages[url]
+
+    monkeypatch.setattr(web.Client, "_download", download)
+    feeds = {
+        "nbs_month": dict(FEEDS["nbs_month"], history=2),
+        "customs_trade": dict(FEEDS["customs_trade"], history=1),
+        "nbs_output": dict(FEEDS["nbs_output"], history=1),
+    }
+    now = datetime(2026, 12, 26, 12, tzinfo=storage.LOCAL)
+    result = china_macro.refresh(tmp_path, feeds, now)
+    assert asked == [nbs.URL, next(u for u in pages if u != nbs.URL), refused]
+    assert "不再请求" in result["errors"]["customs_trade"]
+    assert "不再请求" in result["errors"]["nbs_output"]
+    data = pit.china_releases(feeds, now, root=tmp_path)
+    assert list(data["nbs_month"]) == ["2026-11"]
 
 
 def test_blocked_index_raises() -> None:

@@ -17,7 +17,7 @@ OCT = date(2026, 10, 31)
 
 @pytest.fixture(autouse=True)
 def pauses(monkeypatch):
-    """A run of its own: no earlier refusal of the shared release list, and no real waiting."""
+    """A run of its own: no earlier refusal by the site, and no real waiting."""
     waits = []
     monkeypatch.setattr(nbs_property, "_refused", [])
     monkeypatch.setattr(nbs_property.time, "sleep", waits.append)
@@ -40,7 +40,8 @@ def article(pages, title, published, body, number=0):
     )
     pages[nbs.URL + url] = (
         f'<meta name="ArticleTitle" content="{title}">'
-        f'<meta name="PubDate" content="{published:%Y/%m/%d} 09:30">{body}'
+        f'<meta name="PubDate" content="{published:%Y/%m/%d} 09:30">'
+        f'<div class="txt-content">{body}</div>'
     )
     return nbs.URL + url
 

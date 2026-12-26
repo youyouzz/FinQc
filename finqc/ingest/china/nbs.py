@@ -415,6 +415,8 @@ def releases(
     get: Callable[..., Any],
     parse: Callable[[str, str, date], dict[str, Any]],
 ) -> Iterator[dict[str, Any]]:
+    from .nbs_property import read  # which imports this module
+
     first = date(2021, 12, 31) if freq == "Y" else date(2024, 1, 1)
     if end < first:
         raise ValueError(f"统计局该序列仅支持 {first.year} 年起")
@@ -423,7 +425,7 @@ def releases(
     page = 0
     previous = date.max
     while start <= end:
-        index = get(URL + (f"index_{page}.html" if page else ""))
+        index = read(get, URL + (f"index_{page}.html" if page else ""))
         found = False
         for item in re.findall(
             r"<li\b[^>]*>(.*?)</li>", index, re.IGNORECASE | re.DOTALL
@@ -447,7 +449,7 @@ def releases(
             if last > end or last.month % step or last.month == 1:
                 continue
             url = URL + link[1]
-            article = get(url)
+            article = read(get, url)
             # 旧版只有正文时间戳，迁站后的网址日期可能晚于实际发布日期。
             if not re.search(
                 rf'(?:name="PubDate" content="|>\s*){published:%Y/%m/%d} \d{{2}}:\d{{2}}',

@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 import pytest
 
 from finqc.features import pit
+from finqc.ingest import nbs_tenday
 from finqc.ingest.china import FEEDS, nbs, storage, web
 from finqc.ingest.china import nbs_property as prop
 from finqc.research import china_macro as cli
@@ -42,7 +43,8 @@ def table(rows: list[list[str]]) -> str:
 
 def page(when: str, body: str) -> str:
     # The site prints everything twice, for desktop and for phones.
-    return f'<meta name="PubDate" content="{when} 10:00">{body}{body}'
+    text = f'<div class="txt-content">{body}</div>'
+    return f'<meta name="PubDate" content="{when} 10:00">{text}{text}'
 
 
 def index(*items: tuple[str, str, str]) -> str:
@@ -558,11 +560,32 @@ def test_a_release_about_drones_is_not_a_check(site) -> None:
     assert prop.read(lambda url: page, prop.URL + NOV) == page
 
 
-CHANGED = (
-    "<html><title>数据发布 - 国家统计局</title><ul><li>新版目录</li></ul>"
-    '<a href="/wzgl/202306/t20230613_1940500.html">网站地图</a></html>'
-)
+def column(name: str, body: str = "<ul><li>新版目录</li></ul>") -> str:
+    """Another page of the site, or a list in a new layout: the tags of its publishing system."""
+    tags = "".join(
+        f'<meta name="Column{tag}" content="{name}">'
+        for tag in ("Name", "Type", "Description", "Keywords")
+    )
+    return f"<html><title>\n{name} - 国家统计局\n</title>{tags}{body}</html>"
+
+
 BARE = "<html><title>{}</title><p>{}</p></html>"
+FOOTER = '<a href="/wzgl/202306/t20230613_1940500.html">网站地图</a>'
+#: Pages that show neither a list nor a release, however they put it and whatever tags they copy.
+CHECKS = [
+    BARE.format("访问受限 - 国家统计局", "请拖动滑块完成人机校验"),
+    BARE.format("国家统计局", "请稍候，正在进行安全检查"),
+    BARE.format("数据发布 - 国家统计局", "新版目录") + FOOTER,
+    '<meta name="ColumnName" content="数据发布"><p>改版</p>',
+    '<meta name="ArticleTitle" content="安全验证">请完成验证',
+    '<meta content="安全校验" name="ArticleTitle">请稍等',
+    '<meta name="ArticleTitle" content="安全检查"><p>按住下方按钮，确认您不是机器人</p>',
+    '<meta name="ArticleTitle" content="国家统计局"><p>系统检测到异常流量，确认您是真人后继续</p>',
+    '<meta name="ArticleTitle" content="国家统计局"><meta name="PubDate" content="2026/11/16 10:00">滑块',
+    "<html>请稍候</html>",
+    "Please verify you are human",
+    "<script>location.reload()</script>",
+]
 
 
 @pytest.mark.parametrize(
@@ -570,24 +593,11 @@ BARE = "<html><title>{}</title><p>{}</p></html>"
     [
         ("", "返回空页", False),
         (" \n", "返回空页", False),
-        (CHANGED, "页面结构变化", False),
-        ('<meta name="ColumnName" content="数据发布"><p>改版</p>', "页面结构变化", False),
-        # The bureau's name on a verification page does not make it a release.
-        (CHANGED.replace("新版目录", "访问过于频繁，请完成验证"), "可能要求验证", True),
-        (BARE.format("访问受限 - 国家统计局", "请拖动滑块完成人机校验"), "可能要求验证", True),
-        (BARE.format("国家统计局", "请稍候，正在进行安全检查"), "可能要求验证", True),
-        (CHANGED.replace("数据发布 -", "访问受限 -"), "可能要求验证", True),
-        # The marks of a release do not help either, nor does a page nobody can place.
-        ('<meta name="ArticleTitle" content="安全验证">请完成验证', "可能要求验证", True),
-        ('<meta content="安全校验" name="ArticleTitle">请稍等', "可能要求验证", True),
-        (
-            '<meta name="ArticleTitle" content="国家统计局">'
-            + '<meta name="PubDate" content="2026/11/16"><div>拖动滑块继续</div>',
-            "可能要求验证",
-            True,
-        ),
-        (BARE.format("数据发布 - 国家统计局", "新版目录"), "可能要求验证", True),
-        ("<html>请稍候</html>", "可能要求验证", True),
+        (column("数据发布"), "页面结构变化", False),
+        ('<meta name="SiteDomain" content="www.stats.gov.cn">', "页面结构变化", False),
+        # A list the site still prints as one, without the titles the reader needs.
+        (index(("2026-11-16", OCT, "")).replace("title=", "rel="), "未读到", False),
+        *((page, "可能要求验证", True) for page in CHECKS),
     ],
 )
 def test_only_a_verification_page_costs_the_other_groups(
@@ -610,6 +620,47 @@ def test_only_a_verification_page_costs_the_other_groups(
     assert "2026-11" in data["nbs_property"]
     assert ("nbs_home_prices" in data) == (not shared)
     assert pauses == [prop.PAUSE] * client.requests
+
+
+SITE = [k for k in FEEDS if k.startswith("nbs_")] + ["customs_trade"]
+
+
+@pytest.mark.parametrize("answer", [403, 429, CHECKS[6]])
+@pytest.mark.parametrize("first", SITE)
+def test_the_first_refusal_ends_every_request_to_the_site(
+    first, answer, tmp_path, monkeypatch
+) -> None:
+    asked = []
+
+    def download(client, url, data, encoding):
+        client.requests += 1
+        asked.append(url)
+        if isinstance(answer, str):
+            return answer
+        raise HTTPError(url, answer, "", None, None)
+
+    monkeypatch.setattr(web.Client, "_download", download)
+    feeds = {k: FEEDS[k] for k in dict.fromkeys([first, *SITE, "mof_fiscal"])}
+    now = datetime(2026, 12, 26, 12, tzinfo=storage.LOCAL)
+    result = cli.refresh(tmp_path, feeds, now)
+    assert result["errors"].keys() == feeds.keys()
+    assert sum("stats.gov.cn" in url for url in asked) == 1
+    assert "stats.gov.cn" not in asked[-1]  # the other sites are asked as usual
+    # The ten-day prices of the weekly run come from the same site.
+    monkeypatch.setattr(nbs_tenday, "http_request", None)
+    with pytest.raises(ValueError, match="不再请求"):
+        nbs_tenday.fetch("prices")
+
+
+@pytest.mark.parametrize("error", [web.OffSite("x"), UnicodeDecodeError("gb18030", b"", 0, 1, "")])
+def test_an_answer_that_is_no_page_of_the_site_is_a_refusal(error, site) -> None:
+    def answer(url: str) -> str:
+        raise error
+
+    with pytest.raises(ValueError, match="可能要求验证"):
+        prop.read(answer, prop.URL)
+    with pytest.raises(ValueError, match="不再请求"):
+        prop.read(site.__getitem__, prop.URL)
 
 
 def test_release_tables_are_read_without_the_shared_row_reader(

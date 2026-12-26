@@ -19,6 +19,10 @@ TIMEOUT = 15
 MAX_BYTES = 16_000_000
 
 
+class OffSite(ValueError):
+    """An address outside the official sites, which only a redirect can lead to."""
+
+
 def official(url: str) -> str:
     parts = urlsplit(url)
     host = parts.hostname or ""
@@ -27,7 +31,7 @@ def official(url: str) -> str:
         or not host.endswith(".gov.cn")
         or parts.username
     ):
-        raise ValueError("来源超出官方公开站点范围")
+        raise OffSite("来源超出官方公开站点范围")
     return url
 
 

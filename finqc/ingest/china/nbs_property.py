@@ -1,8 +1,8 @@
 """统计局每月两份房地产稿：“全国房地产市场基本情况”和“70 个大中城市商品住宅销售价格”。
 
 两份稿不在经济运行发布会栏目，从“最新发布”目录按标题查找。取初次发布值，按统计期末筛选。
-目录重复、不再往前、返回空页或改了版面就报错，只停当前这一组。网站拒绝访问（403、429 等或验证页）后，
-一小时内不再请求这个目录和其中的稿件。分不清是改版还是拒绝时，按拒绝处理。
+目录重复、不再往前、返回空页或改了版面就报错，只停当前这一组。统计局网站的每次请求都经过这里的 `read`，
+经济运行稿、海关、工业和旬价也一样。拒绝访问（403、429 等）或返回认不出的页面后，一小时内不再请求这个网站。
 
 到位资金是年初至当月累计，1—2 月合并发布，没有单独 1 月。同比取公布的可比口径。二手房网签首期是
 2026 年 1—8 月，2026 年 9 月 15 日公布，更早各期一律留空，不拼接其他来源。施工、新开工、竣工、待售和
@@ -24,6 +24,7 @@ from typing import Any
 
 from . import nbs
 from .storage import LOCAL, month_end
+from .web import OffSite
 
 URL = "https://www.stats.gov.cn/sj/zxfb/"
 #: Thirteen months of releases take about 14 list pages.
@@ -83,7 +84,7 @@ FEEDS: dict[str, dict[str, Any]] = {
 }
 
 
-# ---- the release list, shared with nbs_industry and finqc.ingest.nbs_tenday --------------
+# ---- the site, shared with nbs, nbs_industry and finqc.ingest.nbs_tenday -----------------
 
 
 #: When and why the site turned a request away. It holds for `REFUSAL` seconds, longer than a
@@ -91,34 +92,39 @@ FEEDS: dict[str, dict[str, Any]] = {
 _refused: list[tuple[float, str]] = []
 REFUSAL = 3600.0
 
+#: What the publishing system puts on its pages. A list has dated links to releases, a release a
+#: body with a title or a time, a column four equal tags and the title, the home page its domain.
+_LINK = r"""href=["']\./\d{6}/t\d{8}_\d+\.html["']"""
+_BODY = r"""<div\b[^>]*\bclass=["'][^"']*\b(?:txt-content|TRS_Editor|TRS_UEDITOR)\b"""
+_HEAD = r"""name=["'](?:ArticleTitle|PubDate)["']|>\s*\d{4}/\d{2}/\d{2} \d{2}:\d{2}"""
+_COLUMN = r"""name=["']Column(?:Name|Type|Description|Keywords)["']\s+content=["']([^"']+)"""
+_HOME = r"""name=["']SiteDomain["']\s+content=["']www\.stats\.gov\.cn["']"""
 
-#: Words of a refusal, anywhere on a page and in its title. 无人机 is a product in the releases.
-_REFUSED = (
-    "验证码|滑块|人机(?:验证|校验|识别)|安全(?:验证|校验)|正在进行[^<>。]{0,6}(?:验证|校验|检查)"
-    "|请[^<>。]{0,8}(?:验证|校验)|访问(?:受限|异常|被拒|过于频繁|频繁)|(?:拒绝|禁止|限制)访问"
-    "|请求(?:过于)?频繁|captcha|challenge|access denied|forbidden"
-)
-_REFUSED_TITLE = "验证|校验|访问|受限|拒绝|禁止|频繁|稍候|denied|error"
 
+def _kind(page: str) -> str | None:
+    """Which page of the site this is, None for one that cannot be placed.
 
-def _refusal(page: str) -> bool:
-    """Whether the site asks for a check or turns the request away, whatever else is on the page."""
-    titles = re.findall(r"<title[^>]*>(.*?)</title>", page, re.DOTALL | re.IGNORECASE)
-    for tag in re.findall(r"<meta\b[^>]*ArticleTitle[^>]*>", page, re.IGNORECASE):
-        titles += re.findall("""content=["']([^"']*)""", tag, re.IGNORECASE)
-    return bool(
-        re.search(_REFUSED, page, re.IGNORECASE)
-        or any(re.search(_REFUSED_TITLE, title, re.IGNORECASE) for title in titles)
-    )
+    Pages are known by their structure. The words of a check are not looked for: there is always
+    another way to put them, and a release may use them too."""
+    for item in re.findall(r"<li\b[^>]*>(.*?)</li>", page, re.DOTALL | re.IGNORECASE):
+        if re.search(_LINK, item) and re.search(r"\d{4}-\d{2}-\d{2}", item):
+            return "list"
+    if re.search(_BODY, page, re.IGNORECASE) and re.search(_HEAD, page, re.IGNORECASE):
+        return "release"
+    title = re.search(r"<title[^>]*>\s*(.*?)\s*</title>", page, re.DOTALL | re.IGNORECASE)
+    tags = re.findall(_COLUMN, page, re.IGNORECASE)
+    if len(tags) == 4 and title and {f"{tag} - 国家统计局" for tag in tags} == {title[1]}:
+        return "column"
+    return "home" if re.search(_HOME, page, re.IGNORECASE) else None
 
 
 def read(get: Callable[[str], str], url: str) -> str:
-    """One page of the site, with a pause after each request that was not a cache hit.
+    """One list or release of the site, with a pause after each request that was not a cache hit.
 
-    A refusal, a rate limit or a verification page ends the reading of this list and its
-    releases for the rest of the run, for the bulletins and the ten-day prices alike. An empty
-    page or a new layout only fails the group that asked for it. In doubt it is a refusal: a new
-    layout needs the site's own marks, and its name in the title is not one."""
+    Every request to the site goes through here. The first refusal ends them for the rest of the
+    run, for the bulletins and the ten-day prices alike. A page that is not empty and cannot be
+    placed counts as a refusal. An empty page, or another page of the site, only fails the group
+    that asked for it."""
     if _refused and time.monotonic() - _refused[0][0] >= REFUSAL:
         _refused.clear()
     if _refused:
@@ -129,6 +135,8 @@ def read(get: Callable[[str], str], url: str) -> str:
     except (EOFError, zlib.error) as error:
         # A cut gzip body. The updater would not catch these and every later group would be lost.
         raise ValueError(f"统计局页面传输不完整：{url}") from error
+    except (UnicodeDecodeError, OffSite):
+        page = "?"  # not text, or a redirect to another site: nothing that can be placed
     except Exception as error:
         response = getattr(error, "response", None)
         status = getattr(error, "code", None) or getattr(response, "status_code", None)
@@ -140,12 +148,11 @@ def read(get: Callable[[str], str], url: str) -> str:
             time.sleep(PAUSE)
     if not page.strip():
         raise ValueError(f"统计局返回空页：{url}")
-    known = r"""name=["'](?:PubDate|ArticleTitle)["']|href=["']\./\d{6}/t\d{8}_"""
-    own = r"""name=["']ColumnName["']|/t\d{8}_\d+\.html"""
-    if _refusal(page) or not re.search(f"{known}|{own}", page, re.IGNORECASE):
+    kind = _kind(page)
+    if kind is None:
         _refused.append((time.monotonic(), "返回的不是目录或稿件"))
         raise ValueError(f"统计局返回的不是目录或稿件，可能要求验证：{url}")
-    if not re.search(known, page, re.IGNORECASE):
+    if kind not in ("list", "release"):
         raise ValueError(f"统计局页面结构变化，不是认得的目录或稿件：{url}")
     return page
 
