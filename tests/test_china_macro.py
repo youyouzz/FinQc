@@ -194,21 +194,41 @@ def test_report_counts_every_edition_since_the_last_one(
     assert (f"旧期补读新字段，旧值未变：{name} 1 期。" in text) == bool(filled)
 
 
+#: A column, and what stands in it instead: of another type, empty, or no date.
+WRONG = {
+    f"{column} {value}": (column, value)
+    for column, values in {
+        "date": (None, 20261130, "2026-11-30"),
+        "id": (None, "1", 1.0),
+        "period": (None, 202611),
+        "url": (None, 7),
+        "published": (None, 20261215, date(2026, 12, 15), "2026-15-40"),
+        "seen": (None, 1.0, NOW, "no date"),
+        "unread": (7,),
+        "printed": ("cpi_yoy", "cpi_yoy=x"),
+    }.items()
+    for value in values
+}
+
+
 def _damage(path, how):
-    """An older vintage cut short, without a column, or with a time that is none."""
+    """An older vintage cut short, without a column, or with a cell that cannot be used."""
     if how == "cut":
         path.write_bytes(b"cut")
         return
     table = pq.read_table(path)
-    if how == "bad seen":
-        at = table.column_names.index("seen")
-        table = table.set_column(at, "seen", pa.array(["no date"] * len(table)))
+    if how in WRONG:
+        column, value = WRONG[how]
+        table = table.drop([column]) if column in table.column_names else table
+        table = table.append_column(column, pa.array([value] * len(table)))
     else:
         table = table.drop([how])
     pq.write_table(table, path)
 
 
-@pytest.mark.parametrize("how", ["cut", "bad seen", "id", "date", "period", "seen", "published"])
+@pytest.mark.parametrize(
+    "how", ["cut", "id", "date", "period", "seen", "published", "url", *WRONG]
+)
 @pytest.mark.parametrize("scope", [(), ("--module", "prices")])
 def test_an_unreadable_older_version_does_not_stop_the_report(tmp_path, capsys, scope, how):
     spec, seen = FEEDS["nbs_month"], NOW - timedelta(hours=2)
@@ -242,6 +262,17 @@ def test_an_unreadable_older_version_does_not_stop_the_report(tmp_path, capsys, 
     manifests = tmp_path.glob("reports/china_macro/*/*.json")
     events = [json.loads(p.read_text(encoding="utf-8"))["events"] for p in manifests]
     assert sorted(e["edition"] for (e,) in events) == [1, 2]
+
+
+@pytest.mark.parametrize("how", ["cut", "seen", *WRONG])
+def test_an_unreadable_current_version_is_an_error(tmp_path, how):
+    seen = NOW - timedelta(hours=2)
+    row = {"period": "2026-11", "published": "2026-12-15", "url": "https://www.stats.gov.cn/x"}
+    full = row | {"id": 1, "feed": "nbs_month", "seen": seen.isoformat(), "values": {"cpi_yoy": 1.0}}
+    path = storage.write_vintage(tmp_path, "nbs_month", FEEDS["nbs_month"], {"2026-11": full}, seen)
+    _damage(path, how)
+    with pytest.raises(FileNotFoundError, match="unreadable"):
+        pit.china_releases(["nbs_month"], NOW, root=tmp_path)
 
 
 def test_back_to_extends_a_forced_window_once(tmp_path, monkeypatch):

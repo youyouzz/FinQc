@@ -87,7 +87,7 @@ def _readable(path: Path) -> Iterator[None]:
     """A damaged file counts as a missing one, so it costs its own readings and not the report."""
     try:
         yield
-    except (OSError, ValueError, KeyError, pa.ArrowException) as error:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, pa.ArrowException) as error:
         raise FileNotFoundError(f"unreadable {'/'.join(path.parts[-3:])}") from error
 
 
@@ -808,7 +808,7 @@ def _china_rows(path: Path, feed: str) -> list[dict[str, Any]]:
     with _readable(path):
         rows = []
         for record in pq.read_table(path).to_pylist():
-            record.pop("date")
+            day = record.pop("date")
             row = {k: record.pop(k) for k in ("id", "period", "published", "seen", "url")}
             if unread := record.pop("unread", None):
                 row["unread"] = unread.split(",")
@@ -819,6 +819,9 @@ def _china_rows(path: Path, feed: str) -> list[dict[str, Any]]:
             # Neither date may be anything else, or the row could not be placed in time.
             date.fromisoformat(row["published"])
             _utc(datetime.fromisoformat(row["seen"]))
+            named = all(isinstance(row[k], str) and row[k] for k in ("period", "url"))
+            if not (named and isinstance(day, date) and type(row["id"]) is int):
+                raise ValueError("a row without its date, id, period or address")
             values = {k: x for k, x in record.items() if x is not None}
             rows.append(row | {"feed": feed, "values": values})
         return rows
