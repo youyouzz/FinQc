@@ -127,7 +127,7 @@ def test_a_credit_change_after_a_joined_item_stays_with_its_own(key, joint) -> N
         assert cells == (_announced(words, value) if joint in ("；", "。") else GAP), (since, words)
 
 
-def _budget(phrase: str) -> tuple[dict, list[str]]:
+def _budget(phrase: str, printed: dict | None = None) -> tuple[dict, list[str]]:
     text = (
         "1-11月，全国一般公共预算收入90亿元，税收收入80亿元。"
         "1-11月，全国一般公共预算支出150亿元，同比增长7.7%。主要支出科目情况如下："
@@ -136,7 +136,7 @@ def _budget(phrase: str) -> tuple[dict, list[str]]:
         "全国政府性基金预算支出30亿元，同比下降3%。其中，教育支出2亿元，同比增长8%。"
     )
     unread: list[str] = []
-    return mof._fiscal(text, DAY, unread), unread
+    return mof._fiscal(text, DAY, unread, printed), unread
 
 
 def _spending(key: str, phrase: str) -> tuple[str, str] | None:
@@ -390,11 +390,12 @@ def test_a_list_of_loans_or_deposits_is_read_whole_or_not(old, new, lost) -> Non
 
 
 def _release(words: str, *, year: int = 2026, amount: str = "10", **values) -> dict:
-    read, unread = _budget(f"教育支出{amount}亿元" + words)
+    printed: dict[str, float] = {}
+    read, unread = _budget(f"教育支出{amount}亿元" + words, printed)
     url = "https://gks.mof.gov.cn/tongjishuju/x.htm"
     record = {
         "period": f"{year}-11", "published": f"{year}-12-18", "url": url, "values": read | values
-    }
+    } | ({"printed": printed} if printed else {})
     return record | ({"unread": unread} if unread else {})
 
 
@@ -439,28 +440,71 @@ def test_an_unread_item_is_kept_and_named_until_it_is_read(tmp_path) -> None:
     assert "unread" not in row and row["values"]["education_yoy"] == 1.5
 
 
+def _bonds(phrase: str, period: str = "2026-11") -> dict:
+    """企业债券净融资 as a stored release has it, with the digits it was printed with."""
+    printed: dict[str, float] = {}
+    text = f"{period[:4]}年前十一个月社会融资规模增量累计为30万亿元。其中，企业债券净融资{phrase}。"
+    values = pbc._flows(text, date(int(period[:4]), 11, 30), [], printed)
+    assert printed.keys() <= values.keys() and "corp_bond_net_ytd" in values
+    return _row(values, [], period) | {"printed": printed}
+
+
+def _refused(feed: str, now: dict, prior: dict) -> set[str]:
+    rows = [now, prior]
+    digits = comparison.coarsest(FEEDS[feed], rows)
+    return set(comparison.mismatched(FEEDS[feed], now, prior, digits))
+
+
 @pytest.mark.parametrize(
-    ("now", "old", "printed", "right"),
+    ("phrase", "before", "right"),
     [
-        (10.99, 14.93, -39_500, True),  # 2026-11 as printed, 0.01 万亿元 apart
-        (10.99, 14.93, -39_600, False),
-        (0.5895, 0.4204, 1691, True),  # all three in whole 亿元
-        (0.5895, 0.4204, 1692, True),
-        (0.5895, 0.4204, 1693, False),
-        (1.07, 0.9123, 1627, True),  # one of them in 0.01 万亿元
-        (1.07, 0.9123, 1629, False),
-        (15.85, 13.15, 4594, False),  # two items in one
-        (-0.02, 0.05, -700, True),
-        (-0.02, 0.05, 700, False),
+        ("10.99万亿元，同比少增3.95万亿元", "14.93万亿元", True),  # as 2026-11 prints it
+        ("10.99万亿元，同比少增3.96万亿元", "14.93万亿元", False),
+        ("5895亿元，同比多增1691亿元", "4204亿元", True),
+        ("5895亿元，同比多增1692亿元", "4204亿元", True),
+        ("5895亿元，同比多增1693亿元", "4204亿元", False),
+        ("1.07万亿元，同比多增1627亿元", "9123亿元", True),
+        ("1.07万亿元，同比多增1629亿元", "9123亿元", False),
+        ("15.85万亿元，同比多增4594亿元", "13.15万亿元", False),  # two items in one
+        ("-200亿元，同比少700亿元", "500亿元", True),
+        ("-200亿元，同比多700亿元", "500亿元", False),
+        ("2.5万亿元，同比持平", "2.5万亿元", True),
+        ("2.50万亿元，同比持平", "2.52万亿元", False),
+        # The digits printed count, not the size of the figure.
+        ("149360亿元，同比少增20亿元", "14.93万亿元", False),
+        ("10.99万亿元，同比少增39540亿元", "14.93万亿元", False),
+        ("10.99万亿元，同比少增39500亿元", "14.93万亿元", True),
+        ("109900亿元，同比少增39500亿元", "14.93万亿元", False),
+        ("10.9万亿元，同比少增4.0万亿元", "14.93万亿元", True),
+        ("10.90万亿元，同比少增4.00万亿元", "14.93万亿元", False),
+        # Another direction only as far as rounding explains it.
+        ("14.93万亿元，同比少增20亿元", "14.93万亿元", True),
+        ("14.94万亿元，同比少增20亿元", "14.93万亿元", False),
     ],
 )
-def test_a_credit_difference_leads_back_to_last_years_amount(now, old, printed, right) -> None:
-    spec, change = FEEDS["pbc_money"], "gov_bond_net_yoy_diff"
-    values, prior = {"gov_bond_net_ytd": now, change: printed}, {"gov_bond_net_ytd": old}
-    bad = [] if right else ["gov_bond_net_ytd", change]
-    assert comparison.mismatched(spec, values, prior) == bad
-    assert comparison.mismatched(spec, values, {}) == []
-    assert comparison.mismatched(spec, {"gov_bond_net_ytd": now}, prior) == []
+def test_a_credit_difference_leads_back_to_last_years_amount(phrase, before, right) -> None:
+    now, prior = _bonds(phrase), _bonds(before, "2025-11")
+    pair = {"corp_bond_net_ytd", "corp_bond_net_yoy_diff"}
+    assert _refused("pbc_money", now, prior) == (set() if right else pair)
+    assert not _refused("pbc_money", now, _row({}, [], "2025-11"))
+    assert not _refused("pbc_money", _bonds(phrase.partition("，")[0]), prior)
+
+
+def test_an_amount_stored_without_its_digits_is_as_rough_as_the_roughest() -> None:
+    """Rows of older versions. 1.07 stands for 0.01万亿元, so 9,123 is taken to be that rough too."""
+    now, prior = _bonds("1.07万亿元，同比多增1629亿元"), _bonds("9123亿元", "2025-11")
+    assert _refused("pbc_money", now, prior)
+    del prior["printed"]
+    assert not _refused("pbc_money", now, prior)
+    # No further than that: the two examples of the review are refused either way.
+    for phrase in ("149360亿元，同比少增20亿元", "10.99万亿元，同比少增39540亿元"):
+        prior = _bonds("14.93万亿元", "2025-11")
+        del prior["printed"]
+        assert _refused("pbc_money", _bonds(phrase), prior)
+    # A round amount is not taken for a rougher print than there is.
+    now, prior = _bonds("20万亿元，同比多增1.9万亿元"), _bonds("18万亿元", "2025-11")
+    del now["printed"], prior["printed"]
+    assert _refused("pbc_money", now, prior)
 
 
 @pytest.mark.parametrize(
@@ -472,23 +516,37 @@ def test_a_credit_difference_leads_back_to_last_years_amount(now, old, printed, 
         (38_430, 37_862, 0.1, False),  # the growth of the next item
         (47_334, 37_862, 1.2, False),  # two items in one
         (38_430, 0, 1.5, False),
+        # Within the limit but the other way, more than rounding explains.
+        (37_943, 37_862, -0.2, False),
+        (37_863, 37_862, -0.1, False),
+        (37_872, 37_862, 0, True),
+        (301, 300.8, -0.0, True),
     ],
 )
 def test_a_spending_growth_leads_back_to_last_years_amount(now, old, printed, right) -> None:
-    values, prior = {"education": now, "education_yoy": printed}, {"education": old}
-    bad = [] if right else ["education", "education_yoy"]
-    assert comparison.mismatched(FEEDS["mof_fiscal"], values, prior) == bad
+    row = _row({"education": now, "education_yoy": printed}, [])
+    prior = _row({"education": old}, [], "2025-11")
+    pair = {"education", "education_yoy"}
+    assert _refused("mof_fiscal", row, prior) == (set() if right else pair)
 
 
 def test_a_figure_at_odds_with_the_store_is_a_gap_with_its_reason(tmp_path) -> None:
     """Whatever the parser took. Here the sentence itself has the wrong amount."""
-    feed, told = "mof_fiscal", f"教育支出（累计） 2026-11：{comparison.MISMATCH}"
+    feed = "mof_fiscal"
+    told = (
+        f"教育支出（累计） 2026-11：{comparison.MISMATCH}"
+        "（公布 +1.5%，本期 10亿元，上年同期 8亿元，自算 +25.00%）"
+    )
     before = _release("，同比增长2%", year=2025, amount="8")
     wrong = _release("，同比增长1.5%")
     result = _store(tmp_path, feed, NOW, before, wrong)
     rows = _stored(tmp_path, feed, NOW)
     assert result["errors"] == {feed: told}
-    assert rows["2026-11"]["mismatch"] == ["education", "education_yoy"]
+    # The figures refused are kept for the check by hand, and listed from the store.
+    assert rows["2026-11"]["mismatch"] == {"education": 10, "education_yoy": 1.5}
+    assert storage.refused(FEEDS[feed], rows) == [told]
+    assert rows["2025-11"]["printed"] == {"education": 1, "education_yoy": 1}
+    assert "printed" not in rows["2026-11"]
     assert not {"education", "education_yoy"} & rows["2026-11"]["values"].keys()
     assert rows["2026-11"]["values"]["fiscal_spending"] == 150
     assert _cells(feed, "education", rows["2026-11"], rows["2025-11"]) == ("—", comparison.MISMATCH)
@@ -520,7 +578,8 @@ def test_last_years_amount_checks_what_was_stored_before_it(tmp_path) -> None:
     result = _store(tmp_path, feed, later, before)
     row = _stored(tmp_path, feed, later)["2026-11"]
     assert comparison.MISMATCH in result["errors"][feed]
-    assert row["mismatch"] == ["education", "education_yoy"] and "education" not in row["values"]
+    assert row["mismatch"] == {"education": 10, "education_yoy": 1.5}
+    assert "education" not in row["values"]
     # As it was known at the time.
     assert _stored(tmp_path, feed, NOW)["2026-11"]["values"]["education"] == 10
 

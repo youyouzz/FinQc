@@ -15,7 +15,7 @@ one is wide on purpose: a gap that names the release to look at costs little.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from unicodedata import normalize
 
 #: Shown in the place of a figure that is printed but was not taken.
@@ -26,11 +26,12 @@ MISMATCH = "公布值与库内上年值不符，未采用，请核对原文"
 _WHY = {"core_cpi_yoy": "原文没有一句写明本期月份的核心 CPI 同比，未采用"}
 
 #: Percentage points by which an announced growth may miss the one worked out from the two
-#: stored amounts. In the six fiscal releases on file (2025-03 to 2026-11) the total, the central
-#: and local parts and the interest of the general budget miss by 0.07 at most, which is rounding.
-#: The limit is about seven times that. Two lines of the fund budget with a restated base, in
-#: 2025-12, miss by 0.33 and 4.75. The eight items themselves could not be measured, since no two
-#: of those releases are a year apart.
+#: stored amounts. To be changed here, and nowhere else, if it turns out to refuse right figures.
+#: In the fiscal releases on file the total, the central and local parts and the interest of the
+#: general budget miss by 0.07 at most, for the interest of 2026-02, which is rounding. The limit
+#: is about seven times that. Two lines of the fund budget with a restated base, in 2025-12, miss
+#: by 0.33 and 4.75. The eight items themselves could not be measured, since no two of those
+#: releases are a year apart.
 GROWTH_GAP = 0.5
 
 NUMBER = r"\d+(?:\.\d+)?"
@@ -104,6 +105,11 @@ def read(
     return found
 
 
+def last_digit(number: str, factor: float = 1) -> float:
+    """What one step in the last printed digit is worth: 100 亿元 in 3.95万亿元."""
+    return factor * 10 ** -len(number.partition(".")[2])
+
+
 def rate(match: re.Match) -> float:
     """The growth in % of a match of `GROWTH`."""
     if match["down"]:
@@ -165,27 +171,85 @@ def gap(row: Mapping, *fields: str | None) -> str | None:
     return own or (UNREAD if any("_yoy" in f for f in unread) else UNREAD_ITEM)
 
 
-def _half_unit(amount: float) -> float:
-    """Rounding of a printed amount in 亿元: 0.01万亿元 from one 万亿元 on, else 1亿元."""
-    return 50 if abs(amount) >= 10_000 else 0.5
+def _apparent(value: float, unit: str, change: bool) -> float:
+    """The last digit of a stored figure whose print is not known, from the figure alone.
+
+    The central bank prints 0.01万亿元 or whole 亿元, so 14.93 counts as the former and 0.5895 as
+    the latter, and a difference of 39,500 亿元 as 3.95万亿元. A growth has one decimal."""
+    if change and unit == "亿元" and abs(value) >= 10_000 and value % 100 == 0:
+        return 100
+    places = len(f"{value:.8f}".rstrip("0").partition(".")[2])
+    return 10.0 ** -max(places, {"万亿元": 2, "%": 1}.get(unit, 0))
 
 
-def mismatched(spec: Mapping, values: Mapping, prior: Mapping) -> list[str]:
-    """Fields whose announced change does not lead back to last year's stored amount.
+def coarsest(spec: Mapping, rows: Iterable[Mapping]) -> dict[str, float]:
+    """The coarsest last digit each compared field has had in the store.
+
+    An approximation, for releases stored before `printed` was kept with them: a figure is taken
+    for as rough as the roughest one of its field, so more passes than the print would allow."""
+    result: dict[str, float] = {}
+    pairs = spec.get("announced", {})
+    for field in {*pairs, *pairs.values()}:
+        unit = spec["fields"][field][1]
+        steps = [
+            row.get("printed", {}).get(field) or _apparent(row["values"][field], unit, field in pairs)
+            for row in rows
+            if field in row["values"]
+        ]
+        result[field] = max(steps, default=0.0)
+    return result
+
+
+def _computed(spec: Mapping, change: str, now: float, old: float) -> float | None:
+    """The change of an amount in the unit its announced change has."""
+    if spec["fields"][change][1] != "%":
+        return 10_000 * (now - old)
+    return 100 * (now / old - 1) if old > 0 else None
+
+
+def mismatched(
+    spec: Mapping, row: Mapping, prior: Mapping, digits: Mapping[str, float]
+) -> dict[str, float]:
+    """The figures of a release whose announced change does not lead back to last year's amount.
 
     `spec["announced"]` maps a change to its amount. Which of the two is wrong cannot be told,
-    or whether last year's was restated, so both are given up."""
-    bad = []
+    or whether last year's was restated, so both are given up. A difference may be off by the
+    rounding of the three figures, as printed or else as in `digits`. A growth may be off by
+    `GROWTH_GAP`, but point the other way only as far as rounding explains it."""
+
+    def half(release: Mapping, field: str) -> float:
+        return release.get("printed", {}).get(field, digits[field]) / 2
+
+    bad: dict[str, float] = {}
+    values, before = row["values"], prior.get("values", {})
     for change, level in spec.get("announced", {}).items():
-        if change not in values or level not in values or level not in prior:
+        if change not in values or level not in values or level not in before:
             continue
-        now, old, printed = values[level], prior[level], values[change]
-        if spec["fields"][change][1] == "%":
-            right = old > 0 and abs(100 * (now / old - 1) - printed) <= GROWTH_GAP
+        now, old, told = values[level], before[level], values[change]
+        own = _computed(spec, change, now, old)
+        if own is None:
+            right = False
+        elif spec["fields"][change][1] == "%":
+            rounding = 100 * (half(row, level) + half(prior, level) * now / old) / old
+            opposite = own * told < 0 and abs(own - told) > rounding + half(row, change) + 1e-6
+            right = abs(own - told) <= GROWTH_GAP and not opposite
         else:
-            now, old = 10_000 * now, 10_000 * old
-            limit = sum(map(_half_unit, (now, old, printed)))
-            right = abs(now - old - printed) <= limit + 1e-6
+            rounding = 10_000 * (half(row, level) + half(prior, level)) + half(row, change)
+            right = abs(own - told) <= rounding + 1e-6
         if not right:
-            bad += [level, change]
+            bad |= {level: now, change: told}
     return bad
+
+
+def sides(spec: Mapping, change: str, row: Mapping, prior: Mapping) -> str:
+    """The two figures that did not agree: the announced change and the one worked out."""
+    level = spec["announced"][change]
+    now, told = (row["mismatch"][f] for f in (level, change))
+    unit, scale = spec["fields"][change][1], spec["fields"][level][1]
+    text = f"公布 {told:+,.10g}{unit}，本期 {now:,.10g}{scale}"
+    old = prior.get("values", {}).get(level)
+    if old is None:
+        return text + "，库内现无上年同期值"
+    own = _computed(spec, change, now, old)
+    worked = "不能自算" if own is None else f"自算 {own:+,.2f}{unit}"
+    return f"{text}，上年同期 {old:,.10g}{scale}，{worked}"

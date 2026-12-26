@@ -138,7 +138,10 @@ def _period(title: str, suffix: str) -> date:
 
 
 def _fiscal(
-    text: str, period: date, unread: list[str] | None = None
+    text: str,
+    period: date,
+    unread: list[str] | None = None,
+    printed: dict[str, float] | None = None,
 ) -> dict[str, float]:
     # 往年标题有时只写“11月”，正文须明确为 1-11 月累计。
     spans = [f"1-{period.month}月"] + [
@@ -157,6 +160,7 @@ def _fiscal(
         if match:
             values[key] = float(match[1])
     gaps: list[str] = []
+    digits: dict[str, float] = {}
     for key in _TOTALS_YOY:
         if match := re.search(_FISCAL[key] + _AMOUNT, text):
             if (rate := comparison.growth(text, match)) is not None:
@@ -175,10 +179,15 @@ def _fiscal(
             gaps += [key, key + "_yoy"] if match == comparison.UNREAD else [key]
             continue
         values[key] = float(match["amount"])
+        digits[key] = comparison.last_digit(match["amount"])
         if match["since"]:
             values[key + "_yoy"] = comparison.rate(match)
+            rate = match["up"] or match["down"] or "0.0"
+            digits[key + "_yoy"] = comparison.last_digit(rate, 100 if match["times"] == "倍" else 1)
     if unread is not None:
         unread += gaps
+    if printed is not None:
+        printed |= digits
     if not {"fiscal_revenue", "fiscal_spending", "tax_revenue"} <= values.keys():
         raise ValueError("财政收支主要金额或单位缺失")
     return values
@@ -281,8 +290,9 @@ def fetch(
                 raise ValueError(f"财政部公报标题或发布日期异常：{url}")
             text = re.sub(r"\s+", "", unescape(re.sub(r"<[^>]+>", "", raw)))
             unread: list[str] = []
+            printed: dict[str, float] = {}
             values = (
-                _fiscal(text, period, unread)
+                _fiscal(text, period, unread, printed)
                 if feed_id == "mof_fiscal"
                 else _debt(text, period)
             )
@@ -292,7 +302,8 @@ def fetch(
                 "url": url,
                 "values": values,
             }
-            yield record | ({"unread": unread} if unread else {})
+            notes = {"unread": unread, "printed": printed}
+            yield record | {k: v for k, v in notes.items() if v}
         page += 1
         if period == start:
             return

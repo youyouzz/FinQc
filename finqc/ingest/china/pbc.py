@@ -216,7 +216,12 @@ def _parts(sentence: str, names: dict[str, str]) -> tuple[dict[str, float], list
     ]
 
 
-def _flows(text: str, when: date, unread: list[str] | None = None) -> dict[str, float]:
+def _flows(
+    text: str,
+    when: date,
+    unread: list[str] | None = None,
+    printed: dict[str, float] | None = None,
+) -> dict[str, float]:
     # Only January's monthly figure is also a year-to-date figure.
     months = (*"一二三四五六七八九十", "十一", "十二")
     spans = [f"前{months[when.month - 1]}个月"]
@@ -227,6 +232,7 @@ def _flows(text: str, when: date, unread: list[str] | None = None) -> dict[str, 
         spans.append("前两个月")
     span = "(?:" + "|".join(spans) + ")"
     values: dict[str, float] = {}
+    digits: dict[str, float] = {}
     gaps: list[str] = []
 
     cumulative = "(?:累计)?" if when.month == 1 else "累计"
@@ -247,9 +253,16 @@ def _flows(text: str, when: date, unread: list[str] | None = None) -> dict[str, 
                     gaps.append(key + "_yoy_diff")
                 continue
             values[key + "_ytd"] = _amount(match)
+            step = comparison.last_digit(match["amount"], 1 if match["unit"] == "万亿元" else 1e-4)
+            digits[key + "_ytd"] = step
             if match["since"]:
                 # Use the announced difference: subtracting rounded totals loses precision.
                 values[key + "_yoy_diff"] = comparison.difference(match)
+                digits[key + "_yoy_diff"] = (
+                    comparison.last_digit(match["by"], 10_000 if match["wan"] else 1)
+                    if match["by"]
+                    else 10_000 * step  # 持平, to the digits of the amount
+                )
 
     # A department paragraph may omit the year, but must not describe last year.
     span = rf"(?<!\d)(?<!\d{{4}}年)(?:{when.year}年)?" + span
@@ -274,11 +287,16 @@ def _flows(text: str, when: date, unread: list[str] | None = None) -> dict[str, 
         gaps += missed
     if unread is not None:
         unread += [key for key in dict.fromkeys(gaps) if key not in values]
+    if printed is not None:
+        printed |= digits
     return values
 
 
 def _values(
-    page: _Page, when: date, unread: list[str] | None = None
+    page: _Page,
+    when: date,
+    unread: list[str] | None = None,
+    printed: dict[str, float] | None = None,
 ) -> dict[str, float]:
     title = page.meta.get("ArticleTitle")
     if title and _report(title) != when:
@@ -311,7 +329,7 @@ def _values(
             unread.append(key + "_yoy")
     if "m2" not in values:
         raise ValueError("央行金融统计报告未找到M2余额")
-    values.update(_flows(text, when, unread))
+    values.update(_flows(text, when, unread, printed))
     for key, pattern in (
         ("fx_reserves", "国家外汇储备余额为?" + _NUMBER + "万亿美元"),
         ("interbank_rate", "同业拆借月?加权平均利率为" + _NUMBER + "%"),
@@ -476,13 +494,15 @@ def fetch(
             if published < when:
                 raise ValueError("央行公报发布日期早于观测期末")
             unread: list[str] = []
+            printed: dict[str, float] = {}
             record = {
                 "period": when.isoformat()[:7],
                 "published": published.isoformat(),
                 "url": link,
-                "values": _values(article, when, unread),
+                "values": _values(article, when, unread, printed),
             }
-            yield record | ({"unread": unread} if unread else {})
+            notes = {"unread": unread, "printed": printed}
+            yield record | {k: v for k, v in notes.items() if v}
         if min(when for when, _ in page.reports) <= start:
             break
         url = page.next_page

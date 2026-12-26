@@ -27,8 +27,11 @@ DEFAULT_ROOT = Path(__file__).resolve().parents[3] / "data"
 SOURCE = "cn_official"
 VERSION = "china_releases@1"
 #: Fields a release prints that were not taken: in words the parser does not know, or at odds
-#: with last year's stored amount. Text columns, there only when a row needs them.
+#: with last year's stored amount, then with the figure refused.
 GAPS = ("unread", "mismatch")
+#: And what one step in the last digit of a figure is worth, for that comparison with last year's.
+#: Text columns, there only when a row needs them.
+NOTES = (*GAPS, "printed")
 
 
 def folder(root: Path) -> Path:
@@ -254,12 +257,20 @@ def validate(feed: str, spec: dict, rec: dict, when: datetime) -> None:
     for column in GAPS:
         if set(rec.get(column, ())) - (spec["fields"].keys() - values.keys()):
             raise ValueError(f"{feed} 未采用的指标与读数或定义冲突")
+    if rec.get("printed", {}).keys() - values.keys():
+        raise ValueError(f"{feed} 印刷精度没有对应的读数")
 
 
 def revised_fields(before: dict, after: dict) -> list[str]:
     """Fields whose stored figure changed. One stored for the first time is not a revision:
     the source printed it all along and the parser has only now learned to read it."""
     return [k for k, v in after.items() if k in before and before[k] != v]
+
+
+def _note(value: list | dict | None) -> str | None:
+    """A note as text: field,field or field=figure,field=figure."""
+    items = value.items() if isinstance(value, dict) else ((k, None) for k in value or ())
+    return ",".join(k if v is None else f"{k}={v:.15g}" for k, v in items) or None
 
 
 def write_vintage(
@@ -282,8 +293,8 @@ def write_vintage(
         ("url", pa.string()),
         *((key, pa.float64()) for key in spec["fields"]),
     ]
-    gaps = [k for k in GAPS if any(row.get(k) for row in rows.values())]
-    columns += [(k, pa.string()) for k in gaps]
+    notes = [k for k in NOTES if any(row.get(k) for row in rows.values())]
+    columns += [(k, pa.string()) for k in notes]
     entries = []
     for label, row in sorted(rows.items()):
         seen = datetime.fromisoformat(row["seen"])
@@ -300,7 +311,7 @@ def write_vintage(
                 date=period_start(label, spec["freq"]),
                 **{k: row[k] for k in ("id", "period", "published", "seen", "url")},
                 **row["values"],
-                **{k: ",".join(row.get(k, ())) or None for k in gaps},
+                **{k: _note(row.get(k)) for k in notes},
             )
         )
     table = pa.Table.from_pylist(
@@ -314,7 +325,7 @@ def write_vintage(
 
 
 def _content(rec: dict) -> tuple:
-    return rec["values"], *(sorted(rec.get(k, ())) for k in GAPS)
+    return rec["values"], sorted(rec.get("unread", ())), rec.get("mismatch", {})
 
 
 def _changed(feed, spec, group, records, known, now):
@@ -348,35 +359,57 @@ def _refuse_mismatches(spec, existing, updates) -> None:
 
     Over all periods, oldest first: a year that has just come in is the first check of the year
     after it, and a figure given up is no measure for the next."""
-    rows = {p: r["values"] for p, r in (existing | updates).items()}
+    if not spec.get("announced"):
+        return
+    rows = existing | updates
+    digits = comparison.coarsest(spec, rows.values())
     for period in sorted(rows):
-        prior = rows.get(f"{int(period[:4]) - 1}{period[4:]}", {})
-        bad = comparison.mismatched(spec, rows[period], prior)
+        rec = rows[period]
+        bad = comparison.mismatched(spec, rec, rows.get(_year_before(period), {}), digits)
         if not bad:
             continue
-        rec = updates.get(period) or existing[period]
-        rows[period] = {k: v for k, v in rec["values"].items() if k not in bad}
-        updates[period] = {
-            k: rec[k] for k in ("period", "published", "url", "unread") if k in rec
-        } | {"values": rows[period], "mismatch": sorted({*bad, *rec.get("mismatch", ())})}
+        rest = {k: rec[k] for k in ("period", "published", "url", "unread") if k in rec}
+        for key in ("values", "printed"):
+            rest[key] = {k: v for k, v in rec.get(key, {}).items() if k not in bad}
+        rows[period] = updates[period] = rest | {"mismatch": rec.get("mismatch", {}) | bad}
 
 
-def _untaken(spec, rows) -> str:
-    """The printed figures that were left out, by reason, for the reader to look up."""
+def _year_before(period: str) -> str:
+    return f"{int(period[:4]) - 1}{period[4:]}"
+
+
+def refused(spec, rows, periods=None) -> list[str]:
+    """Every figure given up for not leading back to last year's, with both sides of it.
+
+    `rows` are all stored releases of a feed, `periods` the ones asked about."""
+    return [
+        f"{spec['fields'][level][0]} {period}：{comparison.MISMATCH}"
+        f"（{comparison.sides(spec, change, rows[period], rows.get(_year_before(period), {}))}）"
+        for period in sorted(rows if periods is None else periods)
+        for change, level in spec.get("announced", {}).items()
+        if change in rows[period].get("mismatch", ())
+    ]
+
+
+def _untaken(spec, rows, periods) -> str:
+    """The printed figures of these periods that were left out, by reason, for the reader to look
+    up. Those at odds with last year's follow one by one."""
     found: dict[tuple[str, str], list[str]] = {}
     pairs = spec.get("announced", {})
-    for period, row in sorted(rows.items()):
-        for field in (f for k in GAPS for f in row.get(k, ())):
+    for period in sorted(periods):
+        row = rows[period]
+        for field in row.get("unread", ()):
             level = pairs.get(field)
             if level and comparison.gap(row, level):
                 continue  # named with its amount
             changes = [change for change, amount in pairs.items() if amount == field]
             why = comparison.gap(row, field, *changes)
             found.setdefault((spec["fields"][field][0], why), []).append(period)
-    return "；".join(
-        f"{name} {periods[-1]}{f' 等 {len(periods)} 期' * (len(periods) > 1)}：{why}"
-        for (name, why), periods in found.items()
-    )
+    lines = [
+        f"{name} {seen[-1]}{f' 等 {len(seen)} 期' * (len(seen) > 1)}：{why}"
+        for (name, why), seen in found.items()
+    ]
+    return "；".join(lines + refused(spec, rows, periods))
 
 
 def update(
@@ -482,7 +515,7 @@ def update(
         latest = existing | updates
         for period in same:
             del updates[period]
-        if gaps := _untaken(spec, {p: latest[p] for p in {*fetched, *updates}}):
+        if gaps := _untaken(spec, latest, {*fetched, *updates}):
             result["gaps"][feed] = gaps
             result["errors"][feed] = "；".join(filter(None, (result["errors"].get(feed), gaps)))
         if updates:

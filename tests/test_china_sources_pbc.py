@@ -97,6 +97,19 @@ def test_combined_report_uses_observation_end_and_published_yoy() -> None:
                 "interbank_rate": 1.3,
                 "repo_rate": 1.45,
             },
+            # What one step in the last printed digit is worth, in the unit of the field.
+            "printed": {
+                "tsf_flow_ytd": 1,
+                "tsf_flow_yoy_diff": 1,
+                "real_rmb_loans_ytd": 1,
+                "real_rmb_loans_yoy_diff": 100,
+                "corp_bond_net_ytd": 0.0001,
+                "corp_bond_net_yoy_diff": 1,
+                "gov_bond_net_ytd": 1,
+                "gov_bond_net_yoy_diff": 100,
+                "equity_ytd": 0.0001,
+                "equity_yoy_diff": 1,
+            },
         }
     ]
     assert set(rows[0]["values"]) == set(pbc.FEEDS["pbc_money"]["fields"])
