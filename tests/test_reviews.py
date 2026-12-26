@@ -107,7 +107,7 @@ def test_price_crossings_staleness_and_filing_without_new_trade() -> None:
     assert not reviews.price_events(dict(row, stale=True), {})
     assert not reviews.price_events({}, row)
     filing = dict(row, statement={"period": "2025-12-31"})
-    assert reviews.price_events(filing, row) == ["新增截至 2025-12-31 的可用财报"]
+    assert reviews.price_events(filing, row) == [("新增截至 2025-12-31 的可用财报", None)]
     assert not reviews.price_events(filing, filing)
     assert not reviews.price_events(
         dict(row, statement={"period": "2025-06-30"}), filing
@@ -302,6 +302,38 @@ def test_a_new_variety_starts_without_a_reminder() -> None:
     assert [text[:4] for text in alerts["shfe:al"]] == ["交割仓库", "仓单周变"]
 
 
+@pytest.mark.parametrize("before", ["nothing", "names only", "all but copper", "copper"])
+def test_the_first_stored_week_is_a_start_whatever_the_last_packet_held(before) -> None:
+    """`weeks_stored` comes with the panel: weeks this job has kept a reading of."""
+    s, old = packet(), packet()
+    old["macro"] = {}
+    s["commodities"]["stocks"]["cu"]["stock_change"] = 50
+    s["commodities"]["quotes"]["cu"] = {"close": 105, "change": 9}
+    prior = old["commodities"]
+    prior["report"]["day"] = "2026-02-20"
+    if before == "nothing":
+        prior["stocks"], prior["quotes"] = {}, {}
+    elif before == "names only":  # the first download failed and left the name
+        prior["stocks"]["cu"] = prior["quotes"]["cu"] = {"name": "沪铜"}
+    elif before == "all but copper":
+        del prior["stocks"]["cu"]
+    else:
+        prior["stocks"]["cu"]["day"] = "2026-02-19"
+        prior["quotes"]["cu"] = {"close": 96}
+
+    def copper(stocks: int, quotes: int) -> list[str]:
+        s["commodities"]["stocks"]["cu"]["weeks_stored"] = stocks
+        s["commodities"]["quotes"]["cu"]["weeks_stored"] = quotes
+        alerts = reviews.agenda(s, old, [], NOW)["alerts"].get("shfe:cu", [])
+        return [text[:4] for text in alerts]
+
+    assert copper(1, 1) == []
+    assert copper(2, 1) == ["交割仓库"]  # each table counts for itself
+    assert copper(1, 2) == ["同合约收"]
+    # Back after a gap, or after the first download had failed for weeks.
+    assert copper(2, 2) == ["同合约收", "交割仓库"]
+
+
 def question(sid: str, *watch: str, **changes) -> dict:
     """An open question written before any of the packet's data arrived."""
     note = {"id": sid, "current": True, "status": "open"}
@@ -358,6 +390,19 @@ def test_reminders_skip_known_data_retired_and_renamed_subjects() -> None:
 
     s["instruments"]["shfe:al"]["retired"] = True
     assert heard(s, question("shfe:al", "wb:aluminum")) == [[]]
+    # A fund that left the watch list does not bring its benchmark along any more.
+    s["market_flows"]["changes"] = {"demo": "20 日净额转正"}
+    fund, both = question("shfe:cu", "sec:FUND.US"), ["sec:FUND.US", "benchmark:demo"]
+    old = dict(packet(), macro={}, commodities={}, market_flows={"groups": {}})
+
+    def flows(note: dict) -> list[str]:
+        return reviews.agenda(s, old, [note], NOW)["pending"][0]["flow_updates"]
+
+    assert heard(s, fund) == [["benchmark:demo"]] and flows(fund) == ["demo"]
+    s["instruments"]["sec:FUND.US"]["retired"] = True
+    assert heard(s, fund) == [[]] and flows(fund) == []
+    assert heard(s, question("shfe:cu", *both)) == [["benchmark:demo"]]
+    assert flows(question("shfe:cu", *both)) == ["demo"]
     assert heard(s, question("wb:aluminum", "shfe:al")) == [["wb:aluminum"]]
     # The symbol now names another company, so its moves are not evidence on the old one.
     s = packet()
@@ -397,3 +442,57 @@ def test_brief_and_order_of_idle_and_reminded_questions() -> None:
     assert "有新证据" not in text  # a reminder is a price move, not evidence
     tight = reviews.agenda(s, old, notes, NOW, idle_limit=7)["pending"]
     assert [n["id"] for n in tight if n["due"]] == ["moved", "idle", "quiet"]
+
+
+def test_each_reason_keeps_the_time_of_its_own_source() -> None:
+    """A filing and the prices, or two tables of one metal, reach this machine on their own."""
+    s, old = packet(), dict(packet(), macro={}, commodities={}, market_flows={"groups": {}})
+    row = {"source_id": "x", "day": "2026-02-27", "week": 0.09, "clean": "2026-02-28T01:00:00+00:00"}
+    filing = {"period": "2025-12-31", "available": "2026-02-20", "vintage": "20260226T010000Z"}
+    s["prices"]["SAMPLE.US"] = dict(row, statement=filing)
+    old["prices"] = {"SAMPLE.US": {"source_id": "x", "day": "2026-02-20", "statement": {}}}
+
+    def reasons(sid: str, created: str) -> list[str]:
+        (note,) = reviews.agenda(s, old, [question(sid, created_at=created)], NOW)["pending"]
+        return [text for item in note["alerts"] for text in item["reasons"]]
+
+    between = "2026-02-27T00:00:00+00:00"
+    price, report = "近五个有效交易日 +9.0%", "新增截至 2025-12-31 的可用财报"
+    assert reasons("sec:SAMPLE.US", "2026-02-25T00:00:00+00:00") == [price, report]
+    assert reasons("sec:SAMPLE.US", between) == [price]
+    filing["vintage"], row["clean"] = "20260228T010000Z", "2026-02-26T01:00:00+00:00"
+    s["prices"]["SAMPLE.US"] = dict(row, statement=filing)
+    assert reasons("sec:SAMPLE.US", between) == [report]
+    # Downloaded early, a filing still counts from the day it may be used.
+    filing |= {"vintage": "20260220T010000Z", "available": "2026-02-27"}
+    assert reasons("sec:SAMPLE.US", between) == [report]
+    assert reasons("sec:SAMPLE.US", "2026-02-28T01:00:00+00:00") == []
+
+    # A company hears of the metal, and only of the part that is new.
+    s["commodities"]["report"]["vintage"] = "20260226T080000Z.parquet"
+    s["commodities"]["stocks"]["al"]["vintage"] = "20260228T080000Z.parquet"
+    s["macro"]["worldbank/cmo/aluminum"]["vintage"] = "20260226T080000Z.parquet"
+    company = "sec:000933.SZ"
+    (text,) = reasons(company, "2026-02-25T00:00:00+00:00")
+    assert "收盘价" in text and "月均价" in text and "库存" in text
+    (text,) = reasons(company, between)
+    assert text == "沪铝交割仓库库存周变化 -10.0%、仓单周变化 +10.0%，核对成本与售价敞口"
+    assert reasons(company, "2026-03-01T00:00:00+00:00") == []
+    # The list for the whole packet still tells everything.
+    alerts = reviews.agenda(s, old, [], NOW)["alerts"]
+    assert "收盘价" in alerts[company][0] and "库存" in alerts[company][0]
+
+
+def test_a_cited_alert_stays_cited_when_its_id_loses_the_date() -> None:
+    s = packet()
+    s["instruments"]["shfe:al"]["related"] = ["factor:x"]
+    event = {"id": "alert:x@1:rule", "subjects": ["factor:x"], "label": "x", "ref": "r"}
+    report = {"ref": "r", "created_at": "2026-02-28T00:00:00+00:00"}
+    s["research"] = {"events": [event], "reports": [report]}
+
+    def triggers(*cited: str) -> list[dict]:
+        note = question("shfe:al", cited_events=list(cited))
+        return reviews.agenda(s, packet(), [note], NOW)["pending"][0]["triggers"]
+
+    assert triggers() == triggers("alert:x@1:other:2026-02-01") == [event]
+    assert triggers("alert:x@1:rule") == triggers("alert:x@1:rule:2026-02-01") == []

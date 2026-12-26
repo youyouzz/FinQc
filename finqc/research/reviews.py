@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
-from finqc.research import macro_watch, tracking
+from finqc.research import evidence, macro_watch, tracking
 from finqc.research.archive import LOCAL
 
 #: @5: a company reminder quotes the commodity move, one line per benchmark.
@@ -14,26 +14,52 @@ VERSION = "instrument-reviews@6"
 CADENCES = {"weekly": "周度", "monthly": "月度", "quarterly": "季度"}
 
 
-def price_events(row: dict, prior: dict) -> list[str]:
+# A reminder and when its data arrived.
+News = tuple[str, datetime | None]
+# What the metals of a company did: benchmark -> (metal, its reminders). SHFE and World Bank
+# aluminium are one piece of news.
+Moves = dict[str, list[tuple[str, list[News]]]]
+
+
+def _obtained(row: dict) -> datetime | None:
+    """When a row reached this machine: a vintage's file name or the time of the cleaning."""
+    stamp = row.get("vintage") or row.get("clean")
+    return datetime.fromisoformat(stamp.removesuffix(".parquet")) if stamp else None
+
+
+def _filed(statement: dict) -> datetime | None:
+    """When a filing could first be used: downloaded, and its day of availability over."""
+    at = _obtained(statement)
+    if at and (day := statement.get("available")):
+        usable = datetime.fromisoformat(day).replace(tzinfo=LOCAL) + timedelta(days=1)
+        return max(at, usable)
+    return at
+
+
+def price_events(row: dict, prior: dict) -> list[News]:
     """A fresh filing can arrive without a change to the last trading day."""
     if not row.get("day") or row.get("stale"):
         return []
     if prior.get("source_id") != row.get("source_id"):
         prior = {}
-    notes = []
+    notes: list[News] = []
+    priced, filed = _obtained(row), _filed(row.get("statement", {}))
     if row["day"] > prior.get("day", "") and abs(row.get("week") or 0) >= 0.05:
-        notes.append(f"近五个有效交易日 {row['week']:+.1%}")
+        notes.append((f"近五个有效交易日 {row['week']:+.1%}", priced))
     if row.get("drawdown", 0) <= -0.30 < prior.get("drawdown", 0):
-        notes.append(f"样本回撤 {row['drawdown']:.1%}，核查盈利、债务及流动性")
+        text = f"样本回撤 {row['drawdown']:.1%}，核查盈利、债务及流动性"
+        notes.append((text, priced))
     if (
         row.get("rank") is not None
         and row["rank"] <= 10
         and (prior.get("rank") is None or prior["rank"] > 10)
     ):
-        notes.append("PE 位于自身历史最低一成，复核周期峰值盈利")
+        # Either half of the ratio can be the news.
+        latest = max((at for at in (priced, filed) if at), default=None)
+        notes.append(("PE 位于自身历史最低一成，复核周期峰值盈利", latest))
     period = row.get("statement", {}).get("period")
     if prior and period and period > prior.get("statement", {}).get("period", ""):
-        notes.append(f"新增截至 {period} 的可用财报")
+        notes.append((f"新增截至 {period} 的可用财报", filed))
     return notes
 
 
@@ -51,21 +77,10 @@ def _change(row: dict, key: str, delta: str, label: str, limit: float) -> list[s
     return [f"{label}周变化 {row[delta] / base:+.1%}"]
 
 
-def _obtained(row: dict) -> datetime | None:
-    """When a row reached this machine: a vintage's file name or the time of the cleaning."""
-    stamp = row.get("vintage") or row.get("clean")
-    return datetime.fromisoformat(stamp.removesuffix(".parquet")) if stamp else None
-
-
-# A reminder and when its data arrived.
-News = tuple[str, datetime | None]
-
-
 def _events(item: dict, s: dict, old: dict) -> list[News]:
     if symbol := item.get("symbol"):
         row = s["prices"].get(symbol, {})
-        reasons = price_events(row, old.get("prices", {}).get(symbol, {}))
-        return [(text, _obtained(row)) for text in reasons]
+        return price_events(row, old.get("prices", {}).get(symbol, {}))
     series = item.get("series") or ""
     if series.startswith("worldbank/cmo/"):
         row = s["macro"].get(series, {})
@@ -78,7 +93,13 @@ def _events(item: dict, s: dict, old: dict) -> list[News]:
     panel, prior = s["commodities"], old.get("commodities", {})
 
     def followed(table: str) -> bool:
-        """A variety added since the last packet starts with a reading, not with a reminder."""
+        """A variety starts with a reading, not with a reminder.
+
+        `weeks_stored` counts the weeks this job has kept a reading of. A panel without it only
+        tells whether the last packet had a row, even one that held nothing but a name."""
+        weeks = panel.get(table, {}).get(code, {}).get("weeks_stored")
+        if weeks is not None:
+            return weeks > 1
         return not prior.get(table) or code in prior[table]
 
     events: list[News] = []
@@ -94,13 +115,19 @@ def _events(item: dict, s: dict, old: dict) -> list[News]:
     return events
 
 
+def _benchmark(objects: dict, sid: str) -> str | None:
+    """An object that left the watch list no longer brings its benchmark along."""
+    item = objects.get(sid, {})
+    return None if item.get("retired") else item.get("benchmark")
+
+
 def _concerns(note: dict, objects: dict, identity_changed: bool) -> list[str]:
     """Whose reminders belong under a question: its subject, what it watches, the benchmark of
     either, and the members of a benchmark it names. Siblings under a benchmark do not count."""
     own = [] if identity_changed else [note["instrument_id"]]
     found = dict.fromkeys([*own, *note.get("watch", [])])
     for sid in list(found):
-        if key := objects.get(sid, {}).get("benchmark"):
+        if key := _benchmark(objects, sid):
             found[f"benchmark:{key}"] = None
         if sid.startswith("benchmark:"):
             members = (
@@ -112,14 +139,21 @@ def _concerns(note: dict, objects: dict, identity_changed: bool) -> list[str]:
     return list(found)
 
 
-def _unseen(news: list[News], note: dict) -> list[str]:
-    """Drop what was already on this machine when the note was written."""
-    made = note.get("created_at")
-    return [
-        text
-        for text, at in news
-        if not (at and made) or at > datetime.fromisoformat(made)
-    ]
+def _told(news: list[News], moves: Moves, made: str | None = None) -> list[str]:
+    """The reminders of one object, without what was on this machine at `made`.
+
+    Each reading is judged by itself before several of them share a sentence."""
+    since = datetime.fromisoformat(made) if made else None
+
+    def new(rows: list[News]) -> list[str]:
+        return [text for text, at in rows if not (at and since) or at > since]
+
+    lines = new(news)
+    for metals in moves.values():
+        parts = [name + "、".join(kept) for name, rows in metals if (kept := new(rows))]
+        if parts:
+            lines.append("；".join(parts) + "，核对成本与售价敞口")
+    return lines
 
 
 def agenda(
@@ -163,8 +197,7 @@ def agenda(
         ):
             text = f"基准近五日 {quote['week']:+.1%}，核对成分、跟踪偏差与申赎"
             alerts[bid].append((text, _obtained(quote)))
-    # company -> benchmark -> moves. SHFE and World Bank aluminium are one piece of news.
-    moves: dict[str, dict[str, list[News]]] = defaultdict(lambda: defaultdict(list))
+    moves: dict[str, Moves] = defaultdict(lambda: defaultdict(list))
     for iid, item in active.items():
         if item.get("benchmark") in groups:
             continue
@@ -180,14 +213,8 @@ def agenda(
             if not item.get("symbol"):
                 for peer in item["related"]:
                     if peer in active and active[peer].get("symbol"):
-                        text = item["name"] + "、".join(t for t, _ in changes)
-                        latest = max((at for _, at in changes if at), default=None)
-                        moves[peer][item.get("benchmark") or iid].append((text, latest))
-    for peer, by_benchmark in moves.items():
-        for news in by_benchmark.values():
-            text = "；".join(t for t, _ in news) + "，核对成本与售价敞口"
-            latest = max((at for _, at in news if at), default=None)
-            alerts[peer].append((text, latest))
+                        news = (item["name"], changes)
+                        moves[peer][item.get("benchmark") or iid].append(news)
 
     watch = s.get("macro_watch", {})
     if watch and (full or run["weekly"] or not old.get("macro_watch")):
@@ -213,7 +240,7 @@ def agenda(
         sid = note["instrument_id"]
         obj = objects.get(sid)
         links = {sid, *note.get("watch", []), *(obj or {}).get("related", [])}
-        cited = set(note.get("cited_events", []))
+        cited = set(map(evidence.event_id, note.get("cited_events", [])))
         if (
             old.get("created_at")
             and note.get("created_at")
@@ -247,7 +274,7 @@ def agenda(
             else []
         )
         for target in note.get("watch", []):
-            if benchmark := objects.get(target, {}).get("benchmark"):
+            if benchmark := _benchmark(objects, target):
                 monitored.add(f"benchmark:{benchmark}")
         flows = s.get("market_flows", {})
         flow_updates = [
@@ -260,7 +287,11 @@ def agenda(
             for target in _concerns(note, objects, identity_changed)
             if obj
             and not obj.get("retired")
-            and (reasons := _unseen(alerts.get(target, []), note))
+            and (
+                reasons := _told(
+                    alerts.get(target, []), moves.get(target, {}), note.get("created_at")
+                )
+            )
         ]
         pending.append(
             {
@@ -304,7 +335,10 @@ def agenda(
     )
     return {
         "routine": dict(routine),
-        "alerts": {k: [text for text, _ in news] for k, news in alerts.items()},
+        "alerts": {
+            k: _told(alerts.get(k, []), moves.get(k, {}))
+            for k in dict.fromkeys([*alerts, *moves])
+        },
         "pending": pending,
         "idle_limit": idle_limit,
     }
