@@ -32,6 +32,7 @@ description: 在 FinQc 中做长期资产配置研究和跨期跟踪。每期复
 | 何时读取 | 研究清单 |
 |---|---|
 | 每期和预览 | [周度研究与报告写法](references/weekly.md) · [资金证据与配置复核](references/allocation/flows.md) |
+| 核对 2027 年会议、数据发布和政策实施日期 | [2027 年关键日期](references/calendar-2027.md) |
 | 看宽基、风格与市场广度 | [权益指数](references/indices/equity.md) · [红利低波](references/styles/dividend-low-volatility.md) |
 | 伯克希尔或资本配置案例 | [伯克希尔](references/companies/berkshire.md) |
 | `monthly` 为真或用户点名月度专题 | [月度宏观假设与反证](references/monthly.md) |
