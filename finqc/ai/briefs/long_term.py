@@ -24,7 +24,7 @@ from finqc.features import macro_watch as watch_inputs
 from finqc.features import (
     market_flows as flow_inputs,
 )
-from finqc.ingest import etf, macro
+from finqc.ingest import etf, faults, macro
 from finqc.ingest.china import FEEDS
 from finqc.ingest.shfe import STOCKS
 from finqc.research import (
@@ -49,25 +49,29 @@ def periods(when: datetime) -> dict[str, str]:
     }
 
 
+def requests(specs: tuple[monitor.Series, ...]) -> list[tuple[str, str]]:
+    """The (source, series) pairs `refresh` asks for, beside the mainland funds."""
+    pairs = [(spec.source, spec.code) for spec in specs]
+    pairs.extend((raw.source, raw.series) for raw in watch_inputs.INPUTS)
+    pairs.extend(market_flows.inputs())
+    pairs.append(("shfe", "weekly"))
+    pairs.extend(("shfe_stock", code) for code in STOCKS)
+    return pairs
+
+
 def refresh(specs: tuple[monitor.Series, ...]) -> dict[str, str]:
     """Why each ``source/series`` kept its old version, as a kind of `updates.FAULTS`.
 
     ``lost`` marks a series that was stored with a weaker optional column. Uses the existing
     validation and immutable vintages, and keeps credentials and exception texts out."""
-    requests = [(spec.source, spec.code) for spec in specs]
-    requests.extend((raw.source, raw.series) for raw in watch_inputs.INPUTS)
-    requests.extend(market_flows.inputs())
-    requests.append(("shfe", "weekly"))
-    requests.extend(("shfe_stock", code) for code in STOCKS)
-    planned, missing = macro.plan(requests)
+    planned, missing = macro.plan(requests(specs))
     errors = dict.fromkeys(missing, "no registered source")
-    errors |= etf.update_cn(macro.ROOT, instruments.fund_symbols())
-    kinds = {key: updates.fault(detail) for key, detail in errors.items()}
-    for row in macro.run_plan(macro.ROOT, planned):
-        if not row["ok"]:
-            kinds[f"{row['source']}/{row['series']}"] = updates.fault(row["error"])
-        elif row.get("lost"):
-            kinds[f"{row['source']}/{row['series']}"] = "lost"
+    lost: list[str] = []
+    errors |= etf.update_cn(macro.ROOT, instruments.fund_symbols(), lost)
+    kinds = {key: faults.fault(detail) for key, detail in errors.items()}
+    kinds |= dict.fromkeys(lost, "lost")
+    kinds |= faults.kinds(macro.run_plan(macro.ROOT, planned))
+    faults.note("refresh", kinds)
     return kinds
 
 
@@ -144,6 +148,8 @@ def continuity(public: dict) -> list[str]:
 def reminders(s: dict) -> list[str]:
     agenda = s["tracking"]
     lines = ["", "## 跨期研究", ""]
+    if notice := agenda.get("notice"):
+        lines.append(f"- {notice}。")
     for note in agenda["pending"]:
         label = "到期复核" if note["due"] else "待跟踪"
         if note["idle_days"] >= agenda["idle_limit"]:
@@ -420,6 +426,7 @@ def render(s: dict, old: dict, when: datetime) -> str:
     ]
     if states := s.get("market_update"):
         lines.extend(updates.market_lines(states))
+        lines.extend(updates.job_lines(s["job_failed"]))
     # The US calendar arrives with the quotes, so the lines above already cover it.
     if (flows := s.get("market_flows")) and (
         note := market_flows.calendar_notes(flows).get("cn")
@@ -435,11 +442,13 @@ def render(s: dict, old: dict, when: datetime) -> str:
         "",
     ]
     lines.extend("- " + line for line in review(s, old))
-    funds = instruments.fund_symbols() if s.get("market_flows") else set()
+    funds, quiet = set(), set()
+    if flows := s.get("market_flows"):
+        funds, quiet = instruments.fund_symbols(), updates.unquoted(s["prices"], flows)
     missing = [
         r["name"]
         for name, r in s["prices"].items()
-        if "day" not in r and name not in funds
+        if "day" not in r and name not in quiet
     ]
     stale = [r["name"] for r in s["prices"].values() if r.get("stale")]
     if stale:
@@ -561,19 +570,29 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
     monthly = full or old.get("periods", {}).get("month") != keys["month"]
     quarterly = full or old.get("periods", {}).get("quarter") != keys["quarter"]
     specs = monitor.WEEKLY + (monitor.MONTHLY if monthly else ())
-    faults: dict[str, str] = {}
+    report = os.environ.get(updates.ENV, "")
+    kinds: dict[str, str] = {}
     if fetch:
-        faults = dict(refresh(specs))
-        faults |= updates.bulletin_faults(china_macro.refresh_due(pit.DATA), pit.DATA)
-    lost = [key for key, kind in faults.items() if kind == "lost"]
-    faults = {key: kind for key, kind in faults.items() if kind != "lost"}
+        kinds = updates.unretried(report, requests(specs))
+        kinds.update(refresh(specs))
+        kinds |= updates.bulletin_faults(china_macro.refresh_due(pit.DATA), pit.DATA)
+    lost = [key for key, kind in kinds.items() if kind == "lost"]
+    failed = {key: kind for key, kind in kinds.items() if kind != "lost"}
     when = datetime.now(LOCAL)
     panel = monitor.macro_panel(specs, when, pit.DATA)
     prices = monitor.prices_panel(
         instruments.groups_for_prices(registry), when, pit.DATA
     )
     history = monitor.weekly_valuations(prices, old.get("pe_history", {}))
-    states = updates.markets(prices, when, pit.DATA, os.environ.get(updates.ENV, ""))
+    flows = market_flows.build(
+        when,
+        pit.DATA,
+        prices=prices,
+        previous=old.get("market_flows"),
+        failed={key: updates.FAULTS[kind] for key, kind in failed.items()},
+    )
+    states = updates.markets(prices, when, pit.DATA, report, flows)
+    jobs = updates.failed_jobs(report)
     s: dict = {
         "versions": [
             monitor.VERSION,
@@ -595,23 +614,22 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
         "monthly": monthly,
         "quarterly": quarterly,
         "market_update": states,
-        "fetch_failed": [*updates.unfinished(states), *faults],
-        "fetch_errors": faults,
+        "job_failed": jobs,
+        "fetch_failed": [
+            *updates.unfinished(states),
+            *(f"job/{name}" for name in jobs),
+            *failed,
+        ],
+        "fetch_errors": failed,
         "fetch_lost": lost,
         "prices": prices,
         "commodities": commodities.weekly(when, pit.DATA),
         "pe_history": history,
         "macro": panel,
         "macro_watch": macro_watch.build(
-            when, pit.DATA, old.get("macro_watch"), tuple(faults)
+            when, pit.DATA, old.get("macro_watch"), tuple(failed)
         ),
-        "market_flows": market_flows.build(
-            when,
-            pit.DATA,
-            prices=prices,
-            previous=old.get("market_flows"),
-            failed={key: updates.FAULTS[kind] for key, kind in faults.items()},
-        ),
+        "market_flows": flows,
         "last_macro": old.get("last_macro", {}) | panel,
         "instruments": registry,
         "subject_ids": sorted(catalog),
@@ -630,6 +648,11 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
         s["versions"].append(official.VERSION)
         s["china_macro"] = official.monthly(when, pit.DATA)
     s["commodity_coverage"] = commodities.coverage(s["commodities"], panel)
+    limit, notice = tracking.IDLE_DAYS, None
+    try:
+        limit = tracking.idle_limit(universe)
+    except ValueError:  # a slip in the local file must not cost the whole brief
+        notice = f"观察范围文件里的 idle_days 不是正整数，本期按 {limit} 天判断到期"
     s["tracking"] = reviews.agenda(
         s,
         old,
@@ -637,8 +660,8 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
         when,
         full=full,
         catalog=catalog,
-        idle_limit=tracking.idle_limit(universe),
-    )
+        idle_limit=limit,
+    ) | {"notice": notice}
     try:
         s["forecast"] = credit.archive(when, probability)
     except FileNotFoundError:

@@ -61,7 +61,7 @@ from urllib.parse import urlencode
 
 import pandas as pd
 
-from finqc.ingest import macro_batch
+from finqc.ingest import faults, macro_batch
 from finqc.ingest.macro_common import (
     Fetched,
     MacroError,
@@ -645,6 +645,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _report(results: list[dict[str, Any]]) -> int:
+    faults.note("fetch", faults.kinds(results))
     for result in results:
         print(json.dumps(result, ensure_ascii=False))
     failed = [r for r in results if not r["ok"]]

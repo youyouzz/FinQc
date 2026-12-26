@@ -17,7 +17,8 @@
 #
 # Under jobs/long_term.sh --sync, FINQC_MACRO_BATCH marks this run's macro fetches so the
 # brief's refresh reuses them instead of downloading again (finqc.ingest.macro_batch), and
-# FINQC_STEP_LOG names a file that receives one "<step>=ok" or "<step>=failed" line per step.
+# FINQC_STEP_LOG names a file that receives one "<step>=ok" or "<step>=failed" line per step,
+# and from the macro step a "fetch <source>/<series>=<kind>" line per series that failed.
 #
 # Logs: data/runs/daily/logs/YYYY-MM-DD.log.
 #

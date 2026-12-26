@@ -32,6 +32,7 @@ exec 9>data/runs/long-term.lock
 "$PY" -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' || exit 1
 # What happened to the markets, for the head of the brief. Never inherit an earlier value.
 FINQC_MARKET_UPDATE=none
+unset FINQC_STEP_LOG
 if [ "$sync" = 1 ]; then
   if pgrep -f 'finqc[.](ingest[.](cn|hk|us|clean|quality|macro|fundamentals)|engine[.])|jobs/daily[.]sh' >/dev/null; then
     echo "Another data job is active. Retry after it finishes." >&2
@@ -41,6 +42,10 @@ if [ "$sync" = 1 ]; then
   # already fetched (same data root and series, logged success, intact vintage). An id only.
   FINQC_MACRO_BATCH="$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
   export FINQC_MACRO_BATCH
+  # What each step came to, by name and kind only. It stays on disk for a run without a brief.
+  mkdir -p data/runs/daily/logs
+  export FINQC_STEP_LOG="data/runs/daily/logs/$FINQC_MACRO_BATCH.steps"
+  : > "$FINQC_STEP_LOG"
   missing=""
   for name in TUSHARE_TOKEN INDEXONE_API_KEY; do
     [ -n "${!name:-}" ] || missing="$missing $name"  # the name only, never a value
@@ -49,12 +54,11 @@ if [ "$sync" = 1 ]; then
     echo "Markets not updated, unset or empty:$missing. Checking cached quotes." >&2
     FINQC_MARKET_UPDATE="skipped$missing"
   else
-    steps="$(mktemp data/runs/.steps.XXXXXX)"
-    trap 'rm -f "$steps"' EXIT
-    if ! FINQC_STEP_LOG="$steps" jobs/daily.sh --defer-cn-official; then
-      echo "Some market updates failed. Check freshness in the report." >&2
+    if ! jobs/daily.sh --defer-cn-official; then
+      failed="$(sed -n 's/=failed$//p' "$FINQC_STEP_LOG" | paste -sd, -)"
+      echo "Daily job failed at: ${failed:-an unknown step}. See its log and the report." >&2
     fi
-    FINQC_MARKET_UPDATE="ran$(sed 's/^/;/' "$steps" | tr -d '\n')"
+    FINQC_MARKET_UPDATE="ran$(sed 's/^/;/' "$FINQC_STEP_LOG" | tr -d '\n')"
   fi
 fi
 export FINQC_MARKET_UPDATE

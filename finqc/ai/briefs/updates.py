@@ -1,26 +1,33 @@
 """What this run refreshed: markets, sources and trading calendars, for the head of the brief.
 
 Only observed facts. A missing credential is named when the variable is absent from the
-environment; the text of an exception is sorted into a kind and never stored or shown."""
+environment. What the job reports is matched against known names and never repeated as it is."""
 
 from __future__ import annotations
 
 import os
-import re
+from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 
 from finqc.features import instruments, pit
+from finqc.ingest import macro
 from finqc.ingest.china import storage
+from finqc.ingest.faults import CREDENTIALS, fault
 
 #: Set by jobs/long_term.sh on every path: ``none`` (markets were not asked for),
-#: ``skipped <variables>`` or ``ran;<step>=ok|failed;...`` with the steps of jobs/daily.sh.
+#: ``skipped <variables>`` or ``ran;<step>=ok|failed;fetch <source>/<series>=<kind>;...`` with
+#: the steps of jobs/daily.sh and the series its macro step could not refresh.
 ENV = "FINQC_MARKET_UPDATE"
 MARKETS = {"cn": "A 股", "hk": "港股", "us": "美股"}
 STEPS = {"update": "下载", "quality": "质量检查", "clean": "清洗"}
-CREDENTIALS = ("TUSHARE_TOKEN", "INDEXONE_API_KEY")
+#: Steps outside the markets, and what stays as it was when they fail.
+JOBS = {
+    "us fundamentals": "美股财报更新失败，沿用旧版本",
+    "macro update": "宏观日更没有走完，只在日更里抓取的来源沿用旧版本",
+}
 
 #: Why a source kept its old version, in the order shown: what to retry, then what to look into.
 FAULTS = {
@@ -30,55 +37,85 @@ FAULTS = {
     "rejected": "新数据没有通过入库检查，核对来源",
     "source": "没有登记来源",
     "other": "解析失败或其他错误，核对来源格式和抓取程序",
+    "unknown": "没有记录原因，单独运行该来源查看",
 }
-_PATTERNS = {
-    "source": r"^no registered source$",
-    "rejected": (
-        r"last vintage|^no values in |vintage \S+ is older|older ETF observations"
-        r"|no valid ETF shares|返回旧稿或字段缺失"
-    ),
-    "refused": r"HTTP (?:Error )?4(?!29)\d\d|\b4(?!29)\d\d Client Error",
-    "retry": (
-        r"HTTP (?:Error )?(?:429|5\d\d)|\b(?:429 Client|5\d\d Server) Error"
-        r"|failed earlier in this run|time[d ]*-?out|after \d+ attempts|Max retries"
-        r"|Connection|RemoteDisconnected|IncompleteRead|URLError|SSLError"
-    ),
-}
-
-
-def fault(detail: str) -> str:
-    """The kind of a fetch error, from the text the downloader left."""
-    if any(name in detail and not os.environ.get(name) for name in CREDENTIALS):
-        return "credential"
-    for kind, pattern in _PATTERNS.items():
-        if re.search(pattern, detail, re.IGNORECASE):
-            return kind
-    return "other"
 
 
 def bulletin_faults(keys: list[str], root: Path) -> dict[str, str]:
-    """`china_macro.refresh_due` returns keys alone; the reasons are in its check record."""
-    failures = storage.check_state(root).get("failures", {})
-    return {
-        key: fault(failures.get(key.partition("/")[2], {}).get("detail", ""))
-        for key in keys
-    }
+    """`china_macro.refresh_due` returns keys alone; the reasons are in its check record.
+
+    That record can be the very thing that failed, so nothing about it may stop the brief."""
+    try:
+        failures = storage.check_state(root)["failures"]
+    except (OSError, ValueError, KeyError, TypeError):
+        failures = None
+    result = {}
+    for key in keys:
+        try:
+            result[key] = fault(failures[key.partition("/")[2]]["detail"])
+        except (KeyError, TypeError):
+            result[key] = "unknown"
+    return result
+
+
+def _parts(report: str) -> tuple[str, dict[str, str]]:
+    """The head of the job's report and its ``<name>=<result>`` parts. Others are left out."""
+    head, *rows = report.split(";")
+    pairs = (row.rpartition("=") for row in rows)
+    return head.strip() or "none", {name: value for name, _, value in pairs if name}
 
 
 def _state(market: str, report: str) -> dict:
-    """What the job did for one market. A failed step leaves the earlier clean data in place."""
-    head, *steps = report.split(";")
-    status, *missing = head.split()
-    if status == "skipped":
-        return {"status": "skipped", "missing_env": missing}
-    if status != "ran":
+    """What the job did for one market. A failed step leaves the earlier clean data in place.
+
+    Anything the report does not state in the known form is an update that did not finish."""
+    head, results = _parts(report)
+    if head == "none":
         return {"status": "none"}
-    results = dict(s.rsplit("=", 1) for s in steps if s.startswith(f"{market} "))
-    for step in STEPS:
-        if results.get(f"{market} {step}") == "failed":
-            return {"status": "failed", "step": step}
-    done = results.get(f"{market} clean") == "ok"
-    return {"status": "ok" if done else "unfinished"}
+    if head.startswith("skipped "):
+        named = head.split()
+        missing = [n for n in CREDENTIALS if n in named and not os.environ.get(n)]
+        if missing:
+            return {"status": "skipped", "missing_env": missing}
+    if head == "ran":
+        for step in STEPS:
+            if results.get(f"{market} {step}") == "failed":
+                return {"status": "failed", "step": step}
+        if results.get(f"{market} clean") == "ok":
+            return {"status": "ok"}
+    return {"status": "unfinished"}
+
+
+def job_faults(report: str) -> dict[str, str]:
+    """The series the daily macro step could not refresh, or stored with a weaker column."""
+    head, results = _parts(report)
+    found = {}
+    for name, kind in results.items() if head == "ran" else ():
+        step, _, key = name.partition(" ")
+        source, _, series = key.partition("/")
+        known = source in macro.SOURCES and series in macro.SOURCES[source].series
+        if step == "fetch" and known and (kind in FAULTS or kind == "lost"):
+            found[key] = kind
+    return found
+
+
+def unretried(report: str, requested: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """`job_faults` without the series the brief asks for itself: its own result is newer."""
+    again = {f"{source}/{series}" for source, series in requested}
+    return {k: v for k, v in job_faults(report).items() if k not in again}
+
+
+def failed_jobs(report: str) -> list[str]:
+    """Failed steps of the daily job that no market and no single series accounts for."""
+    head, results = _parts(report)
+    failed = [job for job in JOBS if head == "ran" and results.get(job) == "failed"]
+    if any(kind != "lost" for kind in job_faults(report).values()):
+        failed = [job for job in failed if job != "macro update"]
+    return failed
+
+
+def job_lines(jobs: list[str]) -> list[str]:
+    return [f"- {JOBS[job]}。" for job in jobs]
 
 
 def _missed(market: str, day: date, closed: date, root: Path) -> dict:
@@ -97,22 +134,42 @@ def _missed(market: str, day: date, closed: date, root: Path) -> dict:
     }
 
 
-def markets(prices: dict, when: datetime, root: Path, report: str) -> dict[str, dict]:
+def unquoted(symbols: Iterable[str], flows: dict | None = None) -> set[str]:
+    """Registered funds whose missing quote is no gap in this run.
+
+    Mainland funds are followed through their share counts. Hong Kong funds have no quotes until
+    their download is switched on. After that the flow panel carries an error for a failed one."""
+    failed = {
+        row["quote"].get("source")
+        for row in (flows or {}).get("groups", {}).values()
+        if row["quote"].get("error")
+    }
+    return {
+        s
+        for s in instruments.fund_symbols().intersection(symbols)
+        if instruments.security_market(s) != "us" and s not in failed
+    }
+
+
+def markets(
+    prices: dict, when: datetime, root: Path, report: str, flows: dict | None = None
+) -> dict[str, dict]:
     """Per market: what the job did, and how far the quotes used in this packet reach."""
-    funds = instruments.fund_symbols()
+    quiet = unquoted(prices, flows)
     result = {}
     for market in MARKETS:
         closed = pit.closed_day(market, when)
-        # Mainland funds are followed through their share counts, without stored quotes.
-        rows = [
-            row
+        mine = {
+            symbol: row
             for symbol, row in prices.items()
             if instruments.security_market(symbol) == market
-            and ("day" in row or symbol not in funds)
-        ]
+        }
+        rows = [row for symbol, row in mine.items() if "day" in row or symbol not in quiet]
         days = [row["day"] for row in rows if "day" in row]
-        state = _state(market, report or "none")
+        state = _state(market, report)
         state |= {"closed": str(closed), "expected": len(rows), "quoted": len(days)}
+        if market == "hk":
+            state["unserved"] = len(mine) - len(rows)
         if days:
             latest = max(days)
             state |= {"day": latest, "behind": sum(d < latest for d in days)}
@@ -129,21 +186,31 @@ def unfinished(states: dict[str, dict]) -> list[str]:
 
 
 def _did(state: dict) -> str:
+    # Cleaned data that is out of date or damaged gives no quote at all.
+    kept = "，沿用上次清洗后的数据" if "day" in state else ""
     if state["status"] == "skipped":
         names = "、".join(state["missing_env"])
         return f"没有更新，环境变量 {names} 不存在或为空"
     if state["status"] == "failed":
-        return f"更新中断在{STEPS[state['step']]}，沿用上次清洗后的数据"
+        return f"更新中断在{STEPS[state['step']]}{kept}"
     return {
         "none": "本次未安排更新",
         "ok": "已更新",
-        "unfinished": "更新没有走完，沿用上次清洗后的数据",
+        "unfinished": f"更新没有走完{kept}",
     }[state["status"]]
 
 
 def _reach(state: dict) -> str:
+    waiting = f"{n} 只港股基金暂无行情" if (n := state.get("unserved")) else ""
+    if "day" not in state and not state["expected"]:
+        return waiting or "本期没有需要报价的标的"
+    text = _quoted(state)
+    return f"{text}。另有 {waiting}" if waiting else text
+
+
+def _quoted(state: dict) -> str:
     if "day" not in state:
-        return "没有可用报价" if state["expected"] else "本期没有需要报价的标的"
+        return "没有可用报价"
     text = f"报价截至 {state['day']}"
     if state["estimated"]:
         end = state["calendar_end"]
