@@ -8,7 +8,7 @@ from datetime import date, timedelta
 import pytest
 
 from finqc.ingest.china import FEEDS as REGISTRY
-from finqc.ingest.china import customs, nbs, pbc
+from finqc.ingest.china import customs, mof, nbs, pbc
 from finqc.research import china_report as cr
 
 FEEDS = {
@@ -230,11 +230,16 @@ def test_year_on_year_table_units_and_missing_values() -> None:
 def test_published_growth_replaces_two_period_arithmetic() -> None:
     fields = nbs.FEEDS["nbs_month"]["fields"] | nbs.FEEDS["nbs_quarter"]["fields"]
     trade = customs.FEEDS["customs_trade"]["fields"]
+    money = pbc.FEEDS["pbc_money"]["fields"]
+    budget = mof.FEEDS["mof_fiscal"]["fields"]
     known = {k for spec in REGISTRY.values() for k in spec["fields"]}
     assert cr.PUBLISHED.keys() | set(cr.PUBLISHED.values()) <= known
+    # A level whose own rate is stored beside it is never recomputed from two releases.
+    for spec in (fields, trade, money, budget):
+        assert {k for k in spec if k + "_yoy" in spec} <= cr.PUBLISHED.keys()
     # Every pair names a level and a rate, never two columns of the same kind.
     for level, rate in cr.PUBLISHED.items():
-        spec = (fields | trade | pbc.FEEDS["pbc_money"]["fields"])[rate]
+        spec = (fields | trade | money | budget)[rate]
         assert spec[1] == ("个百分点" if level.startswith("sales_rate") else "%")
     rows = _rows(
         {
@@ -257,6 +262,23 @@ def test_published_growth_replaces_two_period_arithmetic() -> None:
     assert "（累计）（元）|105|100|+4.4%（公布，实际）|" in body
     # The published rate needs no copy of last year's figure.
     assert "|房屋新开工面积（累计）（万平方米）|40|—|-24.8%（公布）|" in body
+
+
+def test_spending_shows_the_rate_the_ministry_announced() -> None:
+    rows = _rows(
+        {
+            "2025-11": {"fund_spending": 100.0, "fiscal_spending": 100.0},
+            "2026-11": {
+                "fund_spending": 90.0,
+                "fund_spending_yoy": -8.5,
+                "fiscal_spending": 103.0,
+            },
+        }
+    )
+    body = cr.section("mof_fiscal", REGISTRY["mof_fiscal"], rows, "2026-12-24")
+    assert "|全国政府性基金预算支出（累计）（亿元）|90|100|-8.5%（公布）|" in body
+    # A release read before the rate was collected still compares the two amounts.
+    assert "|全国一般公共预算支出（累计）（亿元）|103|100|+3.00%|" in body
 
 
 def test_month_notes_state_price_stages_output_and_housing() -> None:
