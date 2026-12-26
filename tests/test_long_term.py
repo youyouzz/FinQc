@@ -371,6 +371,10 @@ def test_offline_job_keeps_household_out_of_research_and_skips_duplicate(
     assert household.run(due_only=True) is None
     report = long_term.run(False, None)
     assert "无有效行情" in report.read_text()
+    missing = next(
+        line for line in report.read_text().splitlines() if "尚未取得行情" in line
+    )
+    assert all(s in missing for s in ("2800.HK", "3033.HK", "3110.HK"))
     assert "TEST_SECRET" not in report.read_text()
     snapshot = pit.local_record(
         report.parent / "snapshot.private.json", datetime.now(UTC)

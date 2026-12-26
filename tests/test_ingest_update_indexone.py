@@ -334,3 +334,154 @@ def test_interrupted_run_does_not_mask_a_basis_change(
     assert "B" in records(root)[-1]["refetched_ids"]
     first = eod(root, tmp_path)["B"][date(2026, 11, 2)]
     assert first[1] == round(first[0] * 0.9, 2)
+
+
+def test_optional_hk_rejection_does_not_stop_stocks_or_survive_switch_off(
+    market, tmp_path, monkeypatch
+):
+    from trademaster.data.indexone_client import (
+        IndexOneCredentialError,
+        IndexOneRequestError,
+    )
+
+    from finqc.ingest import hk
+    from finqc.research import market_flows
+
+    root, vendor = market
+    (tmp_path / "market").mkdir()
+    root = root.rename(tmp_path / "market/hk")
+    (root / "tushare/us_tradecal").rename(root / "tushare/hk_tradecal")
+    funds = {"F1": "2800.HK", "F2": "3033.HK", "F3": "3110.HK"}
+    for sid, symbol in funds.items():
+        vendor.listed(sid, SESSIONS, 20)
+        vendor.securities[-1].update(
+            symbol=symbol, security_type="Mutual Fund", currency="HKD", mic="XHKG"
+        )
+    original = vendor.query
+    rejected = {"F3"}
+    forbidden = set()
+    requests = []
+
+    def query(operation, *, params, fields):
+        if operation == "core_securities_reference":
+            return pa.Table.from_pylist(
+                [{k: r.get(k) for k in fields} for r in vendor.securities]
+            )
+        ids = params["filters"][0]["value"]
+        requests.append(ids)
+        if forbidden.intersection(ids):
+            raise IndexOneCredentialError("sensitive details")
+        if rejected.intersection(ids):
+            raise IndexOneRequestError("IndexOne request failed with HTTP 400")
+        return original(operation, params=params, fields=fields)
+
+    monkeypatch.setattr(vendor, "query", query)
+
+    def attempt(day):
+        requests.clear()
+        result = update(
+            root,
+            "hk",
+            hk.universe,
+            None,
+            work=tmp_path / "work",
+            now=NOW.replace(day=day),
+            source_factory=lambda p: IndexOneDataSource(
+                root=p, client=vendor, refresh=True
+            ),
+        )
+        checks = quality.run("hk", root, tmp_path / "qc", reuse=False)
+        return result, [r.name for r in checks if r.failed]
+
+    monkeypatch.setenv("FINQC_HK_FUNDS", "1")
+    for day in (24, 25):
+        assert attempt(day) == (0, [])
+        assert tables.indexone_window(root)["end"] == f"2026-11-{day}"
+        assert all(
+            set(batch) <= set(funds) or not set(batch) & set(funds)
+            for batch in requests
+        )
+        assert set().union(*requests) == {"A", "B", "D", *funds}
+        assert set(eod(root, tmp_path)) == {"A", "B", "D", "F1", "F2"}
+        packet = market_flows.build(datetime.now(UTC), tmp_path, prices={})
+        for compact in (False, True):
+            report = market_flows.render(packet, compact=compact)
+            assert any(
+                "3110.HK" in line and "HTTP 400" in line for line in report.splitlines()
+            )
+    monkeypatch.delenv("FINQC_HK_FUNDS")
+    assert attempt(27) == (0, [])
+    assert requests == [["A", "B", "D"]]
+    assert set(eod(root, tmp_path)) == {"A", "B", "D"}
+    assert tables.indexone_window(root)["end"] == "2026-11-27"
+    recovered = market_flows.build(datetime.now(UTC), tmp_path, prices={})
+    assert "HTTP 400" not in market_flows.render(recovered)
+    rejected.clear()
+    monkeypatch.setenv("FINQC_HK_FUNDS", "1")
+    assert attempt(30) == (0, [])
+    assert set(eod(root, tmp_path)) == {"A", "B", "D", *funds}
+    # A later failure in the overlap must not poison whole-history retries.
+    rejected.add("F1")
+    vendor.closes["F2"].clear()
+    assert attempt(30) == (0, [])
+    assert records(root)[-1]["hk_funds"]["3033.HK"]["status"] == "empty"
+    assert set(eod(root, tmp_path)) == {"A", "B", "D", "F3"}
+    forbidden.add("F1")
+    del vendor.closes["F3"][TODAY]
+    assert attempt(30) == (0, [])
+    assert set(eod(root, tmp_path)) == {"A", "B", "D"}
+    latest = records(root)[-1]["hk_funds"]
+    assert latest["2800.HK"]["status"] == "permission"
+    assert latest["3110.HK"]["status"] == "missing_session"
+    for path in (root / "updates.jsonl", root / update_indexone.UPDATE_STATUS):
+        assert "sensitive details" not in path.read_text()
+    rejected.add("A")
+    assert attempt(30)[0] > 0
+
+
+def test_switch_off_removes_legacy_failed_fund_from_retry_and_quality(
+    market, tmp_path, monkeypatch
+):
+    from finqc.ingest import hk
+
+    root, vendor = market
+    monkeypatch.delenv("FINQC_HK_FUNDS", raising=False)
+    (root / update_indexone.UPDATE_STATUS).write_text(
+        json.dumps(
+            {
+                "id": "F3",
+                "symbol": "3110.HK",
+                "status": "failed",
+                "at": "2026-11-22T00:00:00+00:00",
+            }
+        )
+        + "\n"
+    )
+    (root / "updates.jsonl").write_text(
+        json.dumps(
+            {
+                "started_at": "2026-11-22T00:00:00+00:00",
+                "finished_at": "2026-11-22T00:01:00+00:00",
+                "failures": 1,
+                "refetch_failed": ["F3"],
+            }
+        )
+        + "\n"
+    )
+    vendor.fail_histories.add("F3")
+    result = update(
+        root,
+        "hk",
+        hk.universe,
+        None,
+        now=NOW,
+        work=tmp_path / "work",
+        source_factory=lambda p: IndexOneDataSource(
+            root=p, client=vendor, refresh=True
+        ),
+    )
+    assert result == 0
+    last = records(root)[-1]
+    assert last["ids_queried"] == 3 and "F3" not in last["refetched_ids"]
+    assert last["hk_fund_excluded_ids"] == ["F3"]
+    assert not [r for r in quality.run("hk", root, tmp_path / "qc", False) if r.failed]

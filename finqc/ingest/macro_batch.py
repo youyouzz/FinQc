@@ -12,8 +12,8 @@ downloading a series, reuses the latest fetch of that series when all of these h
   hash equals the logged one.
 
 Only successes are logged, so a failed series is fetched again by the next call. Without the
-variable (manual runs, `macro_position --fetch`) nothing changes. The variable carries only an
-id checked against `ID_RE`, never a path. Each series is fetched under an exclusive `flock` on
+variable (manual runs) nothing changes, except that `macro_position --fetch` keeps a very large
+file it read a few days ago (`recent`). The variable carries only an id checked against `ID_RE`, never a path. Each series is fetched under an exclusive `flock` on
 ``<root>/.locks/<source>.<series>.lock``, so two processes of a batch do not download it twice
 and concurrent writers never race on a vintage name. Lock files are empty and never deleted.
 
@@ -71,28 +71,60 @@ def current(now: datetime, environ: Mapping[str, str] = os.environ) -> Batch | N
     return Batch(value, started)
 
 
-def last_record(directory: Path) -> dict[str, Any] | None:
-    """The last fetch log line of a series, or None if missing or unreadable."""
+def last_record(directory: Path, *, past_damage: bool = False) -> dict[str, Any] | None:
+    """The last fetch log line of a series, or None if missing or unreadable.
+
+    A damaged line, in its text or its encoding, only means that the series is fetched again.
+    With `past_damage` the last readable line counts instead, for files too large for that."""
     try:
-        lines = (directory / "fetch.jsonl").read_text().splitlines()
+        lines = (directory / "fetch.jsonl").read_bytes().splitlines()
     except OSError:
         return None
-    if not lines:
-        return None
-    try:
-        record = json.loads(lines[-1])
-    except ValueError:
-        return None
-    return record if isinstance(record, dict) else None
+    name = f"{directory.parent.name}/{directory.name}"
+    for back, line in enumerate(reversed(lines)):
+        try:
+            record = json.loads(line.decode())  # UnicodeDecodeError is a ValueError too
+        except ValueError as error:
+            if not back:
+                print(
+                    f"macro: unreadable last line in the fetch log of {name}: {error}",
+                    file=sys.stderr,
+                )
+            if past_damage:
+                continue
+            return None
+        if isinstance(record, dict) and ("sha256" in record or not past_damage):
+            return record
+        if not past_damage:
+            return None
+    return None
 
 
 def reusable(
     root: Path, source: str, series: str, columns: tuple[str, ...], batch: Batch
 ) -> dict[str, Any] | None:
     """The logged fetch of this series in this batch if its vintage is still valid, else None."""
+    record = recent(root, source, series, columns, batch.started - SKEW, batch.started + MAX_AGE)
+    return record if record and record.get("batch") == batch.id else None
+
+
+def recent(
+    root: Path,
+    source: str,
+    series: str,
+    columns: tuple[str, ...],
+    since: datetime,
+    until: datetime,
+    *,
+    past_damage: bool = False,
+) -> dict[str, Any] | None:
+    """The last logged fetch of this series if made between two instants and still valid.
+
+    With `past_damage` damaged lines at the end of the log are passed over. A fetch they hid
+    is noticed when it changed the content: the latest vintage no longer matches the record."""
     directory = root / source / series
-    record = last_record(directory)
-    if not record or record.get("batch") != batch.id:
+    record = last_record(directory, past_damage=past_damage)
+    if not record:
         return None
     if (record.get("source"), record.get("series")) != (source, series):
         return None
@@ -100,7 +132,7 @@ def reusable(
         fetched = datetime.strptime(str(record["fetched_at"]), STAMP).replace(
             tzinfo=UTC
         )
-        if not batch.started - SKEW <= fetched <= batch.started + MAX_AGE:
+        if not since <= fetched <= until:
             return None
         existing = vintages(directory)
         if not existing:

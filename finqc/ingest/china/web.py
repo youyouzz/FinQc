@@ -14,9 +14,20 @@ from urllib.error import URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-USER_AGENT = "Mozilla/5.0 (compatible; FinQc/1.0)"
+USER_AGENT = "Mozilla/5.0 (compatible)"
 TIMEOUT = 15
 MAX_BYTES = 16_000_000
+# The statistics bureau is never asked twice for one page: its reader ends the run at the first
+# request that fails in any way, a dropped connection included (`nbs_property.read`).
+ASKED_ONCE = "stats.gov.cn"
+
+
+class OffSite(ValueError):
+    """An address outside the official sites, which only a redirect can lead to."""
+
+
+class Stopped(ValueError):
+    """Nothing was asked for, because an earlier request of this run had failed."""
 
 
 def official(url: str) -> str:
@@ -27,7 +38,7 @@ def official(url: str) -> str:
         or not host.endswith(".gov.cn")
         or parts.username
     ):
-        raise ValueError("来源超出官方公开站点范围")
+        raise OffSite("来源超出官方公开站点范围")
     return url
 
 
@@ -55,6 +66,9 @@ class Client:
 
     def _read(self, url: str, data: bytes | None, encoding: str | None) -> Any:
         # Retry a dropped connection once, never a verification page or HTTP refusal.
+        host = urlsplit(url).hostname or ""
+        if host == ASKED_ONCE or host.endswith("." + ASKED_ONCE):
+            return self._download(url, data, encoding)
         try:
             return self._download(url, data, encoding)
         except (TimeoutError, RemoteDisconnected):
@@ -72,6 +86,8 @@ class Client:
         )
         self.requests += 1
         with build_opener(_Redirect).open(req, timeout=TIMEOUT) as response:
+            if response.status != 200:  # accepted, no content: not the page that was asked for
+                raise ValueError(f"官方站点返回 HTTP {response.status}")
             raw = response.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
                 raise ValueError("官方页面过大")
@@ -82,6 +98,6 @@ class Client:
             if encoding:
                 return raw.decode(encoding)
             try:
-                return raw.decode("utf-8-sig")
+                return raw.decode("utf-8-sig") or raw.decode()  # a lone byte order mark is no empty page
             except UnicodeDecodeError:
                 return raw.decode("gb18030")

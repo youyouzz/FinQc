@@ -123,6 +123,8 @@ def test_update_then_offline_report_records_once_without_network(
 ):
     reader = Mock(return_value=[bulletin()])
     monkeypatch.setitem(FEEDS, FEED, dict(FEEDS[FEED], history=1, fetch=reader))
+    nothing = dict(FEEDS["nbs_cpi"], fetch=Mock(return_value=[]))
+    monkeypatch.setitem(FEEDS, "nbs_cpi", nothing)
     update = run(tmp_path, "update", "--module", "prices")
     assert update["new"] == 1 and not (tmp_path / "ledger").exists()
 
@@ -159,7 +161,7 @@ def test_report_cursors_survive_import_and_preview_does_not_consume_changes(tmp_
     )
     seed(tmp_path)
     preview = run(tmp_path, "analysis", "--preview")["report"]["markdown"]
-    assert "更新 1 期（其中历史补录或修订 0 期）" in preview
+    assert "新增 1 期，最新到 " in preview and "历史补录或修订" not in preview
     assert not (tmp_path / "reports").exists()
     historical = run(tmp_path, "analysis", "--preview", "--as-of", "2026-12-23")
     assert "相对上份综合报告" not in historical["report"]["markdown"]

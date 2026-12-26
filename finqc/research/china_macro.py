@@ -17,7 +17,7 @@ from types import ModuleType
 
 from finqc.features import china_macro as official
 from finqc.features import pit
-from finqc.ingest.china import FEEDS, MODULES, select, storage, web
+from finqc.ingest.china import FEEDS, MODULES, nbs_industry, select, storage, web
 from finqc.ingest.china.storage import LOCAL
 from finqc.models import china_macro as models
 from finqc.models import cohort_factors, demography
@@ -57,7 +57,14 @@ def parse(argv):
             controls.add_argument(
                 "--retry",
                 action="store_true",
-                help="立即重试未完成的缺口，保留成功期次",
+                help="不等一小时冷却，按到期清单立即再查。--force 重查旧期中断后要重跑 --force，不用这个",
+            )
+        if name == "update":
+            child.add_argument(
+                "--back-to",
+                type=lambda s: datetime.strptime(s, "%Y-%m").date(),
+                metavar="YYYY-MM",
+                help="与 --force 合用，把月度、季度来源的重查窗口向前延长到该月，不早于 2024-01",
             )
         if name in ("run", "analysis"):
             child.add_argument(
@@ -112,6 +119,8 @@ def parse(argv):
         getattr(args, "offline", False) or getattr(args, "as_of", None)
     ):
         parser.error("强制联网检查不能与离线或历史模式同时使用")
+    if getattr(args, "back_to", None) and not args.force:
+        parser.error("--back-to 须与 --force 合用")
     return args
 
 
@@ -151,13 +160,37 @@ def calculate_fx(args, data):
 
 
 def refresh_due(root: Path) -> list[str]:
-    """Refresh all due releases once, without publishing a report or forecast."""
+    """Refresh all due releases once, without publishing a report or forecast.
+
+    A release that was stored without some of its figures is not a failed one: its row tells."""
     try:
         with storage.lock(root):
             result = refresh(root, FEEDS, datetime.now(LOCAL), clock=lambda: datetime.now(LOCAL))
     except (OSError, ValueError):
         return ["cn_official"]
-    return [f"cn_official/{feed}" for feed in sorted(result["errors"])]
+    return [f"cn_official/{feed}" for feed in _failed(result)]
+
+
+def untaken(root: Path, when: datetime) -> dict[str, list[str]]:
+    """What `status` and the report say of figures left out, by title, for the weekly brief.
+
+    A store that cannot be read may not stop the brief, and is no proof of there being none."""
+    found = {}
+    for feed, spec in FEEDS.items():
+        try:
+            rows = pit.china_releases([feed], when, root=root).get(feed, {})
+            lines = storage.untaken(spec, rows)
+        except OSError:
+            lines = ["库内版本读不出，不知道有没有未采用的读数"]
+        if lines:
+            found[report.TITLES[feed]] = lines
+    return found
+
+
+def _failed(result: dict) -> list[str]:
+    """Feeds that could not be brought up to date, not those with a figure left out."""
+    gaps = result.get("gaps", {})
+    return sorted(k for k, detail in result.get("errors", {}).items() if detail != gaps.get(k))
 
 
 def refresh(
@@ -165,17 +198,23 @@ def refresh(
 ) -> dict:
     """Call under storage.lock. The long-term job also uses this path, without publishing forecasts."""
     data = pit.china_releases(feeds, now, root=root)
-    return storage.update(
+    state = storage.check_state(root)
+    client = nbs_industry.ReleaseClient(
+        web.Client(), state, feeds, now, force or retry, data
+    )
+    result = storage.update(
         root,
         feeds,
         data,
-        storage.check_state(root),
+        state,
         now,
-        web.Client(),
+        client,
         force=force,
         retry=retry,
         clock=clock,
     )
+    client.save_errors(root, state, result, now)
+    return result
 
 
 def _digest(obj) -> str:
@@ -218,6 +257,43 @@ def _previous_report(root: Path, cache: dict) -> dict:
         return cache
     path = storage.folder(root) / "reported.json"
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else cache
+
+
+def _filled(root: Path, data: dict, previous: dict, when: datetime) -> dict[str, int | None]:
+    """Known periods per feed that only gained fields since the last report. Not revisions.
+
+    Every edition since then is compared with the one before it, so a figure that changed and
+    changed back, or was corrected after it was first read, still makes the period a revision.
+    None if an older edition cannot be read: the report then says that the two are not told
+    apart."""
+    counts: dict[str, int | None] = {}
+    for feed, rows in data.items():
+        cursor = previous.get("keys", {}).get(feed, 0)
+        latest = previous.get("latest", {}).get(feed) or ""
+        if not any(r["id"] > cursor and p <= latest for p, r in rows.items()):
+            continue
+        editions: dict[str, dict] = {}
+        reported: set[str] = set()
+        again: set[str] = set()
+        changed: set[str] = set()
+        try:
+            versions = list(pit.china_versions(feed, when, root=root))
+        except OSError as exc:
+            print(f"china_macro: 不再区分 {feed} 的补录和修订，{exc}", file=sys.stderr)
+            counts[feed] = None
+            continue
+        for row in versions:
+            period, values = row["period"], row["values"]
+            before = editions.get(period, {})
+            editions[period] = values
+            if row["id"] <= cursor:
+                reported.add(period)
+                continue
+            again.add(period)
+            if storage.revised_fields(before, values):
+                changed.add(period)
+        counts[feed] = len(reported & again - changed)
+    return counts
 
 
 def _write(path: Path, body: str, *, exclusive=False) -> None:
@@ -313,7 +389,11 @@ def make_report(root, feeds, data, coverage, when, *, historical=False, preview=
     if not (historical or selected):
         previous = _previous_report(root, cache)
         summary = report.release_summary(
-            data, keys, previous.get("keys"), previous.get("latest", {})
+            data,
+            keys,
+            previous.get("keys"),
+            previous.get("latest", {}),
+            _filled(root, data, previous, when),
         )
     text, sections = report.render(
         feeds,
@@ -386,6 +466,13 @@ def execute(args, now, *, clock=None):
         if cutoff > now.date():
             raise ValueError("历史快照不能选未来日期")
         now = min(now, datetime.combine(cutoff, time.max, tzinfo=LOCAL))
+    if getattr(args, "back_to", None):
+        if not date(2024, 1, 1) <= args.back_to <= now.date():
+            raise ValueError("--back-to 须在 2024-01 至本月之间")
+        feeds = {
+            k: spec if spec["freq"] == "D" else dict(spec, back_to=args.back_to)
+            for k, spec in feeds.items()
+        }
     if args.action == "backtest":
         scores = china_baselines.backtest(now, root)
         return {"scored": sum("actual" in r for r in scores), "forecasts": scores}
@@ -431,10 +518,14 @@ def execute(args, now, *, clock=None):
                 c.pop("unconfirmed_dates", None)
         if args.action in ("analysis", "run"):
             result["cross_checks"] = official.compare(data, now, root)
+        untold = {k: c["untaken"] for k, c in coverage.items() if c["untaken"]}
+        # What this run says about a failure comes before the record it left or found.
+        errors |= result.get("errors", {})
         series = report.flatten(data)
         result.update(
             coverage=coverage,
             missing=missing,
+            untaken=untold,
             errors=errors,
             observations=sum(c["observations"] for c in coverage.values()),
             indicators=len(series),
@@ -468,7 +559,8 @@ def main(argv=None):
     try:
         result = execute(args, clock(), clock=clock)
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
-        return int(bool(result.get("errors")))
+        # A figure that was left out is told among the errors, but the release did come in.
+        return int(bool(_failed(result)))
     except (ValueError, OSError) as exc:
         print(f"宏观分析未完成，{exc}", file=sys.stderr)
         return 2

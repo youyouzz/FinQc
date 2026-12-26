@@ -23,7 +23,8 @@ Rules (docs/macro-position/audit_design.md §A.2):
 - pillar label: per window, the median of members' signed scores (percentile − 50) × direction;
   all windows ≥ +20 → high word, all ≤ −20 → low word; extreme members (E ≥ 40) on both sides →
   "分歧"; otherwise "中性". Grade-C (model, no vintages) and stale members never vote; the label
-  names the votes it lost to stale or missing data.
+  names the votes it lost to stale or missing data. For the weak pillars (`Pillar.weak`) a
+  decomposition table lists the members by side, by the same ±20 line.
 - checklist panels only count extreme members (headline factors, as in the extremes list);
   nothing is summed across them.
 - the credit spreads do not vote; the first screen shows them, and core inflation against 2%, in
@@ -47,7 +48,7 @@ import shutil
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -88,7 +89,9 @@ from finqc.research.archive import LOCAL
 #: screen, with the credit spreads (no longer voting), core inflation and the last 30 days' changes.
 #: @6: 13 factors that no label, check or alert used are gone; a label names its lost votes.
 #: @7: the dollar's real effective rate and the French spread over Bunds.
-VERSION = "macro_position_report@7"
+#: @8: members of the weak pillars by side; tables on world trade, bank lending and investment,
+#: outside every vote, list and alert; net liquidity compares Wednesday with Wednesday.
+VERSION = "macro_position_report@8"
 REGIONS: dict[str, FactorSet] = {name: module.FACTOR_SET for name, module in subjects.FACTOR_SETS}
 DEFAULT_REGIONS = tuple(REGIONS)
 
@@ -260,6 +263,49 @@ def pillar_state(
                        hi, lo, note)
 
 
+def member_sides(
+    fs: FactorSet, states: Sequence[PillarState], readings: dict[str, Reading], ctx: Context
+) -> Decomposition:
+    """Members of the weak pillars by side. "Neutral" can mean that every member is near its
+    middle or that they pull apart; the label rule, votes and thresholds stay as they are."""
+    rows: list[list[object]] = []
+    for state in states:
+        p = fs.pillars[state.code]
+        if not p.weak:
+            continue
+        mixed, silent = "各窗口不一", "没有投票"
+        sides: dict[str, list[str]] = {p.high: [], p.low: [], mixed: [], silent: []}
+        for r in readings.values():
+            if r.factor.pillar != state.code or not r.factor.direction:
+                continue
+            if r.factor.id not in state.members:
+                sides[silent].append(f"{r.factor.label}（{unusable(r) or '事后值、C 级或历史太短'}）")
+                continue
+            scores = [x for x in r.signed if not math.isnan(x)]
+            side = p.high if min(scores) > 0 else p.low if max(scores) < 0 else mixed
+            line = "，过线" if side != mixed and min(map(abs, scores)) >= LABEL_THRESHOLD else ""
+            pcts = " / ".join("—" if math.isnan(w.pct) else f"P{pct5(w.pct)}" for w in r.windows)
+            unit = "" if r.factor.unit in ("%", "pp") else r.factor.unit  # `fmt` prints these two
+            value = f"{fmt(r)}{' ' if len(unit) > 1 else ''}{unit}"
+            sides[side].append(f"{r.factor.label} {value}（{r.data_date}，{pcts}{line}）")
+        try:
+            extra = p.beside(ctx) if p.beside else ""
+        except MissingInput:
+            extra = ""
+        if extra:
+            sides["只列读数"] = [extra]
+        name = f"{pillar_name(p)} {state.label}" + (f"（{state.note}）" if state.note else "")
+        rows += [[name, side, "；".join(items)] for side, items in sides.items() if items]
+    windows = " / ".join(WINDOW_NAMES[name] for name, *_ in WINDOWS)
+    return Decomposition(
+        "weak_pillar_members", "偏弱支柱的成员各在哪一边", ["支柱和签", "偏向", f"成员（数据日，{windows}分位）"],
+        rows,
+        note="这几个支柱的成员历史上联动较松（和经济强弱无关），所以把成员分开列。两边都有成员过线，是方向相抵；"
+             "成员大多在一边但没有过线，是同向而不够极端。"
+             f"偏向按含义算，例如初请低算偏强；“过线”指各窗口分位离 50 都不少于 {LABEL_THRESHOLD:.0f}，和签用同一条线。",
+    )
+
+
 def unusable(r: Reading | None) -> str:
     """Why a check or alert cannot be judged on this reading; empty when it can."""
     if r is None:
@@ -425,6 +471,9 @@ def build(asof: object, regions: Sequence[str] = DEFAULT_REGIONS, root: Path = p
                        "note": a.note, "beside": a.beside(ctx) if on and a.beside else ""})
 
     decomps, skipped = [], []
+    sides = member_sides(fs, pillars, readings, ctx)
+    if sides.rows:
+        decomps.append(sides)
     for fn in fs.decompositions:
         try:
             decomps.append(fn(ctx))
@@ -533,6 +582,8 @@ def to_markdown(rep: Report) -> str:
             f"| {REGION_NAMES.get(p.region, p.region)} | {p.name} | **{label}** | {med} | "
             f"{len(p.members)} | {', '.join(p.extreme_high) or '—'} | {', '.join(p.extreme_low) or '—'} |"
         )
+    if split := next((d for d in rep.decompositions if d.id == "weak_pillar_members"), None):
+        out += ["", f"“中性”是成员都平淡还是方向相抵，见“分解”一节的“{split.title}”。"]
     out += ["", "## 清单面板（只计数，不汇总）", ""]
     for c in rep.panels:
         out.append(
@@ -577,7 +628,7 @@ def to_markdown(rep: Report) -> str:
         if d.columns:
             out.append("| " + " | ".join(d.columns) + " |")
             out.append("|" + "---|" * len(d.columns))
-            out += ["| " + " | ".join(str(x) for x in row) + " |" for row in d.rows]
+            out += ["| " + " | ".join("—" if x is None else str(x) for x in row) + " |" for row in d.rows]
         if d.note:
             out += ["", d.note]
         out.append("")
@@ -844,9 +895,16 @@ def latest(
     return runs[-1] if runs else None
 
 
+#: Files of tens of megabytes, read again only after this long. The BEA replaces its 35 MB file
+#: about once a month, and the reading is dated, so a revision shows up some days late at worst.
+#: A damaged log line does not bring the download forward while an earlier line still vouches.
+#: `finqc.ingest.macro --source bea` reads it at once.
+LARGE = {("bea", "fixed_investment"): timedelta(days=6)}
+
+
 def fetch(regions: Sequence[str], root: Path = pit.DATA, *, flows: bool = False) -> list[dict[str, Any]]:
     """Download the stored inputs of the selected regions (new vintage only on change)."""
-    from finqc.ingest import macro
+    from finqc.ingest import macro, macro_batch
 
     fs = merge([region(r) for r in regions])
     pairs = [(i.source, i.series) for i in fs.inputs]
@@ -855,8 +913,18 @@ def fetch(regions: Sequence[str], root: Path = pit.DATA, *, flows: bool = False)
         pairs.extend((r.source, r.series) for r in watch_inputs.INPUTS)
         # `refresh_due` below fetches the bulletins; these are what they are checked against.
         pairs.extend((r.source, r.series) for _, _, r, _ in china_macro.official.PAIRS)
+    kept, now = [], datetime.now(UTC)
+    for (source, series), age in LARGE.items():
+        columns = macro.SOURCES[source].columns
+        if (source, series) in pairs and (
+            record := macro_batch.recent(
+                root / "macro", source, series, columns, now - age, now, past_damage=True
+            )
+        ):
+            kept.append({"ok": True, "reused": True} | record | {"written": False})
+            pairs = [pair for pair in pairs if pair != (source, series)]
     planned, unknown = macro.plan(pairs)
-    results = macro.run_plan(root / "macro", planned)
+    results = kept + macro.run_plan(root / "macro", planned)
     errors = dict.fromkeys(unknown, "input unavailable")
     if flows:
         from finqc.ingest import etf

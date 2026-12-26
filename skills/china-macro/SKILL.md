@@ -25,11 +25,11 @@ description: 在 FinQc 更新、分析和离线复盘中国宏观公报，覆盖
 | 核对既往点预测 | `backtest`，可加 `--as-of YYYY-MM-DD` |
 | 人口、地产或财政专题 | 例如 `analysis --preview --module population`、`run --module fiscal,tax,debt` 或 `update --module property` |
 
-`--module` 按整份公报选择，逗号两侧不留空格。支持 `forex,population,economy,prices,employment,property,income,money,debt,fiscal,tax,trade`。专项报告单列。复盘使用北京时间当日结束前已发布、且本地实际取得的版本，今天只到本次运行时刻。日期早于首次取得时，明确无当时快照。
+`--module` 按整份公报选择，逗号两侧不留空格。支持 `forex,population,economy,prices,employment,property,income,money,debt,fiscal,tax,trade,industry`。`industry` 合看工业生产、企业利润、产能利用率和制造业调查，`prices` 合看月度主稿和核心 CPI。专项报告单列。复盘使用北京时间当日结束前已发布、且本地实际取得的版本，今天只到本次运行时刻。日期早于首次取得时，明确无当时快照。
 
 当期报告按真实生成时间记录新增或变化的点预测，离线时也只使用届时可见的公报。先 `update` 再 `analysis` 只在第二步记录预测。用 `forecasts_added` 核对新增条数。预览、指定历史日期、单独更新、换汇测算和定时数据刷新均不写入中国宏观预测。
 
-默认使用 FinQc 项目的 `data/`，从其他目录启动也定位到同一处。隔离试验可用 `--data-dir` 指定独立数据根。公报版本放在 `data/macro/cn_official/`，报告在 `data/reports/china_macro/`。先看 JSON 的 `coverage`、`missing`、`errors`、`revisions` 和 `cross_checks`，再读 `report.markdown` 或 `report.path`。报告复用时以 JSON 的 `as_of` 为本次检查日。退出码 1 代表部分来源受阻，仍应使用成功的结果。退出码 2 代表参数、锁或本地运行错误。
+默认使用 FinQc 项目的 `data/`，从其他目录启动也定位到同一处。隔离试验可用 `--data-dir` 指定独立数据根。公报版本放在 `data/macro/cn_official/`，报告在 `data/reports/china_macro/`。先看 JSON 的 `coverage`、`missing`、`untaken`、`errors`、`revisions` 和 `cross_checks`，`filled` 是旧期首次读出的新字段，不算修订。再读 `report.markdown` 或 `report.path`。报告复用时以 JSON 的 `as_of` 为本次检查日。退出码 1 代表部分来源受阻，仍应使用成功的结果。退出码 2 代表参数、锁或本地运行错误。
 
 采集器直接请求官方公开页面。首次运行回填默认窗口，按期补缺也可能发出较多请求，命令已取得的公报不要再用网页或其他工具重抓。上游错误默认冷却一小时，排除故障后可 `run --retry`。仅在明确要求重查整个默认窗口时使用 `--force`。遇登录、限流或验证停止该来源并注明，不重复搜索同一数据。命令行是确定性程序，不调用模型，判断只写在解读里。
 
@@ -56,7 +56,7 @@ description: 在 FinQc 更新、分析和离线复盘中国宏观公报，覆盖
 
 ## 换汇情景
 
-过去一年持有美元或港元现金折成人民币的结果、当前短端利差和一年盈亏平衡汇率，直接看[宏观跟踪表](../../docs/long-term-research.md#每期宏观跟踪)里的“美元、港元现金折成人民币”。`fx` 只算自定情景：
+过去一年持有美元或港元现金折成人民币的结果、当前短端利差和一年盈亏平衡汇率，直接看[宏观跟踪表](../../docs/long-term-research.md#每期宏观跟踪)里的“美元、港元现金折成人民币”。分清历史滚动利率与持平点所用的美元 52 周、港元 364 日票据利率。人民币端假设当前拆借月均利率维持一年。引用取值日期和刷新失败提示，缺一年期报价不补。对照香港银行综合利率、定存牌价和综合 CPI，不把银行间利率当作个人报价。自定情景用 `fx`。
 
 ```bash
 .venv/bin/python -m finqc.research.china_macro fx --currency USD --entry 6.80 --exit 6.55 --foreign-return 3 --cny-return 1.5 --cost 0.4

@@ -235,6 +235,25 @@ def test_margin_ratio_with_a_local_loader(tmp_path: Path) -> None:
     assert not reading.stale
 
 
+def test_southbound_roll_names_the_day_that_left_the_window(tmp_path: Path) -> None:
+    days = pd.bdate_range("2026-11-02", "2026-12-04")
+    flow = pd.Series(1000.0, index=days)  # HKD million
+    flow.iloc[-21], flow.iloc[-1] = -21350.0, 660.0
+
+    def loader(asof: pd.Timestamp) -> Obs:
+        return Obs(pd.Series(1e13, index=days), pd.Series(days, index=days), "D")
+
+    def roll(values: pd.Series, name: str) -> str:
+        _store(tmp_path / name, "eastmoney_hsgt", "southbound_net", values)
+        loaders = {"hk_mcap": loader, "cn_circ_mv": loader}
+        return cnhk.southbound_roll(
+            Context(cnhk.FACTOR_SET.inputs, "2026-12-04", root=tmp_path / name, loaders=loaders))
+
+    assert roll(flow, "full") == "南向 20 日合计 +196.6 亿港元：12-04 移入 +6.6，11-06 移出 -213.5"
+    assert roll(flow.drop(days[-5]), "gap") == ""  # a missing day: the window is not complete
+    assert roll(flow.iloc[-20:], "short") == ""
+
+
 def test_weekly_waits_for_the_complete_week() -> None:
     idx = pd.bdate_range("2024-01-01", "2024-01-10")  # Mon 1st .. Wed 10th
     obs = Obs(pd.Series(range(len(idx)), index=idx, dtype=float),

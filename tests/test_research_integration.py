@@ -13,8 +13,15 @@ import pytest
 from finqc.ai.briefs import long_term
 from finqc.features import macro_position as mp
 from finqc.features import pit
-from finqc.ingest.china import FEEDS, storage
-from finqc.research import archive, china_macro, evidence, macro_position, tracking
+from finqc.ingest.china import FEEDS, comparison, storage
+from finqc.research import (
+    archive,
+    china_macro,
+    evidence,
+    macro_position,
+    macro_watch,
+    tracking,
+)
 from finqc.research import report_index as index
 
 ROOT = Path("data")
@@ -43,9 +50,8 @@ def clock(tmp_path, monkeypatch):
     return Clock
 
 
-def release(now, edition=1):
+def release(now, edition=1, key="mof_fiscal", field="fiscal_revenue"):
     period = (now.date().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    key = "mof_fiscal"
     row = {
         "id": edition,
         "period": period,
@@ -53,7 +59,7 @@ def release(now, edition=1):
         "published": now.date().isoformat(),
         "seen": now.isoformat(),
         "url": "https://www.mof.gov.cn/example",
-        "values": {"fiscal_revenue": 100 + edition},
+        "values": {field: 100 + edition},
     }
     storage.write_vintage(ROOT, key, FEEDS[key], {period: row}, now)
 
@@ -399,3 +405,219 @@ def test_weekly_release_updates_without_running_another_skill(clock, with_report
     assert not again["tracking"]["pending"][0]["macro_updates"]
     assert not again["tracking"]["pending"][0]["triggers"]
     assert not Path("ledger").exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "field"),
+    [("pbc_money", "gov_bond_net_ytd"), ("nbs_month", "new_starts_yoy")],
+)
+def test_a_reference_row_is_silent_and_leaves_the_release_to_the_report(clock, key, field):
+    """Shown for reading, the row reminds nobody. The report on that release then does, once."""
+    subject = f"cn:{key}.{field}"
+    folder = archive.private_dir("research")
+    (folder / "universe.private.json").write_text('{"as_of":"2020-01-01"}')
+
+    def weekly():
+        clock.stamp += timedelta(seconds=1)
+        path = long_term.run(False, None)
+        snap = pit.local_record(path.with_name("snapshot.private.json"), clock.stamp)
+        assert not snap["macro_watch"]["alerts"]
+        (item,) = snap["tracking"]["pending"] or [None]
+        assert not item or not item["macro_updates"]
+        return path.parent.name, snap, item
+
+    first, *_ = weekly()
+    clock.stamp += timedelta(seconds=1)
+    tracking.append(
+        folder,
+        {"subject_id": subject, "snapshot": first, "thesis": "复核"},
+        write=True,
+    )
+    clock.stamp += timedelta(seconds=1)
+    release(clock.stamp, 2, key, field)
+    _, shown, item = weekly()
+    assert shown["macro_watch"]["rows"][subject]["value"] == 102
+    assert item["triggers"] == []
+    clock.stamp += timedelta(seconds=1)
+    china(clock.stamp)
+    *_, item = weekly()
+    assert [(t["edition"], t["subjects"]) for t in item["triggers"]] == [(2, [subject])]
+    *_, item = weekly()
+    assert item["triggers"] == []
+
+
+REVENUE, SPENDING = SUBJECT, "cn:mof_fiscal.fiscal_spending"
+EDUCATION, INTEREST = "cn:mof_fiscal.education", "cn:mof_fiscal.interest"
+TOPIC = "topic:cn_fiscal"
+
+
+@pytest.mark.parametrize("steps", ["report weekly", "weekly", "report"])
+@pytest.mark.parametrize("changes", [{}, {"fiscal_spending": 51.0}])
+def test_a_release_stored_again_is_told_once_more(clock, steps, changes):
+    """Also with nothing new but a field the parser has learned to read. Which figures a reader
+    has been told is not worked out: that has kept back real corrections."""
+    folder = archive.private_dir("research")
+    (folder / "universe.private.json").write_text('{"as_of":"2020-01-01"}')
+    month = (clock.stamp.date().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    values = {"fiscal_revenue": 100.0, "fiscal_spending": 50.0}
+
+    def store(edition, values):
+        clock.stamp += timedelta(seconds=1)
+        row = {
+            "id": edition,
+            "period": month,
+            "feed": "mof_fiscal",
+            "published": clock.stamp.date().isoformat(),
+            "seen": clock.stamp.isoformat(),
+            "url": "https://www.mof.gov.cn/example",
+            "values": values,
+        }
+        storage.write_vintage(ROOT, "mof_fiscal", FEEDS["mof_fiscal"], {month: row}, clock.stamp)
+
+    def weekly():
+        clock.stamp += timedelta(seconds=1)
+        path = long_term.run(False, None)
+        snap = pit.local_record(path.with_name("snapshot.private.json"), clock.stamp)
+        triggers = {
+            item["instrument_id"]: [(t["edition"], set(t["subjects"])) for t in item["triggers"]]
+            for item in snap["tracking"]["pending"]
+        }
+        return path.parent.name, {k: v for k, v in triggers.items() if v}
+
+    first, _ = weekly()
+    for subject in (REVENUE, SPENDING, EDUCATION, TOPIC):
+        clock.stamp += timedelta(seconds=1)
+        note = {"subject_id": subject, "snapshot": first, "thesis": "复核"}
+        tracking.append(folder, note, write=True)
+    store(1, values)
+    for step in steps.split():
+        clock.stamp += timedelta(seconds=1)
+        if step == "report":
+            china(clock.stamp)
+        else:
+            weekly()
+
+    store(2, values | {"education": 9.0} | changes)
+    clock.stamp += timedelta(seconds=1)
+    china(clock.stamp)
+    _, triggers = weekly()
+    whole = (2, {REVENUE, SPENDING, EDUCATION})
+    assert triggers == {s: [whole] for s in (REVENUE, SPENDING, EDUCATION, TOPIC)}
+    _, triggers = weekly()
+    assert triggers == {}
+
+
+@pytest.mark.parametrize("lost", [(), (0,), (1,)])
+@pytest.mark.parametrize(
+    "editions",
+    [
+        # Corrected and back again, with a new field.
+        [
+            {0: {"fiscal_revenue": 100.0}},
+            {0: {"fiscal_revenue": 101.0}},
+            {0: {"fiscal_revenue": 100.0, "education": 7.0}},
+        ],
+        # Two periods corrected together. The report tells of the later one, and the earlier one
+        # comes up with its next edition.
+        [
+            {-1: {"fiscal_revenue": 100.0, "interest": 8.0}, 0: {"fiscal_revenue": 120.0}},
+            {-1: {"fiscal_revenue": 100.0, "interest": 9.0}, 0: {"fiscal_revenue": 121.0}},
+            {-1: {"fiscal_revenue": 100.0, "interest": 9.0, "education": 15.0}},
+        ],
+    ],
+)
+@pytest.mark.parametrize("reader", ["packet", "table", "question"])
+def test_a_correction_is_told_whatever_the_history_lacks(clock, editions, lost, reader):
+    now = clock.stamp
+    rows, files, number = {}, [], 0
+    last = now.date().replace(day=1) - timedelta(days=1)
+    months = {0: f"{last:%Y-%m}", -1: f"{last.replace(day=1) - timedelta(days=1):%Y-%m}"}
+    old: dict = {}
+    for edition in editions:
+        for back, values in sorted(edition.items()):
+            now, number = now + timedelta(seconds=1), number + 1
+            rows[months[back]] = {
+                "id": number, "period": months[back], "feed": "mof_fiscal",
+                "published": now.date().isoformat(), "seen": now.isoformat(),
+                "url": "https://www.mof.gov.cn/example", "values": values,
+            }
+        files.append(storage.write_vintage(ROOT, "mof_fiscal", FEEDS["mof_fiscal"], rows, now))
+        if len(files) == len(editions):
+            for i in lost:
+                files[i].rename(files[i].with_suffix(".lost"))
+        now += timedelta(seconds=1)
+        clock.stamp = now
+        china(now)
+        packet = {
+            "created_at": now.isoformat(),
+            "research": evidence.context(ROOT, now, old.get("research", {})),
+            "macro_watch": macro_watch.build(now, ROOT),
+        }
+        (event,) = index.query(ROOT, now, skill=index.CHINA)[0]["events"]
+        if reader == "packet":
+            news = [s for e in packet["research"]["events"] for s in e["subjects"]]
+        elif reader == "table":
+            table = old.get("macro_watch", {})
+            news = [s for s in event["subjects"] if not macro_watch.already_seen(event, table, {s})]
+        else:
+            news = event["subjects"] if event["id"] != old.get("event") else []
+        # Every figure of the edition the report is about, whatever is left of the files.
+        assert set(news) == {f"cn:mof_fiscal.{k}" for k in edition[max(edition)]}
+        old = packet | {"event": event["id"]}
+    assert not evidence.context(ROOT, now + timedelta(seconds=1), old["research"])["events"]
+
+
+def test_figures_left_out_are_told_wherever_the_exit_code_is_not_seen(clock, capsys):
+    """Group, period, item and reason in `status`, in the report and in every weekly brief."""
+    folder = archive.private_dir("research")
+    (folder / "universe.private.json").write_text('{"as_of":"2020-01-01"}')
+    first = clock.stamp.date().replace(day=1)
+    periods = [(first - timedelta(days=n)).strftime("%Y-%m") for n in (1, 40, 70)]
+
+    def store(feed, notes, field):
+        rows = {
+            p: {
+                "id": i, "period": p, "feed": feed, "published": clock.stamp.date().isoformat(),
+                "seen": clock.stamp.isoformat(), "url": "https://www.mof.gov.cn/x",
+                "values": {field: 100.0},
+            } | notes.get(p, {})
+            for i, p in enumerate(periods, 1)
+        }
+        return storage.write_vintage(ROOT, feed, FEEDS[feed], rows, clock.stamp)
+
+    latest, middle, oldest = periods
+    unread = {"unread": ["education", "education_yoy"]}
+    refused = {"mismatch": {"health": 10.0, "health_yoy": 1.5}}
+    store("mof_fiscal", {middle: unread, oldest: unread | refused}, "fiscal_revenue")
+    store("pbc_money", {latest: {"unread": ["tsf_flow_ytd"]}}, "m2")
+    names = {k: v[0] for k, v in (FEEDS["mof_fiscal"]["fields"] | FEEDS["pbc_money"]["fields"]).items()}
+    told = {
+        "mof_fiscal": [
+            f"{names['education']} {oldest}、{middle}：{comparison.UNREAD}",
+            f"{names['health']} {oldest}：{comparison.MISMATCH}（公布 +1.5%，本期 10亿元，库内现无上年同期值）",
+        ],
+        "pbc_money": [f"{names['tsf_flow_ytd']} {latest}：{comparison.UNREAD_ITEM}"],
+    }
+
+    args = ["status", "--data-dir", str(ROOT)]
+    status = china_macro.execute(china_macro.parse(args), clock.stamp)
+    assert status["untaken"] == told and not status["errors"]
+    report = Path(china(clock.stamp)["path"]).read_text()
+    gaps = report.split("## 覆盖与缺口")[1].split("\n## ")[0]
+    assert all(line in gaps for lines in told.values() for line in lines)
+
+    # The first brief of the month has the monthly panel, the one after has not.
+    for monthly in (True, False):
+        clock.stamp += timedelta(seconds=1)
+        brief = long_term.run(False, None)
+        snap = pit.local_record(brief.with_name("snapshot.private.json"), clock.stamp)
+        assert snap["monthly"] == monthly and snap["fetch_failed"] == []
+        part = brief.read_text().split("## 中国官方公报核对")[1].split("\n## ")[0]
+        assert f"- 财政与税收：{told['mof_fiscal'][0]}。" in part
+        assert f"- 财政与税收：{told['mof_fiscal'][1]}。" in part
+        assert f"- 货币与信用：{told['pbc_money'][0]}。" in part
+
+    # A store that cannot be read is told as such, and does not cost the brief.
+    clock.stamp += timedelta(seconds=1)
+    store("safe_gold", {}, "gold_ounces").write_bytes(b"not a table")
+    assert "- 黄金储备：库内版本读不出" in long_term.run(False, None).read_text()

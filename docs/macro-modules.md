@@ -322,7 +322,7 @@ Baltussen 等用六国数据，在 1950–1981 年的样本外得到 1.09 的夏
 | H.10 汇率与广义美元 | 观测日 + 7 天，FRED 实际滞后约一周 | 中国和香港子块需要同日的本地来源（CFETS 中间价、离岸人民币、HKMA），FRED 只作长历史回填 |
 | CPI | 参考月结束后一个月 | 用 ALFRED 存 vintage |
 | OECD 短端利率 | 滞后两个月 | |
-| WRESBAL（储备） | 周三数据，周五可用 | 单位是百万美元 |
+| WRESBAL（储备） | 截至周三的一周日均，周五可用 | 单位是百万美元。不是周三当天的数，和周三水平的 WALCL、`WDTGAL` 相减时口径不同 |
 | RPONTTLD（回购用量） | — | 单位是十亿美元，不能用只含国债抵押品的 RPONTSYD |
 | IORB | — | 2021-07-29 之前拼接 IOER |
 | 广义美元 | — | 2006-01 处拼接 DTWEXM，之前只代表主要货币 |
@@ -358,7 +358,7 @@ Baltussen 等用六国数据，在 1950–1981 年的样本外得到 1.09 的夏
 - 2023-04-24 起两地都开市就有港股通（[港交所](https://www.hkex.com.hk/eng/prod/dataprod/Documents/23-04-21%20Official%20Launch%20of%20Trading%20Calendar%20Enhancement%20for%20Stock%20Connect.pdf)），此后本机无缺日。之前缺的 78 天都在节前，当时不开通。`mp_hk_mkt_southbound@2` 遇到 2023-04-24 以后的缺日就不计算跨过它的 20 日合计，不补零，也不用更早的一天凑数。
 - 本机最早的抓取版本是 2026-12-06，三个版本之间没有修订。更早的历史只能按事后数据使用。
 
-**新的免费官方数据源**可以按需接入，每次抓取存一个 vintage：OFR STFM API、Atlanta Fed MPT 历史文件、HKMA API（HIBOR、总结余在本轮已能访问）、ChinaMoney FR007/DR007。
+**新的免费官方数据源**可以按需接入，每次抓取存一个 vintage：OFR STFM API、Atlanta Fed MPT 历史文件、HKMA API（HIBOR、总结余在本轮已能访问）。中国货币网的 FR007/DR007 不再考虑，网站条款不许程序抓取（2026-12-26 复核）。
 
 ### 当前各模块的状态读数（截至 2026-11-27/30）
 

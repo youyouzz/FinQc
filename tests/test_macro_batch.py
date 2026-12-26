@@ -10,9 +10,11 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
-from finqc.ingest import macro, macro_batch
+from finqc.ingest import macro, macro_batch, macro_common
+from finqc.research import macro_position
 
 REPO = Path(__file__).resolve().parents[1]
 TEXT = "DATE,X\n2024-01-02,1.0\n2024-01-03,2.0\n"
@@ -197,3 +199,90 @@ def test_sync_shares_one_fresh_batch_between_daily_and_brief(tmp_path):
     assert macro_batch.current(datetime.now(UTC), {macro_batch.ENV: value})
     assert calls("--sync")["-m finqc.ingest.macro"] != value  # a new batch per sync
     assert set(calls("--refresh").values()) == {""}  # manual refresh: no batch
+
+
+def test_position_refresh_keeps_a_large_file_for_days(tmp_path, monkeypatch):
+    reads = []
+
+    def fetch(series: str) -> macro.Fetched:
+        reads.append(series)
+        row = {"date": [datetime(2026, 7, 1).date()], **{c: [1.0] for c in columns}}
+        return "fake:bea", pd.DataFrame(row)
+
+    columns = macro.SOURCES["bea"].columns
+    source = macro.Source(columns, ("fixed_investment",), fetch)
+    monkeypatch.setattr(macro, "SOURCES", {"bea": source})
+    monkeypatch.delenv(macro_batch.ENV, raising=False)
+
+    def refresh() -> dict:
+        (result,) = [r for r in macro_position.fetch(["us"], tmp_path) if r["ok"]]
+        return result
+
+    assert refresh()["written"] and refresh()["reused"] and len(reads) == 1
+    macro.run(tmp_path / "macro", ["bea"])  # asked for by name
+    assert len(reads) == 2
+    path = tmp_path / "macro/bea/fixed_investment/fetch.jsonl"
+    old = datetime.now(UTC) - timedelta(days=6, minutes=1)
+    record = json.loads(path.read_text().splitlines()[-1])
+    path.write_text(json.dumps(record | {"fetched_at": old.strftime(macro_batch.STAMP)}) + "\n")
+    assert not refresh().get("reused") and len(reads) == 3
+    next((tmp_path / "macro/bea/fixed_investment").glob("*.parquet")).unlink()
+    assert not refresh().get("reused") and len(reads) == 4
+
+
+@pytest.mark.parametrize("tail", [b"\xff", b'{"source": "bea", "ser', b"{}"])
+def test_a_damaged_log_does_not_download_the_large_file_every_time(
+    tmp_path, monkeypatch, capsys, tail
+):
+    """The large file is looked up before anything is fetched: nothing there may stop the rest."""
+    reads = []
+
+    def source(name: str, series: str) -> macro.Source:
+        columns = macro.SOURCES[name].columns
+
+        def fetch(_: str) -> macro.Fetched:
+            reads.append(name)
+            row = {"date": [datetime(2026, 7, 1).date()], **{c: [1.0] for c in columns}}
+            return f"fake:{name}", pd.DataFrame(row)
+
+        return macro.Source(columns, (series,), fetch)
+
+    fake = {"bea": source("bea", "fixed_investment"), "fred": source("fred", "DGS10")}
+    monkeypatch.setattr(macro, "SOURCES", fake)
+    monkeypatch.delenv(macro_batch.ENV, raising=False)
+
+    def refresh() -> list[str]:
+        reads.clear()
+        assert [r for r in macro_position.fetch(["us"], tmp_path) if r["ok"]]
+        return sorted(reads)
+
+    assert refresh() == ["bea", "fred"] and refresh() == ["fred"]
+    log_path = tmp_path / "macro/bea/fixed_investment/fetch.jsonl"
+    said = "unreadable last line in the fetch log of bea/fixed_investment"
+    # The line before still says when the stored file was read, however often the end is damaged.
+    for _ in range(3):
+        log_path.write_bytes(log_path.read_bytes() + tail + b"\n")
+        capsys.readouterr()
+        assert refresh() == ["fred"]
+        assert (said in capsys.readouterr().err) == (tail != b"{}")
+    # With no readable line left the file is read once, and its new line stands by itself.
+    log_path.write_bytes(tail)
+    assert refresh() == ["bea", "fred"]
+    assert refresh() == ["fred"]
+    assert json.loads(log_path.read_bytes().splitlines()[-1])["series"] == "fixed_investment"
+    # A fetch hidden by the damage is noticed when it changed the content.
+    log_path.write_bytes(log_path.read_bytes() + tail)
+    now = datetime.now(UTC)
+
+    def kept() -> dict | None:
+        columns = fake["bea"].columns
+        since = now - timedelta(days=6)
+        return macro_batch.recent(
+            tmp_path / "macro", "bea", "fixed_investment", columns, since, now, past_damage=True
+        )
+
+    assert kept()
+    newest = max(log_path.parent.glob("*.parquet"))
+    frame = macro_common.read_vintage(newest)
+    macro_common.write_vintage(newest.with_name("29990101T000000Z.parquet"), frame.assign(gdp=2.0))
+    assert not kept()

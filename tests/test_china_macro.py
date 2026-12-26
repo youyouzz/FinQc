@@ -7,21 +7,25 @@ import json
 import sqlite3
 import subprocess
 import sys
+import zlib
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from finqc.ai.briefs import long_term
 from finqc.ai.briefs.long_term import china_tables
 from finqc.features import china_macro as panel
 from finqc.features import pit
-from finqc.ingest.china import FEEDS, safe, storage, web
+from finqc.ingest.china import FEEDS, comparison, safe, storage, web
 from finqc.models.cohort_factors import VINTAGE
 from finqc.research import china_baselines as forecasts
 from finqc.research import china_macro as cli
+from finqc.research import china_report
 from finqc.research.import_china_macro import migrate
 
 NOW = datetime(2026, 12, 23, 12, tzinfo=storage.LOCAL)
@@ -99,6 +103,208 @@ def test_gap_repair_revision_and_exact_time(tmp_path):
     assert list(storage.due_ranges(state, SPEC, after, later)[0]) == ["2026-10"]
 
 
+def test_new_field_at_a_known_period_is_filled_not_revised(tmp_path):
+    first = [release("2026-11", 6), release("2026-10", 1)]
+    assert fetch(tmp_path, Mock(return_value=first))["new"] == 2
+    assert run(tmp_path, "analysis", "--no-forecast")["report"]["recalculated"]
+    full = dict(SPEC, fields={**SPEC["fields"], "interest": ("利息", "亿元", "fiscal")})
+    later = NOW + timedelta(hours=1)
+
+    def update(revenue, when):
+        second = [release("2026-11", revenue), release("2026-10", 1)]
+        for rec in second:
+            rec["values"]["interest"] = 2
+        spec = dict(full, fetch=Mock(return_value=second))
+        with storage.lock(tmp_path):
+            return cli.refresh(tmp_path, {FEED: spec}, when, force=True)
+
+    result = update(6, later)
+    assert (result["new"], result["filled"], result["revised"]) == (0, 2, 0)
+    assert result["revisions"] == []
+    # The figure is only visible from the moment it was read, and the old edition is kept.
+    before = pit.china_releases([FEED], NOW, root=tmp_path)[FEED]["2026-11"]
+    after = pit.china_releases([FEED], later, root=tmp_path)[FEED]["2026-11"]
+    assert before["values"] == {"fiscal_revenue": 6}
+    assert after["values"] == {"fiscal_revenue": 6, "interest": 2}
+    assert before["seen"] < after["seen"] and before["id"] < after["id"]
+    report = run(tmp_path, "analysis", "--preview", now=later)["report"]["markdown"]
+    assert (
+        "旧期补读新字段，旧值未变：财政与税收 2 期。" in report
+        and "历史补录或修订" not in report
+    )
+    # A changed old figure is still a revision, now that both columns are known.
+    latest = later + timedelta(hours=1)
+    result = update(7, latest)
+    assert (result["new"], result["filled"], result["revised"]) == (0, 0, 1)
+    assert result["revisions"] == [f"{FEED} 2026-11 fiscal_revenue 6.0 → 7"]
+    report = run(tmp_path, "analysis", "--preview", now=latest)["report"]["markdown"]
+    assert (
+        "历史补录或修订：财政与税收 1 期。旧期补读新字段，旧值未变：财政与税收 1 期。"
+        in report
+    )
+
+
+@pytest.mark.parametrize(
+    ("editions", "revised", "filled"),
+    [
+        # Changed and changed back: the figure is the reported one, but it was revised twice.
+        ([{"cpi_yoy": 0.5}, {"cpi_yoy": 0.6}], 1, 0),
+        # First read, then corrected.
+        (
+            [
+                {"cpi_yoy": 0.6, "ppi_mining_yoy": 0.8},
+                {"cpi_yoy": 0.6, "ppi_mining_yoy": 0.9},
+            ],
+            1,
+            0,
+        ),
+        # One edition that both gains a field and changes an old figure.
+        ([{"cpi_yoy": 0.5, "ppi_mining_yoy": 0.8}], 1, 0),
+        # Two rounds of new fields.
+        (
+            [
+                {"cpi_yoy": 0.6, "ppi_mining_yoy": 0.8},
+                {"cpi_yoy": 0.6, "ppi_mining_yoy": 0.8, "ppirm_yoy": 8.4},
+            ],
+            0,
+            1,
+        ),
+    ],
+)
+def test_report_counts_every_edition_since_the_last_one(
+    tmp_path, editions, revised, filled
+):
+    def store(values, when):
+        rec = {"period": "2026-11", "published": "2026-12-15", "values": values}
+        rec["url"] = "https://www.stats.gov.cn/x.html"
+        spec = dict(FEEDS["nbs_month"], fetch=Mock(return_value=[rec]))
+        with storage.lock(tmp_path):
+            assert not cli.refresh(tmp_path, {"nbs_month": spec}, when, force=True)[
+                "errors"
+            ]
+
+    store({"cpi_yoy": 0.6}, NOW)
+    run(tmp_path, "analysis", "--no-forecast")
+    for i, values in enumerate(editions, 1):
+        store(values, NOW + timedelta(hours=i))
+    later = NOW + timedelta(hours=9)
+    text = run(tmp_path, "analysis", "--preview", now=later)["report"]["markdown"]
+    name = china_report.TITLES["nbs_month"]
+    assert (f"历史补录或修订：{name} 1 期。" in text) == bool(revised)
+    assert (f"旧期补读新字段，旧值未变：{name} 1 期。" in text) == bool(filled)
+
+
+#: A column, and what stands in it instead: of another type, empty, or no date.
+WRONG = {
+    f"{column} {value}": (column, value)
+    for column, values in {
+        "date": (None, 20261130, "2026-11-30"),
+        "id": (None, "1", 1.0),
+        "period": (None, 202611),
+        "url": (None, 7),
+        "published": (None, 20261215, date(2026, 12, 15), "2026-15-40"),
+        "seen": (None, 1.0, NOW, "no date"),
+        "unread": (7,),
+        "printed": ("cpi_yoy", "cpi_yoy=x"),
+    }.items()
+    for value in values
+}
+
+
+def _damage(path, how):
+    """An older vintage cut short, without a column, or with a cell that cannot be used."""
+    if how == "cut":
+        path.write_bytes(b"cut")
+        return
+    table = pq.read_table(path)
+    if how in WRONG:
+        column, value = WRONG[how]
+        table = table.drop([column]) if column in table.column_names else table
+        table = table.append_column(column, pa.array([value] * len(table)))
+    else:
+        table = table.drop([how])
+    pq.write_table(table, path)
+
+
+@pytest.mark.parametrize(
+    "how", ["cut", "id", "date", "period", "seen", "published", "url", *WRONG]
+)
+@pytest.mark.parametrize("scope", [(), ("--module", "prices")])
+def test_an_unreadable_older_version_does_not_stop_the_report(tmp_path, capsys, scope, how):
+    spec, seen = FEEDS["nbs_month"], NOW - timedelta(hours=2)
+    row = {"period": "2026-11", "published": "2026-12-15", "url": "https://www.stats.gov.cn/x"}
+
+    def store(i, values):
+        when = seen + timedelta(minutes=i)
+        full = row | {"id": i, "feed": "nbs_month", "seen": when.isoformat(), "values": values}
+        return storage.write_vintage(tmp_path, "nbs_month", spec, {"2026-11": full}, when)
+
+    older = store(1, {"cpi_yoy": 0.6})
+    run(tmp_path, "analysis", "--no-forecast", *scope)
+    # A forecast on record reads the older versions as well, for the first figure stored.
+    made = {"metric": "cpi_yoy", "made": NOW.isoformat(), "target": "2027-11", "basis": "2026-11"}
+    storage.write_json(
+        tmp_path / "macro/cn_official/imported_forecasts.json",
+        {"forecasts": [made | {"estimate": 0.6, "method": "m", "model": "v"}]},
+    )
+    store(2, {"cpi_yoy": 0.6, "ppirm_yoy": 8.4})
+    _damage(older, how)
+    preview = run(tmp_path, "analysis", "--preview", *scope)["report"]["markdown"]
+    result = run(tmp_path, "analysis", "--no-forecast", *scope)
+    text = Path(result["report"]["path"]).read_text(encoding="utf-8")
+    name = china_report.TITLES["nbs_month"]
+    for shown in (preview, text):
+        assert "居民消费价格当月同比有历史版本读不出，这次没有复核。" in shown
+        assert (f"{name}有历史版本读不出，这次分不清补录和修订" in shown) == (not scope)
+        assert (f"历史补录或修订：{name} 1 期" in shown) == (not scope)
+    assert ("不再区分 nbs_month 的补录和修订" in capsys.readouterr().err) == (not scope)
+    assert run(tmp_path, "backtest")["forecasts"][0]["status"] == "unreadable"
+    manifests = tmp_path.glob("reports/china_macro/*/*.json")
+    events = [json.loads(p.read_text(encoding="utf-8"))["events"] for p in manifests]
+    assert sorted(e["edition"] for (e,) in events) == [1, 2]
+
+
+@pytest.mark.parametrize("how", ["cut", "seen", *WRONG])
+def test_an_unreadable_current_version_is_an_error(tmp_path, how):
+    seen = NOW - timedelta(hours=2)
+    row = {"period": "2026-11", "published": "2026-12-15", "url": "https://www.stats.gov.cn/x"}
+    full = row | {"id": 1, "feed": "nbs_month", "seen": seen.isoformat(), "values": {"cpi_yoy": 1.0}}
+    path = storage.write_vintage(tmp_path, "nbs_month", FEEDS["nbs_month"], {"2026-11": full}, seen)
+    _damage(path, how)
+    with pytest.raises(FileNotFoundError, match="unreadable"):
+        pit.china_releases(["nbs_month"], NOW, root=tmp_path)
+
+
+def test_back_to_extends_a_forced_window_once(tmp_path, monkeypatch):
+    january = datetime(2027, 1, 1, 12, tzinfo=storage.LOCAL)
+    month, quarter = FEEDS["nbs_month"], FEEDS["nbs_quarter"]
+
+    def window(spec, *back_to):
+        spec = dict(spec, back_to=date(*back_to, 1)) if back_to else spec
+        return [label for label, _ in storage.periods(spec, january)]
+
+    usual = window(month)
+    assert usual[0] == "2025-10"
+    assert window(month, 2025, 9) == ["2025-09", *usual]
+    assert window(month, 2026, 11) == usual  # never shorter
+    assert window(quarter)[0] == "2024-Q4" and window(quarter, 2024, 8)[0] == "2024-Q3"
+
+    seen = Mock(return_value={"errors": {}})
+    monkeypatch.setattr(cli, "refresh", seen)
+    args = ("update", "--module", "employment,forex", "--force")
+    run(tmp_path, *args, "--back-to", "2025-09", now=january)
+    feeds = seen.call_args.args[1]
+    assert feeds["nbs_month"]["back_to"] == feeds["nbs_quarter"]["back_to"]
+    assert "back_to" not in feeds["safe_fx"] and "back_to" not in month
+    run(tmp_path, *args, now=january)
+    assert seen.call_args.args[1]["nbs_month"] is month
+    for bad in ("2023-12", "2027-02"):
+        with pytest.raises(ValueError, match="back-to"):
+            run(tmp_path, *args, "--back-to", bad, now=january)
+    with pytest.raises(SystemExit):
+        cli.parse(["update", "--back-to", "2025-09"])
+
+
 def test_partial_failure_cooldown_and_retry_only_missing(tmp_path):
     def fail(*_args):
         yield release("2026-11", 3)
@@ -112,6 +318,110 @@ def test_partial_failure_cooldown_and_retry_only_missing(tmp_path):
     assert reader.call_args.args[1:3] == (date(2026, 10, 31),) * 2
     assert len(pit.china_releases([FEED], NOW, root=tmp_path)[FEED]) == 1
     assert not storage.check_state(tmp_path)["failures"]
+
+
+def test_a_period_marked_unread_later_is_not_a_revision(tmp_path):
+    both = [release("2026-11", 6), release("2026-10", 1)]
+    full = dict(SPEC, fields={**SPEC["fields"], "interest": ("利息", "亿元", "fiscal")})
+
+    def update(records, when):
+        spec = dict(full, fetch=Mock(return_value=records))
+        with storage.lock(tmp_path):
+            return cli.refresh(tmp_path, {FEED: spec}, when, force=True)
+
+    update(both, NOW)
+    run(tmp_path, "analysis", "--no-forecast")
+    later = NOW + timedelta(hours=1)
+    result = update([dict(both[0], unread=["interest"]), both[1]], later)
+    assert (result["new"], result["filled"], result["revised"]) == (0, 0, 0)
+    after = pit.china_releases([FEED], later, root=tmp_path)[FEED]
+    assert after["2026-11"]["unread"] == ["interest"] and "unread" not in after["2026-10"]
+    report = run(tmp_path, "analysis", "--preview", now=later)["report"]["markdown"]
+    assert "旧值未变：财政与税收 1 期。" in report and "修订：" not in report
+    # Its field retired since: the note is told by the id, and the group is still updated.
+    assert storage.untaken(SPEC, after) == [f"interest 2026-11：{comparison.UNREAD_ITEM}"]
+    known = pit.china_releases([FEED], later, root=tmp_path)
+    spec, state = dict(SPEC, fetch=Mock(return_value=[release("2026-10", 2)])), {}
+    last = later + timedelta(hours=1)
+    result = storage.update(tmp_path, {FEED: spec}, known, state, last, Mock(requests=0), force=True)
+    assert result["revised"] == 1
+    assert pit.china_releases([FEED], last, root=tmp_path)[FEED]["2026-11"]["unread"] == ["interest"]
+
+
+def test_retry_says_that_it_does_not_resume_a_forced_check(tmp_path):
+    both = [release("2026-11", 3), release("2026-10", 1)]
+    assert not fetch(tmp_path, Mock(return_value=both))["errors"]
+
+    def fail(*_args):
+        yield release("2026-11", 3)
+        raise ValueError("bad older page")
+
+    later = NOW + timedelta(minutes=5)
+    assert fetch(tmp_path, fail, later, force=True)["errors"]
+    reader = Mock(return_value=both)
+    result = fetch(tmp_path, reader, later, retry=True)
+    reader.assert_not_called()
+    message = result["errors"][FEED]
+    assert "bad older page" in message and "这次没有发请求" in message
+    assert "重跑原来带 --force 的命令" in message and result["skipped"] == [FEED]
+    # The stored cause stays as it was, and the forced check clears it.
+    assert storage.check_state(tmp_path)["failures"][FEED]["detail"] == "ValueError bad older page"
+    assert not fetch(tmp_path, reader, later, force=True)["errors"]
+    assert not storage.check_state(tmp_path)["failures"]
+
+
+def test_the_command_line_says_what_a_retry_did(tmp_path, monkeypatch, capsys):
+    both = [release("2026-11", 3), release("2026-10", 1)]
+    spec = dict(SPEC, fetch=Mock(return_value=both))
+    clock = [NOW]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    monkeypatch.setattr(cli, "select", lambda module: {FEED: spec})
+
+    def main(*flags):
+        clock[0] += timedelta(minutes=5)
+        code = cli.main(["update", "--module", "fiscal", "--data-dir", str(tmp_path), *flags])
+        result = json.loads(capsys.readouterr().out)
+        return code, result["errors"], result["coverage"][FEED]["error"]
+
+    assert main() == (0, {}, None)
+    spec["fetch"] = Mock(side_effect=ValueError("bad older page"))
+    cause = "ValueError bad older page"
+    assert main("--force") == (1, {FEED: cause}, cause)
+    # Nothing is due, so the retry asks for nothing, and says so. The cause stays on record.
+    spec["fetch"] = Mock(return_value=both)
+    code, errors, recorded = main("--retry")
+    spec["fetch"].assert_not_called()
+    assert code == 1 and errors.keys() == {FEED} and recorded == cause
+    assert errors[FEED].startswith(cause) and "这次没有发请求" in errors[FEED]
+    assert "重跑原来带 --force 的命令" in errors[FEED]
+    # Without --retry the pause of an hour holds, with the plain cause.
+    assert main() == (1, {FEED: cause}, cause)
+    assert main("--force") == (0, {}, None)
+
+
+@pytest.mark.parametrize("cut", [EOFError, zlib.error])
+def test_a_page_cut_in_transit_costs_only_its_own_group(tmp_path, cut):
+    def broken(*_args):
+        raise cut("compressed page ended early")
+
+    def healthy(*_args):
+        yield release("2026-11", 7)
+
+    feeds = {
+        "nbs_month": dict(FEEDS["nbs_month"], history=1, fetch=broken),
+        FEED: dict(SPEC, history=1, fetch=healthy),
+    }
+    result = storage.update(tmp_path, feeds, {}, {}, NOW, Mock())
+    assert result["checked"] == ["nbs_month", FEED] and result["new"] == 1
+    assert "compressed page ended early" in result["errors"].pop("nbs_month")
+    assert not result["errors"]
+    assert list(pit.china_releases([FEED], NOW, root=tmp_path)[FEED]) == ["2026-11"]
 
 
 @pytest.mark.parametrize("bad", [float("inf"), float("nan"), True, None, "133"])
@@ -255,6 +565,8 @@ def test_live_run_preserves_unchanged_releases_and_deduplicates(tmp_path, monkey
     monkeypatch.setitem(
         FEEDS, "nbs_month", dict(FEEDS["nbs_month"], history=1, fetch=reader)
     )
+    nothing = dict(FEEDS["nbs_cpi"], fetch=Mock(return_value=[]))
+    monkeypatch.setitem(FEEDS, "nbs_cpi", nothing)
     first = run(tmp_path, "run", "--module", "prices")
     assert first["forecasts_added"] == 1 and first["new"] == 1
     again = run(tmp_path, "run", "--module", "prices")
@@ -331,6 +643,35 @@ def test_monthly_panel_and_vendor_comparison(tmp_path):
     assert not panel.monthly(NOW - timedelta(seconds=1), tmp_path)["releases"]
 
 
+def test_panel_stored_before_a_field_was_added_still_renders():
+    added = {
+        "new_starts_yoy",
+        "construction_area_yoy",
+        "completions_yoy",
+        "unsold_area_yoy",
+        "income_yoy",
+        "consumption_yoy",
+    }
+    releases = {
+        feed: {
+            "period": "2026-11",
+            "published": "2026-12-15",
+            "url": URL,
+            "stale": False,
+            "values": {
+                k: None if k == "gdp_yoy" else 7 for k in fields if k not in added
+            },
+        }
+        for feed, fields in panel.MONTHLY.items()
+    }
+    assert sum(len(r["values"]) for r in releases.values()) == 27
+    old = {"version": "china_official_panel@1", "releases": releases, "checks": {}}
+    rows = [line for line in china_tables(old) if URL in line]
+    # One row per stored figure, empty or not. A field unknown at the time gets no row.
+    assert len(rows) == 27
+    assert not any(FEEDS["nbs_month"]["fields"]["new_starts_yoy"][0] in r for r in rows)
+
+
 def test_long_term_refresh_fills_all_china_feeds_but_shows_monthly_panel(
     tmp_path, monkeypatch
 ):
@@ -348,10 +689,14 @@ def test_long_term_refresh_fills_all_china_feeds_but_shows_monthly_panel(
     monkeypatch.setattr(long_term, "previous", lambda *args: old)
     reader = Mock(return_value={"errors": {"mof_debt": "unavailable"}})
     monkeypatch.setattr(cli, "refresh", reader)
-    # The report keeps the 8 monthly groups and 27 indicators; refresh covers all 10 feeds.
+    # The report keeps the 8 monthly groups and 33 indicators; refresh covers every feed.
     assert len(panel.MONTHLY) == 8
-    assert sum(map(len, panel.MONTHLY.values())) == 27
-    assert set(FEEDS) == set(panel.MONTHLY) | {"safe_fx", "nbs_year"}
+    assert sum(map(len, panel.MONTHLY.values())) == 33
+    assert set(FEEDS) - set(panel.MONTHLY) == {
+        "safe_fx", "safe_gold", "pbc_household", "nbs_year",
+        "nbs_property", "nbs_home_prices",
+        "nbs_output", "nbs_profit", "nbs_capacity", "nbs_pmi", "nbs_cpi",
+    }
 
     # The month's first packet is offline: no request, but the panel is shown.
     offline, _ = long_term.run(False, None)
@@ -371,8 +716,8 @@ def test_long_term_refresh_fills_all_china_feeds_but_shows_monthly_panel(
     assert reader.call_count == 2 and set(reader.call_args.args[1]) == set(FEEDS)
     assert full["fetch_failed"] == ["cn_official/mof_debt"]
     assert "中国官方公报" in text and "cn_official/mof_debt" in text
-    rows = [line for line in text.splitlines() if "未取得" in line]
-    assert len(rows) == len(panel.MONTHLY)
+    rows = [line for line in text.splitlines() if line.endswith(" 未取得")]
+    assert sorted(rows) == sorted(f"- {feed} 未取得" for feed in panel.MONTHLY)
 
     # Another writer holds the bulletin lock: report the source, keep the packet.
     with storage.lock(Path("data")):

@@ -119,10 +119,14 @@ python -m finqc.ingest.us --root data/market/us --update
 python -m finqc.ingest.hk --root data/market/hk --update
 ```
 
+- **港股基金**。默认只取普通股、REIT 和 Equity。先在独立目录核实 IndexOne 权限、日线和复权，再给要取基金的每次港股增量设置 `FINQC_HK_FUNDS=1`。只取公开登记表 `[funds]` 中在 XHKG 以港元交易、代码唯一的 `Mutual Fund`。清单无法唯一匹配时记录 `hk_fund_unmatched`。不要给初次全市场下载设置此开关。
+- **失败隔离**。增量先按原批次取股票，再按基金逐只请求。首次、停用后恢复及上次失败的基金补整段历史，其他基金查相同的重叠窗口，遇复权基准变化再重取历史。基金请求失败、空表、最新交易日缺行等逐只记在 `updates.jsonl` 的 `hk_funds`，不算股票失败。质检和清洗只在工作表中排除当次失败或停用的基金 ID（`hk_fund_excluded_ids`），原始证据和日志保留。若股票请求或共用参考数据失败，仍按原规则停止该市场更新。周报显示取不到的基金和原因。
+- **退回**。取消每日环境中的 `FINQC_HK_FUNDS`，再跑一次正常的港股更新、质检、清洗。也可依次执行 `FINQC_HK_FUNDS=0 .venv/bin/python -m finqc.ingest.hk --update`、`.venv/bin/python -m finqc.ingest.quality hk`、`.venv/bin/python -m finqc.ingest.clean hk`，每步成功后继续。关闭后的增量不会再请求已记入状态或待重试的基金。检查最新一条 `updates.jsonl` 中 `hk_funds` 为空，且 `failures` 为 0。无需删状态、清缓存或恢复备份。只改环境变量不会改写已有清洗表。
+- **统计范围**。香港市场汇总先用 `clean.json` 核对两张清洗表的哈希，并检查每个 `instrument_id` 唯一对应一个证券类型。缺失、重复或版本不符时报缺。月末排名、广度、市值与换手仍只计原三类。基金报价走 `pit.watch_prices`，剔除不可交易行和两种低精度行。纳入基金后重建的清洗表及哈希会变化，旧快照保留原样。直接读取清洗表的探索脚本也须按 `instrument_id` 关联证券表并按 `security_type` 筛选，尤其是 `equity_cn_hk_module_probe.py` 和 `macro_position_cnhk_probe.py`。
 - **截止规则**：只取到"最近一个已收盘交易日"（Tushare 交易日历；美股收盘 16:00 纽约后 1.5 小时、港股 16:00 香港后 2 小时）。IndexOne 盘中就会返回当天的行，这些行不请求。收盘后几个小时内 IndexOne 仍会修订最新一天的价格（全量下载在美东晚间运行，存下的 2026-11-25 收盘价有约 3,900 只与次日返回的不同），所以最新一天可能是初值，下次更新的窗口会把它替换掉。
 - **窗口**：从当前数据最后一个交易日往前 7 个交易日开始，到截止日为止；按 1,000 个 id 一批查询（`id in [...]`）。窗口里的行按"最新抓取优先"替换已有行，修正后的K线和补发的行由此生效；中间漏跑几天会自然补上。
 - **复权基准**：IndexOne 的全复权价在每次分红、拆股后整体改写历史，拆股复权价在拆股后改写，原始收盘价不变。所以在重叠交易日上，**原始收盘价不变而 splitAdjClose 或 adjClose 变了**（价格为 2 位小数，差 > 0.005 即为真实变化），说明复权基准变了，整段重拉该证券 2010 年起的历史（25 个 id 一批，超过行数上限时自动对半拆分）。原始收盘价变了只是K线修正，不重拉。另外这些情况也整段重拉：已有的重叠行在新返回里消失、停牌后复牌（重叠期内没有已存行，无法校验）、此前为空的证券开始有数据、新上市证券。
 - **读取**：`tables.load_indexone` 读取所有 `indexone*/` 缓存，同一 (id, 日期) 取抓取时间（各缓存 `indexone.duckdb` 的 `fetched_at`）最新的文件；同一文件内的重复仍交给 `dedupe` 规则。证券参考表同样取最新抓取。`status_rowcount_mismatch` 改为只比较状态记录 `[first, last]` 区间内的行数（之后的行来自增量）。
-- **记录**：增量缓存在 `indexone-updates/`，重拉和新上市证券的状态写入 `eod_status-updates.jsonl`，每次运行在市场根目录 `updates.jsonl` 追加一行（截止日、窗口起点、查询数、行数、重拉 id、新上市 id、失败 id）。无失败的运行才把数据窗口的 `end` 推进到截止日（`tables.indexone_window`）；有失败时下次运行重复同一窗口，并重试上次没拉成的整段历史。`indexone-updates/` 和其他 `indexone*/` 一样不可重建，需要备份。
+- **记录**：增量缓存在 `indexone-updates/`，重拉和新上市证券的状态写入 `eod_status-updates.jsonl`，每次运行在市场根目录 `updates.jsonl` 追加一行（截止日、窗口起点、查询数、行数、重拉 id、新上市 id、失败 id）。必需请求无失败的运行才把数据窗口的 `end` 推进到截止日（`tables.indexone_window`）；有失败时下次运行重复同一窗口，并重试上次没拉成的整段历史。`indexone-updates/` 和其他 `indexone*/` 一样不可重建，需要备份。
 - **参考数据**：每次更新刷新 IndexOne 证券列表（发现新上市）和 Tushare 的 `us_basic`/`hk_basic`、交易日历。日历只拉到当天：读日历的代码（`features/pit.py`、`clean` 的 `cal`）会把未来的交易日当成缺数据。
 - 每次更新后照常跑 `quality`、`clean`。

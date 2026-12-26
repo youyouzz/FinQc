@@ -64,6 +64,7 @@ MODULE_NAMES = {
     "fiscal": "中国财政",
     "forex": "中国外汇",
     "income": "中国居民收入与消费",
+    "industry": "中国工业企业",
     "money": "中国货币信用",
     "population": "中国人口结构",
     "prices": "中国物价",
@@ -207,12 +208,9 @@ def _generated() -> dict[str, dict[str, Any]]:
     for market in macro_watch.MARKETS.values():
         for raw in market.inputs:
             _link(cat, market.topic, raw_id(raw.source, raw.series, raw.column))
-    for field in macro_watch.FIELDS["pbc_money"]:
-        _link(
-            cat,
-            macro_watch.official_topic("pbc_money", field),
-            china_id("pbc_money", field),
-        )
+    for feed in ("pbc_money", "pbc_household"):
+        for field in macro_watch.FIELDS[feed]:
+            _link(cat, macro_watch.official_topic(feed, field), china_id(feed, field))
     for feed, definitions in macro_watch.CALCULATIONS.items():
         for _, _, topic, left, right, _ in definitions:
             for field in (left, right):

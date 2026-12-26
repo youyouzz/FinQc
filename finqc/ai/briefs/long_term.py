@@ -9,6 +9,7 @@ from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
+from finqc.ai.briefs import updates
 from finqc.ai.forecasts import credit
 from finqc.features import china_macro as official
 from finqc.features import (
@@ -18,12 +19,13 @@ from finqc.features import (
     monitor,
     pit,
     subjects,
+    tenday_prices,
 )
 from finqc.features import macro_watch as watch_inputs
 from finqc.features import (
     market_flows as flow_inputs,
 )
-from finqc.ingest import etf, macro
+from finqc.ingest import etf, faults, macro, nbs_tenday
 from finqc.ingest.china import FEEDS
 from finqc.ingest.shfe import STOCKS
 from finqc.research import (
@@ -48,20 +50,31 @@ def periods(when: datetime) -> dict[str, str]:
     }
 
 
-def refresh(specs: tuple[monitor.Series, ...]) -> list[str]:
-    """Use the existing validation and immutable vintages. Do not log credentials or exceptions."""
-    requests = [(spec.source, spec.code) for spec in specs]
-    requests.extend((raw.source, raw.series) for raw in watch_inputs.INPUTS)
-    requests.extend(market_flows.inputs())
-    requests.append(("shfe", "weekly"))
-    requests.extend(("shfe_stock", code) for code in STOCKS)
-    planned, missing = macro.plan(requests)
-    missing.extend(etf.update_cn(macro.ROOT, instruments.fund_symbols()))
-    return missing + [
-        f"{row['source']}/{row['series']}"
-        for row in macro.run_plan(macro.ROOT, planned)
-        if not row["ok"]
-    ]
+def requests(specs: tuple[monitor.Series, ...]) -> list[tuple[str, str]]:
+    """The (source, series) pairs `refresh` asks for, beside the mainland funds."""
+    pairs = [(spec.source, spec.code) for spec in specs]
+    pairs.extend((raw.source, raw.series) for raw in watch_inputs.INPUTS)
+    pairs.extend(market_flows.inputs())
+    pairs.append(("shfe", "weekly"))
+    pairs.extend(("shfe_stock", code) for code in STOCKS)
+    pairs.append(("nbs_tenday", "prices"))
+    return pairs
+
+
+def refresh(specs: tuple[monitor.Series, ...]) -> dict[str, str]:
+    """Why each ``source/series`` kept its old version, as a kind of `updates.FAULTS`.
+
+    ``lost`` marks a series that was stored with a weaker optional column. Uses the existing
+    validation and immutable vintages, and keeps credentials and exception texts out."""
+    planned, missing = macro.plan(requests(specs))
+    errors = dict.fromkeys(missing, "no registered source")
+    lost: list[str] = []
+    errors |= etf.update_cn(macro.ROOT, instruments.fund_symbols(), lost)
+    kinds = {key: faults.fault(detail) for key, detail in errors.items()}
+    kinds |= dict.fromkeys(lost, "lost")
+    kinds |= faults.kinds(macro.run_plan(macro.ROOT, planned))
+    faults.note("refresh", kinds)
+    return kinds
 
 
 def number(x: float | None, fmt: str = ",.2f") -> str:
@@ -76,13 +89,17 @@ def change(row: dict, before: dict) -> str:
     return number(row["value"] - before["value"], "+.4f")
 
 
+def _name(snapshot: dict, iid: str) -> str:
+    known = snapshot["instruments"].get(iid, {}).get("name")
+    return known or snapshot["subject_names"][iid]
+
+
 def review(snapshot: dict, old: dict) -> list[str]:
     notes = []
     if not old:
         notes.append("首次建档，尚无上期。")
     for iid, reasons in snapshot["tracking"]["alerts"].items():
-        name = snapshot["instruments"].get(iid, {}).get("name") or snapshot["subject_names"][iid]
-        notes.append(f"{name} ({iid}) " + "。".join(reasons) + "。")
+        notes.append(f"{_name(snapshot, iid)} ({iid}) " + "。".join(reasons) + "。")
     watch = snapshot.get("macro_watch", {})
     if changes := watch.get("alerts"):
         topics = {watch["rows"][k]["topic"] for k in changes}
@@ -92,11 +109,57 @@ def review(snapshot: dict, old: dict) -> list[str]:
     return notes or ["已有数据未触发复核阈值。事件与定性风险另查原始公告。"]
 
 
+def _states(rows: list[dict]) -> str:
+    """Alerts by name, extremes by number: a report can hold more than a dozen."""
+    alerts = [r["label"] for r in rows if r["id"].startswith("alert:")]
+    parts = [f"{len(alerts)} 条警报（{'、'.join(alerts)}）"] if alerts else []
+    if extremes := len(rows) - len(alerts):
+        parts.append(f"{extremes} 个极端读数")
+    return "和 ".join(parts)
+
+
+def _confirmed(rows: list[dict]) -> str:
+    """The rows can come from several reports, so one day may not hold for all of them."""
+    days = sorted({r["seen"] for r in rows if r["seen"]})
+    if not days:
+        return "日期不详"
+    text = f"为 {days[0]}" if len(days) == 1 else f"在 {days[0]} 至 {days[-1]} 之间"
+    return text + ("" if all(r["seen"] for r in rows) else "，部分日期不详")
+
+
+def continuity(public: dict) -> list[str]:
+    """Alerts and extremes confirmed earlier. An absent report never reads as an all-clear."""
+    lines = []
+    if rows := public.get("reobserved"):
+        lines.append(f"- 观察中断后再次看到 {_states(rows)}，不算新变化。")
+    if rows := public.get("closed"):
+        lines.append(f"- 已确认不再成立的有 {_states(rows)}。")
+    for covered, reason in (
+        (False, "没有有效期内的位置报告"),
+        (True, "报告中的读数缺失、过期或历史不足"),
+    ):
+        rows = [r for r in public.get("unobserved", []) if r["covered"] is covered]
+        if rows:
+            lines.append(
+                f"- 本期未观察到 {_states(rows)}，原因是{reason}。"
+                f"最近一次确认{_confirmed(rows)}，不能当作已经解除。"
+            )
+    return lines
+
+
 def reminders(s: dict) -> list[str]:
     agenda = s["tracking"]
     lines = ["", "## 跨期研究", ""]
+    if notice := agenda.get("notice"):
+        lines.append(f"- {notice}。")
     for note in agenda["pending"]:
         label = "到期复核" if note["due"] else "待跟踪"
+        if note["idle_days"] >= agenda["idle_limit"]:
+            label += f"，已 {note['idle_days']} 天没有新记录"
+            if note["due"] and not note["next_review"]:
+                label += "，且未约定日期"
+        if note["untestable"]:
+            label += "，未写反证条件"
         if note["triggers"] or note.get("macro_updates") or note.get("flow_updates"):
             label += "，有新证据待核对"
         if note["identity_changed"]:
@@ -115,6 +178,10 @@ def reminders(s: dict) -> list[str]:
             f"- {label}{date} · {note['instrument_id']} · {note['id']} "
             f"上次判断为{note['thesis']}{previous}{event}。"
         )
+        for item in note["alerts"]:
+            lines.append(
+                f"  - {_name(s, item['subject'])}，{'。'.join(item['reasons'])}。"
+            )
         for item in note["triggers"]:
             lines.append(
                 f"  - {item['label']}（{item['period']}），依据 {item['ref']}。"
@@ -150,7 +217,7 @@ def reminders(s: dict) -> list[str]:
         lines.append(
             f"- {event_row['label']}（{event_row['period']}） · {event_row['ref']}"
         )
-    return lines
+    return lines + continuity(public)
 
 
 def companies(snapshot: dict) -> list[str]:
@@ -259,15 +326,13 @@ def commodity_tables(s: dict, old: dict) -> list[str]:
         "|---|---|---:|---:|---:|---:|---|",
     ]
     if quality := s.get("commodity_coverage"):
-        names = {"shfe": "周行情", "shfe_stock": "库存表", "worldbank": "月均价"}
         summary = "、".join(
-            f"{names[k]} {v['ready']}/{v['total']}"
+            f"{commodities.TABLES[k]} {v['ready']}/{v['total']}"
             for k, v in quality["counts"].items()
         )
-        gaps = "、".join(f"{k} {v}" for k, v in quality["gaps"].items())
         lines[2:2] = [
             f"有效且字段完整的品种数为{summary}。"
-            + (f"需核查 {gaps}。" if gaps else ""),
+            + ("缺的见各表标“—”“缺失”或“过期”的行。" if quality["gaps"] else ""),
             "",
         ]
     if meta and meta.get("day") == previous_panel.get("report", {}).get("day"):
@@ -284,17 +349,44 @@ def commodity_tables(s: dict, old: dict) -> list[str]:
         )
     lines += [
         "",
-        "上期所交割仓库周报，单位为吨。仓单已含在库存中。另列的厂库仓单和社会库存不计入。",
+        (
+            "上期所交割仓库周报，单位为吨。仓单已含在库存中。另列的厂库仓单和社会库存不计入。"
+            "国际铜只是上期能源指定的保税仓库，不等于全国保税库存。"
+        ),
         "",
-        "|品种|报告日|库存|周增减|其中仓单|仓单周增减|",
-        "|---|---|---:|---:|---:|---:|",
+        "|品种|报告日|库存|周增减|其中仓单|仓单周增减|库存近几周|",
+        "|---|---|---:|---:|---:|---:|---|",
     ]
     for row in panel["stocks"].values():
         lines.append(
             f"|{row['name']}|{source(row)}|{number(row.get('stock'), ',.0f')}|"
             f"{number(row.get('stock_change'), '+,.0f')}|{number(row.get('warrants'), ',.0f')}|"
-            f"{number(row.get('warrants_change'), '+,.0f')}|"
+            f"{number(row.get('warrants_change'), '+,.0f')}|{commodities.spans(row)}|"
         )
+    spot = panel["tenday"]
+    if "day" in (meta := spot["report"]):
+        late = "，过期" if meta["stale"] else ""
+        before = previous_panel.get("tenday", {}).get("report", {}).get("day")
+        same = "与上期报告为同一旬。" if before == meta["day"] else ""
+        lines += [
+            "",
+            (
+                f"[统计局旬价]({meta['url']})（{meta['period']}{late}，{meta['published']} 发布），"
+                f"单位为{nbs_tenday.UNIT}。{tenday_prices.SCOPE}。涨跌为公布值。{same}"
+                f"来源：{meta['source']}。"
+            ),
+            "",
+            "|品种|规格|本旬|比上旬|涨跌幅|此前|",
+            "|---|---|---:|---:|---:|---|",
+        ]
+        for row in spot["prices"].values():
+            pct = f"{row['pct']:+.1f}%" if "pct" in row else "—"
+            lines.append(
+                f"|{row['name']}|{row['spec']}|{number(row.get('value'), ',.1f')}|"
+                f"{number(row.get('change'), '+,.1f')}|{pct}|{tenday_prices.earlier(row) or '—'}|"
+            )
+    else:
+        lines += ["", tenday_prices.missing(meta) + "。"]
     lines += [
         "",
         (
@@ -326,7 +418,7 @@ def china_tables(panel: dict, *, checks_only: bool = False) -> list[str]:
         "|---|---|---|---:|---|",
     ]
     if checks_only:
-        lines = ["## 中国官方公报核对", "", "各项读数见宏观跟踪。下列为缺失公报及与其他来源的差异。"]
+        lines = ["## 中国官方公报核对", "", "多数读数见宏观跟踪，其余在快照 `china_macro` 和中国公报报告。下列为缺失公报及与其他来源的差异。"]
     for feed, fields in official.MONTHLY.items():
         row = panel["releases"].get(feed)
         if not row:
@@ -335,6 +427,8 @@ def china_tables(panel: dict, *, checks_only: bool = False) -> list[str]:
         if checks_only:
             continue
         for field in fields:
+            if field not in row["values"]:  # a panel stored before the field was added
+                continue
             label, unit, _ = FEEDS[feed]["fields"][field]
             lines.append(
                 f"|{row['period']}{' 过期' if row['stale'] else ''}|[{row['published']}]({row['url']})|{label}|{number(row['values'][field])}|{unit}|"
@@ -349,6 +443,16 @@ def china_tables(panel: dict, *, checks_only: bool = False) -> list[str]:
     return lines
 
 
+def untaken_lines(untaken: dict[str, list[str]]) -> list[str]:
+    """Printed figures of the bulletins that were left out. They are no failure of the run."""
+    return [
+        "",
+        "下列读数原文里有，但没有采用，库内留缺，要用时打开原文核对。",
+        "",
+        *(f"- {title}：{line}。" for title, lines in untaken.items() for line in lines),
+    ]
+
+
 def render(s: dict, old: dict, when: datetime) -> str:
     lines = [
         f"# 长期研究 · {when:%Y-%m-%d}",
@@ -358,15 +462,32 @@ def render(s: dict, old: dict, when: datetime) -> str:
             "行情、宏观、估值均为研究输入。市场一致预期未接入。"
         ),
         "",
+    ]
+    if states := s.get("market_update"):
+        lines.extend(updates.market_lines(states))
+        lines.extend(updates.job_lines(s["job_failed"]))
+    # The US calendar arrives with the quotes, so the lines above already cover it.
+    if (flows := s.get("market_flows")) and (
+        note := market_flows.calendar_notes(flows).get("cn")
+    ):
+        lines.append("- " + note)
+    if weeks := updates.skipped_weeks(old, when.astimezone(LOCAL).date()):
+        lines.append(
+            f"- 上次存档后有 {weeks} 周没有出报告。五日涨跌和同合约周变化只覆盖最近一周，中间几周须另查。"
+        )
+    lines += [
+        "",
         "## 变化与复核",
         "",
     ]
     lines.extend("- " + line for line in review(s, old))
-    funds = instruments.fund_symbols() if s.get("market_flows") else set()
+    funds, quiet = set(), set()
+    if flows := s.get("market_flows"):
+        funds, quiet = instruments.fund_symbols(), updates.unquoted(s["prices"], flows)
     missing = [
         r["name"]
         for name, r in s["prices"].items()
-        if "day" not in r and name not in funds
+        if "day" not in r and name not in quiet
     ]
     stale = [r["name"] for r in s["prices"].values() if r.get("stale")]
     if stale:
@@ -377,8 +498,7 @@ def render(s: dict, old: dict, when: datetime) -> str:
         )
     if missing:
         lines.append("- 无有效行情的标的包括" + "、".join(missing) + "。")
-    if s["fetch_failed"]:
-        lines.append("- 刷新失败，保留旧版本或空值。" + "、".join(s["fetch_failed"]))
+    lines.extend(updates.fault_lines(s["fetch_errors"], s["fetch_lost"], old))
     lines += reminders(s)
     if s.get("market_flows"):
         lines.extend(["", market_flows.render(s["market_flows"], compact=True)])
@@ -427,6 +547,10 @@ def render(s: dict, old: dict, when: datetime) -> str:
         )
     if s.get("china_macro"):
         lines += ["", *china_tables(s["china_macro"], checks_only=bool(s.get("macro_watch")))]
+    elif s.get("china_untaken"):
+        lines += ["", "## 中国官方公报核对"]
+    if untaken := s.get("china_untaken"):
+        lines += untaken_lines(untaken)
     if s["quarterly"]:
         lines += ["", *companies(s)]
     forecast = s["forecast"]
@@ -481,7 +605,7 @@ def preview() -> list[dict[str, object]]:
 def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
     folder = private_dir("research")
     now = datetime.now(LOCAL)
-    universe = pit.local_record(folder / "universe.private.json", now)
+    universe = pit.local_record(folder / tracking.UNIVERSE, now)
     registry = instruments.resolve(universe)
     catalog = subjects.catalog(registry, local=universe.get("research"))
     old = previous(folder, "research", now) or {}
@@ -489,15 +613,29 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
     monthly = full or old.get("periods", {}).get("month") != keys["month"]
     quarterly = full or old.get("periods", {}).get("quarter") != keys["quarter"]
     specs = monitor.WEEKLY + (monitor.MONTHLY if monthly else ())
-    failed = refresh(specs) if fetch else []
+    report = os.environ.get(updates.ENV, "")
+    kinds: dict[str, str] = {}
     if fetch:
-        failed.extend(china_macro.refresh_due(pit.DATA))
+        kinds = updates.unretried(report, requests(specs))
+        kinds.update(refresh(specs))
+        kinds |= updates.bulletin_faults(china_macro.refresh_due(pit.DATA), pit.DATA)
+    lost = [key for key, kind in kinds.items() if kind == "lost"]
+    failed = {key: kind for key, kind in kinds.items() if kind != "lost"}
     when = datetime.now(LOCAL)
     panel = monitor.macro_panel(specs, when, pit.DATA)
     prices = monitor.prices_panel(
         instruments.groups_for_prices(registry), when, pit.DATA
     )
     history = monitor.weekly_valuations(prices, old.get("pe_history", {}))
+    flows = market_flows.build(
+        when,
+        pit.DATA,
+        prices=prices,
+        previous=old.get("market_flows"),
+        failed={key: updates.FAULTS[kind] for key, kind in failed.items()},
+    )
+    states = updates.markets(prices, when, pit.DATA, report, flows)
+    jobs = updates.failed_jobs(report)
     s: dict = {
         "versions": [
             monitor.VERSION,
@@ -518,7 +656,15 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
         "periods": keys,
         "monthly": monthly,
         "quarterly": quarterly,
-        "fetch_failed": failed,
+        "market_update": states,
+        "job_failed": jobs,
+        "fetch_failed": [
+            *updates.unfinished(states),
+            *(f"job/{name}" for name in jobs),
+            *failed,
+        ],
+        "fetch_errors": failed,
+        "fetch_lost": lost,
         "prices": prices,
         "commodities": commodities.weekly(when, pit.DATA),
         "pe_history": history,
@@ -526,13 +672,7 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
         "macro_watch": macro_watch.build(
             when, pit.DATA, old.get("macro_watch"), tuple(failed)
         ),
-        "market_flows": market_flows.build(
-            when,
-            pit.DATA,
-            prices=prices,
-            previous=old.get("market_flows"),
-            failed=tuple(failed),
-        ),
+        "market_flows": flows,
         "last_macro": old.get("last_macro", {}) | panel,
         "instruments": registry,
         "subject_ids": sorted(catalog),
@@ -547,13 +687,26 @@ def run(fetch: bool, probability: float | None, full: bool = False) -> Path:
         "manual": universe.get("manual", []),
         "cautions": universe.get("cautions", ""),
     }
+    if untaken := china_macro.untaken(pit.DATA, when):
+        s["china_untaken"] = untaken
     if monthly:
         s["versions"].append(official.VERSION)
         s["china_macro"] = official.monthly(when, pit.DATA)
     s["commodity_coverage"] = commodities.coverage(s["commodities"], panel)
+    limit, notice = tracking.IDLE_DAYS, None
+    try:
+        limit = tracking.idle_limit(universe)
+    except ValueError:  # a slip in the local file must not cost the whole brief
+        notice = f"观察范围文件里的 idle_days 不是正整数，本期按 {limit} 天判断到期"
     s["tracking"] = reviews.agenda(
-        s, old, tracking.history(folder, when), when, full=full, catalog=catalog
-    )
+        s,
+        old,
+        tracking.history(folder, when),
+        when,
+        full=full,
+        catalog=catalog,
+        idle_limit=limit,
+    ) | {"notice": notice}
     try:
         s["forecast"] = credit.archive(when, probability)
     except FileNotFoundError:

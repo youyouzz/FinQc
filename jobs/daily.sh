@@ -10,13 +10,15 @@
 # US company fundamentals (a full refetch, ~20 minutes) run on Saturdays or with --fundamentals;
 # a new vintage is stored only when IndexOne's figures changed.
 #
-# China official bulletins (all 10 feeds) are checked by `finqc.research.china_macro update`,
+# All China official bulletins are checked by `finqc.research.china_macro update`,
 # which keeps its own cadence, failure cooldown, gap checks and lock, saves good periods on
 # partial failure and never records point forecasts. Its JSON result goes to
 # data/runs/daily/logs/china-macro-YYYY-MM-DD-HHMMSS-PID.json, not into the log.
 #
 # Under jobs/long_term.sh --sync, FINQC_MACRO_BATCH marks this run's macro fetches so the
-# brief's refresh reuses them instead of downloading again (finqc.ingest.macro_batch).
+# brief's refresh reuses them instead of downloading again (finqc.ingest.macro_batch), and
+# FINQC_STEP_LOG names a file that receives one "<step>=ok" or "<step>=failed" line per step,
+# and from the macro step a "fetch <source>/<series>=<kind>" line per series that failed.
 #
 # Logs: data/runs/daily/logs/YYYY-MM-DD.log.
 #
@@ -55,7 +57,8 @@ failed=()
 step() {  # step <name> <command...>: run, log, remember failures
   local name="$1"; shift
   echo "--- $(date '+%T') $name"
-  if "$@"; then return 0; fi
+  if "$@"; then echo "$name=ok" >> "${FINQC_STEP_LOG:-/dev/null}"; return 0; fi
+  echo "$name=failed" >> "${FINQC_STEP_LOG:-/dev/null}"
   echo "!!! $name failed"
   failed+=("$name")
   return 1

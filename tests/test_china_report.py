@@ -7,6 +7,8 @@ from datetime import date, timedelta
 
 import pytest
 
+from finqc.ingest.china import FEEDS as REGISTRY
+from finqc.ingest.china import customs, mof, nbs, pbc
 from finqc.research import china_report as cr
 
 FEEDS = {
@@ -144,7 +146,7 @@ def _coverage(data):
 
 
 def test_version_and_titles() -> None:
-    assert cr.VERSION == "china_macro_report@2"
+    assert cr.VERSION == "china_macro_report@3"
     assert next(iter(cr.TITLES)) == "safe_fx" and cr.TITLES["nbs_year"] == "人口"
 
 
@@ -223,6 +225,145 @@ def test_year_on_year_table_units_and_missing_values() -> None:
     assert "|净变动（亿元）|2|-3|+5.00 亿元|" in body
     # None is a missing value: no row, no zero.
     assert "PPI" not in body and "CPI 同比 +0.5%，PPI" not in body
+
+
+def test_published_growth_replaces_two_period_arithmetic() -> None:
+    fields = nbs.FEEDS["nbs_month"]["fields"] | nbs.FEEDS["nbs_quarter"]["fields"]
+    trade = customs.FEEDS["customs_trade"]["fields"]
+    money = pbc.FEEDS["pbc_money"]["fields"]
+    budget = mof.FEEDS["mof_fiscal"]["fields"]
+    known = {k for spec in REGISTRY.values() for k in spec["fields"]}
+    assert cr.PUBLISHED.keys() | set(cr.PUBLISHED.values()) <= known
+    # A level whose own rate is stored beside it is never recomputed from two releases.
+    for spec in (fields, trade, money, budget):
+        assert {k for k in spec if k + "_yoy" in spec} <= cr.PUBLISHED.keys()
+    # Every pair names a level and a rate, never two columns of the same kind.
+    for level, rate in cr.PUBLISHED.items():
+        spec = (fields | trade | money | budget)[rate]
+        assert spec[1] == ("个百分点" if level.startswith("sales_rate") else "%")
+    rows = _rows(
+        {
+            "2025-11": {"investment": 110.0, "sales_rate": 97.2, "income": 100.0},
+            "2026-11": {
+                "investment": 99.0,
+                "investment_yoy": -2.0,
+                "sales_rate": 96.4,
+                "sales_rate_change": -0.6,
+                "income": 105.0,
+                "income_yoy": 4.4,
+                "new_starts": 40.0,
+                "new_starts_yoy": -24.8,
+            },
+        }
+    )
+    body = cr.section("nbs_month", {"fields": fields}, rows, "2026-12-24")
+    assert "|固定资产投资（不含农户，累计）（亿元）|99|110|-2%（公布）|" in body
+    assert "|工业产品销售率（当月）（%）|96.4|97.2|-0.6 个百分点（公布）|" in body
+    assert "（累计）（元）|105|100|+4.4%（公布，实际）|" in body
+    # The published rate needs no copy of last year's figure.
+    assert "|房屋新开工面积（累计）（万平方米）|40|—|-24.8%（公布）|" in body
+
+
+def test_spending_shows_the_rate_the_ministry_announced() -> None:
+    rows = _rows(
+        {
+            "2025-11": {"fund_spending": 100.0, "fiscal_spending": 100.0},
+            "2026-11": {
+                "fund_spending": 90.0,
+                "fund_spending_yoy": -8.5,
+                "fiscal_spending": 103.0,
+            },
+        }
+    )
+    body = cr.section("mof_fiscal", REGISTRY["mof_fiscal"], rows, "2026-12-24")
+    assert "|全国政府性基金预算支出（累计）（亿元）|90|100|-8.5%（公布）|" in body
+    # A release read before the rate was collected still compares the two amounts.
+    assert "|全国一般公共预算支出（累计）（亿元）|103|100|+3.00%（自算）|" in body
+
+
+def test_core_cpi_has_a_section_of_its_own() -> None:
+    core = {"core_cpi_mom": -0.1, "core_cpi_yoy": 0.8, "core_cpi_ytd_yoy": 1.0}
+    rows = _rows({"2025-11": dict.fromkeys(core, 0.5), "2026-11": core})
+    body = cr.section("nbs_cpi", REGISTRY["nbs_cpi"], rows, "2026-12-24")
+    assert "核心 CPI 同比 +0.8%" in body and "观察期 **2026-11**" in body
+    assert "|核心居民消费价格环比（%）|-0.1|0.5|-0.60 个百分点|" in body
+    assert "|核心居民消费价格年初至当月平均同比（%）|1|0.5|+0.50 个百分点|" in body
+
+
+def test_month_notes_state_price_stages_output_and_housing() -> None:
+    values = {
+        "cpi_yoy": 0.6,
+        "ppi_yoy": 5.3,
+        "ppi_mining_yoy": 22.8,
+        "ppi_raw_yoy": 11.6,
+        "ppi_processing_yoy": 3.0,
+        "ppi_consumer_yoy": -0.4,
+        "ppirm_yoy": 8.4,
+        "services_ytd_yoy": 5.2,
+        "export_delivery_ytd_yoy": 6.3,
+        "sales_rate_ytd": 95.4,
+        "sales_rate_ytd_change": -0.1,
+    }
+    for i, key in enumerate(
+        ("new_starts", "construction_area", "completions", "unsold_area")
+    ):
+        values |= {key: 5000.0 + i, key + "_yoy": -10.0 - i}
+    text = "\n".join(cr.insights("nbs_month", _rows({"2026-02": values})))
+    assert "采掘 +22.8%，原材料 +11.6%，加工 +3%，生活资料 -0.4%" in text
+    assert "购进价格同比 +8.4%，减出厂价格为 **+3.1 个百分点**" in text
+    # February carries only the January-February total.
+    assert "年初累计服务业生产指数同比 +5.2%" in text and "当月服务业" not in text
+    assert "较上年同期 -0.1 个百分点" in text
+    assert "房屋新开工 5,000 万平方米（公布同比 -10%）" in text
+    assert "月末商品房待售 5,003 万平方米（公布同比 -13%）" in text
+    values |= {
+        "services_yoy": 4.3,
+        "export_delivery_yoy": 18.6,
+        "sales_rate": 96.4,
+        "sales_rate_change": -0.6,
+    }
+    text = "\n".join(cr.insights("nbs_month", _rows({"2026-11": values})))
+    assert "当月服务业生产指数同比 +4.3%" in text and "年初累计服务业" not in text
+    del values["completions_yoy"]
+    text = "\n".join(cr.insights("nbs_month", _rows({"2026-11": values})))
+    assert "新开工" not in text  # one missing item: the table still lists the rest
+
+
+def test_quarter_notes_separate_real_nominal_and_migrant_figures() -> None:
+    values = {
+        "gdp": 1050.0,
+        "income": 1000.0,
+        "income_yoy": 4.4,
+        "income_median": 830.0,
+        "income_median_yoy": 4.6,
+        "consumption": 650.0,
+        "consumption_yoy": 2.7,
+        "wage_income": 570.0,
+        "wage_income_yoy": 5.3,
+        "business_income": 160.0,
+        "business_income_yoy": 6.6,
+        "property_income": 80.0,
+        "property_income_yoy": 1.6,
+        "transfer_income": 190.0,
+        "transfer_income_yoy": 5.7,
+        "migrant_workers": 19270.0,
+        "migrant_workers_yoy": 0.4,
+        "migrant_wage": 5155.0,
+        "migrant_wage_yoy": 2.9,
+    }
+    rows = _rows(
+        {"2025-Q3": {"gdp": 1000.0, "income_median": 700.0}, "2026-Q3": values}
+    )
+    text = "\n".join(cr.insights("nbs_quarter", rows))
+    assert "收入累计实际同比 +4.4%" in text and "中位数名义同比 +4.6%" in text
+    assert "工资性收入 +5.3%（占 57.0%）" in text and "财产净收入 +1.6%" in text
+    assert "19,270 万人，同比 +0.4%，当季月均收入 5,155 元，同比 +2.9%" in text
+    # The cross-check takes the published median growth, not 830 over 700.
+    text = "\n".join(cr.synthesis({"nbs_quarter": rows}))
+    assert "人均收入中位数分别变化 +5.0%、+4.6%" in text
+    for key in ("migrant_workers", "migrant_wage"):
+        del values[key]
+    assert "外出务工" not in "\n".join(cr.insights("nbs_quarter", rows))
 
 
 def test_permille_and_missing_prior() -> None:
@@ -312,7 +453,9 @@ def test_fx_section_rates() -> None:
     assert body.startswith("观察期 **2026-12-23**")
     assert "|美元|7|" in body and "|港元|0.9|" in body
     assert "**7.7778 港元/美元**" in body
-    assert "macro_watch" in body  # the year's actual return is computed once, over there
+    assert (
+        "macro_watch" in body
+    )  # the year's actual return is computed once, over there
     assert "|指标|本期|" not in body  # FX section has no generic table
     # Under three years of history: no percentile is shown.
     assert body.count("|—|—|—|") == 2
@@ -442,8 +585,32 @@ def test_release_summary() -> None:
     assert cr.release_summary(data, keys, {"pbc_money": 11}, {}) == cr.NO_NEWS
     assert (
         cr.release_summary(data, keys, {"pbc_money": 9}, {"pbc_money": "2026-09"})
-        == "货币与信用更新 2 期（其中历史补录或修订 1 期），最新到 2026-10。"
+        == "货币与信用新增 1 期，最新到 2026-10。历史补录或修订：货币与信用 1 期。"
     )
+    # A period that only gained fields is listed apart from restated ones.
+    assert (
+        cr.release_summary(
+            data, keys, {"pbc_money": 9}, {"pbc_money": "2026-10"}, {"pbc_money": 1}
+        )
+        == "历史补录或修订：货币与信用 1 期。旧期补读新字段，旧值未变：货币与信用 1 期。"
+    )
+
+
+def test_release_summary_counts_many_groups_and_names_only_changed_ones() -> None:
+    feeds = ("safe_fx", "pbc_money", "mof_debt", "mof_fiscal")
+    data = {k: _rows({"2026-10": {"x": 1}, "2026-11": {"x": 2}}, 10) for k in feeds}
+    keys = cr.release_keys({key: {} for key in feeds}, data)
+    before = dict.fromkeys(feeds, 10)
+    prior = dict.fromkeys(feeds, "2026-10")
+    text = cr.release_summary(data, keys, before, prior)
+    assert text == "4 组公报有新一期，期次见各节。"
+    text = cr.release_summary(data, keys, before | {"mof_debt": 9}, prior)
+    assert text == "4 组公报有新一期，期次见各节。历史补录或修订：地方政府债务 1 期。"
+    # Some titles hold a "、" of their own.
+    text = cr.release_summary(data, keys, before | {"mof_debt": 9, "mof_fiscal": 9}, prior)
+    assert text.endswith("历史补录或修订：地方政府债务 1 期，财政与税收 1 期。")
+    text = cr.release_summary(data, keys, before | {"mof_debt": 11}, prior)
+    assert text.count("新增 1 期，最新到 2026-11") == 3
 
 
 def test_section_version_tracks_population_vintage() -> None:
@@ -460,3 +627,203 @@ def test_section_version_tracks_population_vintage() -> None:
     assert cr.section_version("pbc_money", changed, vintage) != cr.section_version(
         "pbc_money", money, vintage
     )
+
+
+@pytest.mark.parametrize(
+    ("feed", "key", "delta"),
+    [
+        ("pbc_money", "m2_yoy", "+1.00 个百分点"),
+        ("mof_fiscal", "tax_revenue", "+10.00%"),
+        ("mof_debt", "local_debt", "+10.00%"),
+        ("safe_flows", "settled", "+10.00%"),
+    ],
+)
+def test_financial_sections_keep_annual_changes(feed, key, delta) -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    rows = _rows({"2025-11": {key: 10}, "2026-11": {key: 11}})
+    text = cr.section(feed, registered[feed], rows, "2026-12-20")
+    assert "|指标|本期|上年同期|变动|" in text
+    assert f"|11|10|{delta}|" in text
+
+
+def test_credit_share_requires_the_announced_signed_difference() -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    rows = _rows(
+        {
+            "2025-11": {
+                "gov_bond_net_ytd": 6.7,
+                "gov_bond_net_yoy_diff": 3000,
+                "hh_deposits_ytd": 1.5,
+            },
+            "2026-11": {
+                "gov_bond_net_ytd": 6,
+                "tsf_flow_ytd": 15,
+                "gov_bond_net_yoy_diff": -6930,
+                "hh_deposits_ytd": 1,
+                "corp_loans_ytd": 5,
+            },
+        }
+    )
+    text = cr.section("pbc_money", registered["pbc_money"], rows, "2026-12-20")
+    assert "占 40.0%" in text and "同比 -6,930 亿元" in text
+    assert (
+        "企（事）业单位含机关团体" in text
+        and "住户人民币存款累计增减（万亿元）|1|1.5|-0.50 万亿元（自算）|" in text
+    )
+    # The announced change stands beside its level, without a row of its own.
+    assert "|6|6.7|-6,930 亿元（公布）|" in text
+    assert "|-6,930|" not in text
+    assert "-7,000" not in text
+    del rows["2026-11"]["values"]["gov_bond_net_yoy_diff"]
+    assert "占 40.0%" not in "\n".join(cr.insights("pbc_money", rows))
+
+
+def test_credit_flows_never_pass_off_a_rounded_difference_as_announced() -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    def table(latest: dict, before: dict) -> str:
+        rows = _rows({"2025-11": before, "2026-11": latest} if before else {"2026-11": latest})
+        return cr.section("pbc_money", registered["pbc_money"], rows, "2026-12-20")
+
+    # The PBC said 3.95 less, where the two printed totals differ by 3.94.
+    level, before = {"real_rmb_loans_ytd": 10.99}, {"real_rmb_loans_ytd": 14.93}
+    announced = level | {"real_rmb_loans_yoy_diff": -39500}
+    row = "|对实体经济发放的人民币贷款累计增减（万亿元）|10.99|"
+    assert row + "14.93|-3.95 万亿元（公布）|" in table(announced, before)
+    assert row + "—|-3.95 万亿元（公布）|" in table(announced, {})
+    assert row + "14.93|-3.94 万亿元（自算）|" in table(level, before)
+    assert row + "—|—|" in table(level, {})
+    # Below one trillion the totals are printed in whole 亿元.
+    text = table({"bills_ytd": 0.1234}, {"bills_ytd": -0.05})
+    assert "|0.1234|-0.05|+1,734 亿元（自算）|" in text
+    assert "|3.07|2.24|+8,286 亿元（公布）|" in table(
+        {"corp_bond_net_ytd": 3.07, "corp_bond_net_yoy_diff": 8286}, {"corp_bond_net_ytd": 2.24}
+    )
+
+
+def test_quarterly_income_parts_say_their_growth_is_nominal() -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    rows = _rows({"2026-Q3": {"income": 100, "income_yoy": 4.4, "wage_income": 60, "wage_income_yoy": 5.3}})
+    text = cr.section("nbs_quarter", registered["nbs_quarter"], rows, "2026-12-20")
+    assert "|100|—|+4.4%（公布，实际）|" in text and "|60|—|+5.3%（公布，名义）|" in text
+
+
+def test_spending_by_function_shows_the_announced_growth_once() -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    values = {"education": 38430, "education_yoy": 1.5, "fiscal_revenue": 1}
+    text = cr.section("mof_fiscal", registered["mof_fiscal"], _rows({"2026-11": values}), "2026-12-26")
+    assert "|教育支出（累计）（亿元）|38,430|—|+1.5%（公布）|" in text
+    assert "教育支出累计同比" not in text
+
+
+def test_monthly_balance_tables_compare_exact_previous_month_across_years() -> None:
+    from finqc.ingest.china import FEEDS as registered
+
+    rows = _rows(
+        {
+            "2025-12": {"gold_ounces": 100, "gold_usd": 190.5},
+            "2026-01": {"gold_ounces": 105, "gold_usd": 181},
+        }
+    )
+    text = cr.section("safe_gold", registered["safe_gold"], rows, "2026-02-10")
+    assert "国家外汇管理局《官方储备资产》" in text
+    assert "|105|100|+5.00|" in text and "|181|190.5|-9.50|" in text
+    rows = _rows(
+        {
+            "2025-01": {"hh_ml_consumer": 75},
+            "2025-11": {"hh_ml_consumer": 50},
+            "2026-01": {"hh_ml_consumer": 90},
+        }
+    )
+    text = cr.section("pbc_household", registered["pbc_household"], rows, "2026-02-10")
+    assert "住房贷款以外" in text and "|较上月增减|上年同期|" in text
+    assert "|90|—|—|75|" in text
+
+
+def test_client_flows_and_bank_conversions_stay_separate() -> None:
+    rows = _rows(
+        {"2026-10": {"settled": 30, "sold": 20, "receipts": 40, "payments": 60}}
+    )
+    text = "\n".join(cr.insights("safe_flows", rows))
+    assert "银行结售汇差额 **+10 亿元**" in text
+    assert "银行代客涉外收付款差额 **-20 亿元**" in text
+    assert "兑换时点" in text and "收付时点" in text and "未结汇" not in text
+
+
+def test_budget_differences_check_both_bases_and_do_not_average_rates() -> None:
+    rows = _rows(
+        {
+            "2025-09": {"fiscal_spending": 100, "fund_spending": 100},
+            "2025-10": {"fiscal_spending": 200, "fund_spending": 150},
+            "2025-11": {"fiscal_spending": 300, "fund_spending": 250},
+            "2026-09": {
+                "fiscal_spending": 100,
+                "fiscal_spending_yoy": 0,
+                "fund_spending": 100,
+                "fund_spending_yoy": 0,
+            },
+            "2026-10": {
+                "fiscal_spending": 220,
+                "fiscal_spending_yoy": 10,
+                "fund_spending": 180,
+                "fund_spending_yoy": 20,
+            },
+            "2026-11": {
+                "fiscal_spending": 330,
+                "fiscal_spending_yoy": 10,
+                "fund_spending": 255,
+                "fund_spending_yoy": 2,
+            },
+        }
+    )
+    text = "\n".join(cr.insights("mof_fiscal", rows))
+    assert "|2026-10|120（+20.0%）|80（+60.0%）|—|" in text
+    assert "|2026-11|110（+10.0%）|75（-25.0%）|—|" in text
+    assert "|2026-10 至 11 月合计|230（+15.0%）|155（+3.3%）|—|" in text
+    rows["2026-10"]["values"]["fund_spending_yoy"] = 19.8
+    del rows["2026-09"]["values"]["fiscal_spending_yoy"]
+    text = "\n".join(cr.insights("mof_fiscal", rows))
+    assert "|2026-11|110（+10.0%）|75（—）|" in text
+    assert "|2026-10 至 11 月合计|230（—）|155（+3.3%）|" in text
+    del rows["2026-10"]
+    assert "|2026-11|—|—|—|" in "\n".join(cr.insights("mof_fiscal", rows))
+
+
+def test_budget_does_not_invent_january_or_february_spending() -> None:
+    rows = _rows(
+        {
+            "2025-02": {"fiscal_spending": 100, "fund_spending": 100},
+            "2026-02": {
+                "fiscal_spending": 105,
+                "fund_spending": 90,
+                "fiscal_spending_yoy": 4.7,
+                "fund_spending_yoy": -10,
+            },
+        }
+    )
+    text = "\n".join(cr.insights("mof_fiscal", rows))
+    assert "|2026-01 至 02 月合计|105（+4.7%）|90（-10.0%）|" in text
+    assert "|2026-01|" not in text and "|2026-02|" not in text
+    rows.update(_rows({"2026-03": {"fiscal_spending": 110, "fund_spending": 100}}))
+    text = "\n".join(cr.insights("mof_fiscal", rows))
+    assert "|2026-03|5（—）|10（—）|" in text and "|2026-02" not in text
+
+
+def test_local_issuance_uses_the_months_own_rate_and_amount() -> None:
+    rows = _rows(
+        {
+            "2026-08": {
+                "issue_rate": 2.3,
+                "stock_rate": 3.1,
+                "local_refinancing": 30,
+                "local_issuance": 120,
+            }
+        }
+    )
+    text = "\n".join(cr.insights("mof_debt", rows))
+    assert "再融资债券 30 亿元，占 25.0%" in text
+    assert "当月平均发行利率 2.30%，月末存量平均利率 3.10%" in text

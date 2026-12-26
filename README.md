@@ -38,7 +38,7 @@ cd .. && git add TradeMaster && git commit -m "Bump TradeMaster"
 | 单独检查宏观位置 | [macro-position](skills/macro-position/SKILL.md) |
 | 中国经济公报、人口与债务专题、换汇情景、点预测复核 | [china-macro](skills/china-macro/SKILL.md) · [数据与计算口径](skills/china-macro/references/methodology.md) |
 
-中国宏观研究可独立运行，无需行情密钥。下列命令只读本地数据。需要更新并生成报告时用 `run`，已有数据离线出报告用 `analysis`。两种当期报告都会记录变化的机械预测，只保存报告时加 `--no-forecast`。日常增量和长期研究刷新检查全部十组公报。旧库只向空目录导入，详见[运行与恢复](docs/china-macro.md)。
+中国宏观研究可独立运行，无需行情密钥。下列命令只读本地数据。需要更新并生成报告时用 `run`，已有数据离线出报告用 `analysis`。两种当期报告都会记录变化的机械预测，只保存报告时加 `--no-forecast`。日常增量和长期研究刷新检查全部公报。旧库只向空目录导入，详见[运行与恢复](docs/china-macro.md)。
 
 ```bash
 .venv/bin/python -m finqc.research.china_macro status

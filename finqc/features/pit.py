@@ -35,7 +35,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -48,6 +48,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 Market = Literal["us", "cn"]
+CalendarMarket = Market | Literal["hk"]
 
 DATA = Path("data")
 LAGS: dict[str, int] = {"fred": 1, "csindex": 1, "eastmoney": 1}
@@ -59,7 +60,6 @@ MEMORY_LIMIT = (
 
 _US_CLEAN = ("market", "us", "clean", "daily.parquet")
 _FUNDAMENTAL_MARKETS = ("us", "hk")
-_US_CALENDAR = ("market", "us", "tushare", "us_tradecal")
 _CN_ROOT = ("market", "cn", "full-a")
 # Same merge rule as `finqc.ingest.tables.tushare_scan`: TradeMaster's `raw/` objects plus the
 # `updates/` files of `finqc.ingest.cn`, the latest fetch (`@<stamp>` in the name) winning.
@@ -87,7 +87,7 @@ def _readable(path: Path) -> Iterator[None]:
     """A damaged file counts as a missing one, so it costs its own readings and not the report."""
     try:
         yield
-    except (OSError, ValueError, KeyError, pa.ArrowException) as error:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, pa.ArrowException) as error:
         raise FileNotFoundError(f"unreadable {'/'.join(path.parts[-3:])}") from error
 
 
@@ -134,10 +134,11 @@ def _dates(values: pd.Series | list[str]) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(pd.to_datetime(pd.Series(values), format="%Y%m%d"))
 
 
-def sessions(market: Market, *, root: Path = DATA) -> pd.DatetimeIndex:
-    """Open sessions of the market's exchange calendar (Tushare SSE / US calendar)."""
-    if market == "us":
-        glob = _parquet_glob(root.joinpath(*_US_CALENDAR))
+def sessions(market: CalendarMarket, *, root: Path = DATA) -> pd.DatetimeIndex:
+    """Open sessions of the market's Tushare exchange calendar."""
+    if market in ("us", "hk"):
+        folder = root / "market" / market / "tushare" / f"{market}_tradecal"
+        glob = _parquet_glob(folder)
         source, where = f"read_parquet('{glob}', union_by_name=true)", "is_open = 1"
     elif market == "cn":
         source = _cn_table(root, "trade_cal")
@@ -520,6 +521,7 @@ _CN_PARTITIONS.update(
 )
 _CN_EXCLUSIONS = (*_CN_ROOT, "clean", "exclusions.parquet")
 _HK_CLEAN = ("market", "hk", "clean", "daily.parquet")
+_HK_STOCK_TYPES = ("Common Stock", "REIT", "Equity")
 _CN_DROP_RULES = (
     "not_in_stock_basic",
     "bj_pre_bse",
@@ -609,6 +611,65 @@ def cn_market_daily(*, root: Path = DATA) -> pd.DataFrame:
     return out.sort_index()[["breadth200", "turnover", "circ_mv", "n_traded"]]
 
 
+def hk_fund_errors(when: datetime, *, root: Path = DATA) -> dict[str, str]:
+    """Latest completed HK update as of the report, including an empty switch-off."""
+    cutoff = _utc(when)
+    path = root / "market/hk/updates.jsonl"
+    if not path.exists():
+        return {}
+    for line in reversed(path.read_text().splitlines()):
+        try:
+            run = json.loads(line)
+            if _utc(datetime.fromisoformat(run["finished_at"])) <= cutoff:
+                return {
+                    symbol: item["status"]
+                    for symbol, item in run.get("hk_funds", {}).items()
+                    if item["status"] != "ok"
+                }
+        except (KeyError, TypeError, ValueError):  # incomplete append
+            continue
+    return {}
+
+
+def _hk_stock_source(con: duckdb.DuckDBPyConnection, daily: Path, manifest: bytes) -> str:
+    """Validate the clean pair before selecting the historical stock universe."""
+    names = daily.with_name("instruments.parquet")
+    with _readable(daily.with_name("clean.json")):
+        record = json.loads(manifest)
+    if not isinstance(record, dict) or not isinstance(record.get("outputs"), dict):
+        raise FileNotFoundError("missing HK clean file hashes")
+    outputs = record["outputs"]
+    for path in (daily, names):
+        with path.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != outputs.get(path.name):
+                raise FileNotFoundError(f"mismatched HK clean file: {path.name}")
+
+    con.read_parquet(str(daily)).create_view("hk_daily")
+    try:
+        con.execute(
+            """CREATE TEMP TABLE hk_types AS
+               SELECT instrument_id, nullif(trim(security_type), '') = ANY(?) AS is_stock
+               FROM read_parquet(?)""",
+            [list(_HK_STOCK_TYPES), str(names)],
+        )
+    except duckdb.BinderException as error:
+        raise FileNotFoundError("invalid HK instrument metadata") from error
+    if con.execute(
+        """WITH ids AS (SELECT DISTINCT instrument_id FROM hk_daily)
+           SELECT 1 FROM ids FULL JOIN hk_types t USING (instrument_id)
+           GROUP BY ids.instrument_id
+           HAVING nullif(trim(ids.instrument_id), '') IS NULL OR count(*) <> 1
+               OR count(t.is_stock) <> 1 LIMIT 1"""
+    ).fetchone():
+        raise FileNotFoundError("incomplete or ambiguous HK instrument metadata")
+    # Keep the original scan (and summation order) for stock-only clean versions.
+    if not con.execute("SELECT 1 FROM hk_types WHERE NOT is_stock LIMIT 1").fetchone():
+        return "hk_daily"
+    # Exclude funds even from the session grid and previous month-end ranking.
+    return """(SELECT * FROM hk_daily SEMI JOIN
+               (SELECT instrument_id FROM hk_types WHERE is_stock) USING (instrument_id))"""
+
+
 def hk_market_daily(*, root: Path = DATA, top: int = 200) -> pd.DataFrame:
     """Daily Hong Kong aggregates indexed by session (cleaned IndexOne data).
 
@@ -616,13 +677,13 @@ def hk_market_daily(*, root: Path = DATA, top: int = 200) -> pd.DataFrame:
     month end whose adjusted close is above its own 200-day simple average), `market_cap` (total
     market value of tradable securities, HKD) and `turnover` (traded value, volume times close,
     over market value of the same securities; a fraction per day). Rows flagged imprecise are
-    left out of the breadth.
+    left out of the breadth. All three aggregates retain only Common Stock, REIT and Equity.
     """
     path = root.joinpath(*_HK_CLEAN)
-    if not path.exists():
-        raise FileNotFoundError(path)
-    src = f"read_parquet('{path}')"
+    marker = path.with_name("clean.json")
+    manifest = marker.read_bytes()
     with _duckdb_spill(root) as con:
+        src = _hk_stock_source(con, path, manifest)
         con.execute(
             f"""CREATE TEMP TABLE b AS
             SELECT instrument_id AS iid, session, adj_close, market_cap FROM {src}
@@ -665,6 +726,8 @@ def hk_market_daily(*, root: Path = DATA, top: int = 200) -> pd.DataFrame:
                        AS turnover
             FROM {src} WHERE tradable AND market_cap > 0 GROUP BY session"""
         ).df()
+    if marker.read_bytes() != manifest:
+        raise FileNotFoundError("HK clean changed during read")
     out = totals.merge(breadth, on="session", how="left")
     out.index = pd.DatetimeIndex(pd.to_datetime(out.pop("session")), name="session")
     return out.sort_index()[["breadth200", "market_cap", "turnover"]]
@@ -700,6 +763,33 @@ def released_frame(
     return result
 
 
+def released_history(
+    source: str,
+    series: str,
+    release: Release,
+    when: datetime,
+    *,
+    root: Path = DATA,
+) -> pd.DataFrame:
+    """All stored observations of a bulletin whose vintages may hold one report each.
+
+    `released_frame` reads one vintage, which for such a source is a single week. Here each date
+    takes its row from the last vintage fetched by `when` that has it. An unreadable vintage
+    costs only its own dates."""
+    cutoff = _utc(when)
+    frames = []
+    for fetched, path in _vintages(root / "macro" / source / series):
+        if fetched <= cutoff:
+            with suppress(FileNotFoundError):
+                frames.append(_dated(path))
+    if not frames:
+        raise FileNotFoundError(f"no readable vintage of {source}/{series}")
+    frame = pd.concat(frames)
+    frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+    today = pd.Timestamp(cutoff.astimezone(SHANGHAI).date())
+    return frame[published(pd.DatetimeIndex(frame.index), release) <= today]
+
+
 def released(
     source: str,
     series: str,
@@ -714,13 +804,39 @@ def released(
     return frame[column].astype(float).dropna().rename(f"{series}.{column}")
 
 
+def _china_rows(path: Path, feed: str) -> list[dict[str, Any]]:
+    with _readable(path):
+        rows = []
+        for record in pq.read_table(path).to_pylist():
+            day = record.pop("date")
+            row = {k: record.pop(k) for k in ("id", "period", "published", "seen", "url")}
+            if unread := record.pop("unread", None):
+                row["unread"] = unread.split(",")
+            for column in ("mismatch", "printed"):
+                if pairs := record.pop(column, None):
+                    figures = (pair.split("=") for pair in pairs.split(","))
+                    row[column] = {k: float(v) for k, v in figures}
+            # Neither date may be anything else, or the row could not be placed in time.
+            date.fromisoformat(row["published"])
+            _utc(datetime.fromisoformat(row["seen"]))
+            named = all(isinstance(row[k], str) and row[k] for k in ("period", "url"))
+            if not (named and isinstance(day, date) and type(row["id"]) is int):
+                raise ValueError("a row without its date, id, period or address")
+            values = {k: x for k, x in record.items() if x is not None}
+            rows.append(row | {"feed": feed, "values": values})
+        return rows
+
+
 def china_versions(
     feed: str, when: datetime, *, root: Path = DATA, latest_only: bool = False
 ) -> Iterator[dict[str, Any]]:
     """Official bulletin versions available by an exact instant, in acquisition order.
 
     Each Parquet vintage has the full history, including its publication and observation
-    metadata. A row copied unchanged into a later vintage is not another release.
+    metadata. A row copied unchanged into a later vintage is not another release. `unread` and
+    `mismatch` are there when the release prints figures that were not taken: the fields, and for
+    the latter the figure refused. `printed` is the worth of the last digit of some figures.
+    A file that cannot be read, or whose rows lack a date or an id, raises FileNotFoundError.
     """
     cutoff = _utc(when)
     today = cutoff.astimezone(ZoneInfo("Asia/Shanghai")).date()
@@ -733,27 +849,17 @@ def china_versions(
     ]
     previous: dict[str, int] = {}
     for path in paths[-1:] if latest_only else paths:
-        with _readable(path):
-            records = pq.read_table(path).to_pylist()
-        for record in records:
-            label = record["period"]
-            if previous.get(label) == record["id"]:
+        for row in _china_rows(path, feed):
+            label = row["period"]
+            if previous.get(label) == row["id"]:
                 continue
             if (
-                date.fromisoformat(record["published"]) > today
-                or _utc(datetime.fromisoformat(record["seen"])) > cutoff
+                date.fromisoformat(row["published"]) > today
+                or _utc(datetime.fromisoformat(row["seen"])) > cutoff
             ):
                 continue
-            previous[label] = record["id"]
-            record.pop("date")
-            metadata = {
-                k: record.pop(k) for k in ("id", "period", "published", "seen", "url")
-            }
-            yield dict(
-                metadata,
-                feed=feed,
-                values={k: x for k, x in record.items() if x is not None},
-            )
+            previous[label] = row["id"]
+            yield row
 
 
 def china_releases(
@@ -769,13 +875,16 @@ def china_releases(
     return result
 
 
-_CHINA_METADATA = frozenset({"date", "id", "period", "published", "seen", "url"})
+_CHINA_METADATA = frozenset(
+    {"date", "id", "period", "published", "seen", "url", "unread", "mismatch", "printed"}
+)
 
 
 def china_fields(when: datetime, *, root: Path = DATA) -> dict[str, set[str]]:
     """Fields each stored bulletin feed defined in any vintage by an exact instant.
 
-    Includes fields or feeds a source no longer publishes, so history keeps its own meaning.
+    Includes fields or feeds a source no longer publishes, so history keeps its own meaning. A
+    vintage that cannot be read adds none. Whoever needs its rows learns so from `china_versions`.
     """
     cutoff = _utc(when)
     home = root / "macro" / "cn_official"
@@ -789,8 +898,9 @@ def china_fields(when: datetime, *, root: Path = DATA) -> dict[str, set[str]]:
             continue
         for stamp, path in _vintages(folder):
             if stamp <= cutoff:
-                names = set(pq.read_schema(path).names) - _CHINA_METADATA
-                result.setdefault(folder.name, set()).update(names)
+                with suppress(FileNotFoundError), _readable(path):
+                    names = set(pq.read_schema(path).names) - _CHINA_METADATA
+                    result.setdefault(folder.name, set()).update(names)
     return result
 
 
@@ -925,6 +1035,22 @@ def watch_prices(
     return frame
 
 
+def report_file(path: Path, when: datetime, *, root: Path, sha256: str) -> bytes | None:
+    """One file of a published report, read once: what is returned is what was checked.
+
+    None for an alias, a file written after the cutoff or content the manifest does not name.
+    """
+    if root.is_symlink() or any(
+        (root / part).is_symlink()
+        for part in (path.relative_to(root), *path.relative_to(root).parents)
+    ):
+        return None
+    if not path.is_file() or path.stat().st_mtime > _utc(when).timestamp():
+        return None
+    content = path.read_bytes()
+    return content if hashlib.sha256(content).hexdigest() == sha256 else None
+
+
 def report_record(
     path: Path, when: datetime, *, root: Path, files: tuple[str, ...]
 ) -> dict[str, Any] | None:
@@ -965,11 +1091,6 @@ def report_record(
         return None
     for name in files:
         item = path.with_name(name)
-        if (
-            item.is_symlink()
-            or not item.is_file()
-            or item.stat().st_mtime > cutoff.timestamp()
-            or hashlib.sha256(item.read_bytes()).hexdigest() != expected[name]
-        ):
+        if report_file(item, when, root=root, sha256=expected[name]) is None:
             return None
     return meta
