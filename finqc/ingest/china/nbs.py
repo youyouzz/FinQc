@@ -1,8 +1,7 @@
 """国家统计局经济运行发布会。取初次发布值，按统计期末筛选。
 
 人口自 2021 年、月季自 2024 年起。12 月、四季度和人口取次年 1 月的全年稿。综合稿无单独
-1 月（含价格），2 月工业、服务业和社零仅录 1—2 月累计，不把累计当作当月。核心 CPI 只在正文里，
-只取写明本期月份的那一句，其余月份留缺并写原因。
+1 月（含价格），2 月工业、服务业和社零仅录 1—2 月累计，不把累计当作当月。
 
 Migrated from PersonalAgent `sources/macro/nbs.py`.
 """
@@ -93,16 +92,10 @@ FEEDS: dict[str, dict[str, Any]] = {
                 "sales_rate_change",
                 "export_delivery",
                 "export_delivery_yoy",
-                "core_cpi_yoy",
-            ),
-            # Quarter-end releases may give only the cumulative core rate; December does.
-            "03": ("core_cpi_yoy",),
-            "06": ("core_cpi_yoy",),
-            "12": ("core_cpi_yoy",),
+            )
         },
         "fields": {
             "cpi_yoy": ("居民消费价格当月同比", "%", "prices"),
-            "core_cpi_yoy": ("核心居民消费价格当月同比", "%", "prices"),
             "ppi_yoy": ("工业生产者出厂价格当月同比", "%", "prices"),
             "ppi_mining_yoy": ("采掘工业出厂价格当月同比", "%", "prices"),
             "ppi_raw_yoy": ("原材料工业出厂价格当月同比", "%", "prices"),
@@ -323,40 +316,6 @@ def _printed(freq: str, data: dict[str, list[str]], last: date) -> dict[str, flo
     return values
 
 
-def _core_cpi(page: str, month: int) -> dict[str, float]:
-    """Core CPI for the month alone, printed only in the text.
-
-    A figure counts only if its own sentence opens with this very month: 9月份核心CPI同比上涨1.0%.
-    Nothing is carried over from the sentences before. An ordinary month names the month once, at
-    the head of the paragraph, and so has a gap: whose month the later sentences speak of has to
-    be guessed from every span in between."""
-    own = re.compile(
-        rf"(?:其中，?)?{month}月份，?(?:扣除食品和能源价格后?的)?"
-        r"核心CPI同比(?:(上涨|下降)(\d+(?:\.\d+)?)%|持平)(?=，|$)"
-    )
-    # A sentence about another year hands that year on to the ones after it.
-    another_year = re.compile(r"(?:^|。)[^。，]*(?<![与比较])(?:上年|去年|\d{4}年)")
-    found = set()
-    for block in re.split(r"(?i)</?(?:p|div|h\d|li|td|tr)\b[^>]*>", page):
-        text = _text(block)
-        for sentence in re.finditer("[^。；]+", text):
-            match = own.match(sentence[0])
-            if match and not another_year.search(text[: sentence.start()]):
-                found.add(float(match[2] or 0) * (-1 if match[1] == "下降" else 1))
-    return {"core_cpi_yoy": found.pop()} if len(found) == 1 else {}
-
-
-def _parse(freq: str, page: str, last: date) -> dict[str, Any]:
-    """Figures of a release, and `unread` for a core CPI it prints that was not taken."""
-    values = _values(freq, page, last)
-    if freq != "M":
-        return {"values": values}
-    core = _core_cpi(page, last.month)
-    printed = re.search(r"核心CPI[^。；]*\d%", _text(page))
-    gap = {"unread": ["core_cpi_yoy"]} if printed and not core else {}
-    return {"values": values | core} | gap
-
-
 def _values(freq: str, page: str, last: date) -> dict[str, float]:
     if freq == "Y":
         if not re.search(rf"<title>\s*{last.year}年", page, re.IGNORECASE):
@@ -412,7 +371,7 @@ def _values(freq: str, page: str, last: date) -> dict[str, float]:
 def fetch(
     feed_id: str, start: date, end: date, get: Callable[..., Any]
 ) -> Iterator[dict[str, Any]]:
-    return releases(FEEDS[feed_id]["freq"], start, end, get, _parse)
+    return releases(FEEDS[feed_id]["freq"], start, end, get, _values)
 
 
 def releases(
@@ -469,7 +428,8 @@ def releases(
                 "period": period,
                 "published": stamp[0],
                 "url": url,
-            } | parse(freq, text, last)
+                "values": parse(freq, text, last),
+            }
             if last == start:
                 return
         if not found:

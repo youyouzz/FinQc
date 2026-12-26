@@ -167,7 +167,7 @@ def test_shared_listing_and_periods():
         1,
     )
     get = Mock(side_effect=pages.__getitem__)
-    assert set(select("industry")) == set(nbs.FEEDS)
+    assert set(select("industry")) == nbs.FEEDS.keys() - {"nbs_cpi"}
     for feed, day in (
         ("nbs_output", NOV),
         ("nbs_profit", OCT),
@@ -611,3 +611,152 @@ def test_recheck_with_lost_fields_preserves_good_version_and_delays_retry(
         == -3.7
     )
     assert cli.refresh(tmp_path, feeds, check + timedelta(days=1))["requests"] == 0
+
+
+HEADLINE = [
+    ["居民消费价格", -0.2, 0.6, 0.9],
+    ["其中：城市", -0.2, 0.7, 0.9],
+    ["农村", -0.1, 0.6, 0.7],
+    ["其中：食品", -0.6, -3.7, -1.4],
+    ["非食品", -0.1, 1.6, 1.3],
+    ["其中：消费品", -0.3, 0.4, 0.9],
+    ["服务", -0.1, 1.0, 0.8],
+    ["其中：不包括食品和能源", -0.1, 0.8, 1.1],
+]
+CATEGORIES = [
+    ["按类别分", "", "", ""],
+    ["一、食品烟酒及在外餐饮", -0.4, -2.1, -0.6],
+    ["其中：猪肉", -2.5, -9.0, -12.2],
+]
+
+
+def cpi(m=11, *, rows=None, order=(0, 1, 2), year=2026):
+    """A CPI release, with its table twice as the site has it. January has two columns."""
+    names = ["环比涨跌幅（%）", "同比涨跌幅（%）", f"1—{m}月同比涨跌幅（%）"]
+    order = [i for i in order if m != 1 or i != 2]
+    body = [["", *(names[i] for i in order)]]
+    body += [[r[0], *(r[1 + i] for i in order)] for r in rows or HEADLINE + CATEGORIES]
+    text = f"{m}月份，全国居民消费价格同比上涨0.6%。1—{m}月平均，全国居民消费价格比上年同期上涨0.9%。"
+    return text + table(f"{year}年{m}月份居民消费价格主要数据", body) * 2
+
+
+CORE = {"core_cpi_mom": -0.1, "core_cpi_yoy": 0.8, "core_cpi_ytd_yoy": 1.1}
+
+
+@pytest.mark.parametrize("m", [1, 2, 11, 12])
+def test_core_cpi_of_a_month_is_the_row_of_its_own_release(m):
+    pages = {}
+    published = date(2026 + m // 12, m % 12 + 1, 9)
+    last = storage.month_end(2026, m)
+    explained = "国家统计局城市司首席统计师解读"
+    article(pages, f"{explained}2026年{m}月份CPI和PPI数据", published, "解读", 0)
+    article(pages, f"2026年{m}月份工业生产者出厂价格同比上涨5.3%", published, "出厂", 0)
+    title = f"2026年{m}月份居民消费价格同比上涨0.6%"
+    url = article(pages, title, published, cpi(m).replace("1—12月同比", "2026年"), 0)
+    (row,) = nbs.fetch("nbs_cpi", last, last, pages.__getitem__)
+    # January has no figure for the year to date, and is no poorer for it.
+    expected = {k: v for k, v in CORE.items() if m != 1 or "ytd" not in k}
+    assert row == {
+        "period": f"2026-{m:02}",
+        "published": published.isoformat(),
+        "url": url,
+        "values": expected,
+    }
+    spec = FEEDS["nbs_cpi"]
+    assert not storage.missing_fields(spec, row["period"], row["values"])
+    storage.validate("nbs_cpi", spec, row, datetime(2027, 1, 26, tzinfo=storage.LOCAL))
+
+
+@pytest.mark.parametrize("order", [(1, 0, 2), (2, 1, 0), (0, 2, 1)])
+def test_core_cpi_columns_go_by_their_header(order):
+    assert nbs._core_cpi(cpi(order=order), NOV) == CORE
+
+
+def test_a_core_row_outside_the_headline_group_is_another_figure():
+    again = ["其中：不包括食品和能源", 9.1, 9.2, 9.3]
+    assert nbs._core_cpi(cpi(rows=HEADLINE + CATEGORIES + [again]), NOV) == CORE
+    # The label stands among the headline rows or not at all.
+    with pytest.raises(ValueError, match="读到 0 行"):
+        nbs._core_cpi(cpi(rows=HEADLINE[:-1] + CATEGORIES + [again]), NOV)
+
+
+def _headline(*rows):
+    return {"rows": [*rows, *CATEGORIES]}
+
+
+@pytest.mark.parametrize(
+    ("changes", "before", "after", "reason"),
+    [
+        (_headline(*HEADLINE[:-1]), "", "", "读到 0 行"),
+        (_headline(*HEADLINE, HEADLINE[-1]), "", "", "读到 2 行"),
+        ({}, "其中：不包括食品和能源", "其中：不包括食品", "读到 0 行"),
+        ({}, "按类别分", "分类别", "分组"),
+        ({}, "<span>居民消费价格</span>", "<span>总指数</span>", "分组"),
+        ({}, "环比涨跌幅（%）", "同比涨跌幅（%）", "列未识别"),  # twice the same
+        ({}, "<span>同比涨跌幅（%）", "<span>涨跌幅（%）", "列未识别"),
+        ({}, "环比涨跌幅（%）", "环比涨跌幅（百分点）", "列未识别"),
+        ({}, "1—11月同比", "1—10月同比", "列未识别"),
+        ({}, "1—11月同比", "2026年", "列未识别"),  # only December has the whole year
+        ({}, "2026年11月份居民", "2026年10月份居民", "期别不符"),
+        ({}, "2026年11月份居民", "2025年11月份居民", "期别不符"),
+        ({"order": (0, 1)}, "", "", "列未识别"),  # no year to date, but it is not January
+        ({}, "<span>0.8</span>", "<span>…</span>", "非数值"),
+    ],
+)
+def test_an_unknown_cpi_table_leaves_its_whole_period_out(
+    tmp_path, monkeypatch, changes, before, after, reason
+):
+    """The reason is told, and the months before it still come in."""
+    from finqc.ingest.china import web
+    from finqc.research import china_macro as cli
+
+    pages = {}
+    broken = cpi(**changes).replace(before, after) if before else cpi(**changes)
+    titles = {11: broken, 10: cpi(10)}
+    for m, body in titles.items():
+        title = f"2026年{m}月份居民消费价格同比上涨0.6%"
+        article(pages, title, date(2026, m + 1, 9), body)
+
+    def saved(client, url, *args):
+        client.requests += 1
+        return pages[url]
+
+    monkeypatch.setattr(web.Client, "_download", saved)
+    feeds = {"nbs_cpi": dict(FEEDS["nbs_cpi"], history=2)}
+    now = datetime(2026, 12, 26, tzinfo=storage.LOCAL)
+    result = cli.refresh(tmp_path, feeds, now)
+    known = pit.china_releases(feeds, now, root=tmp_path)["nbs_cpi"]
+    assert {p: r["values"] for p, r in known.items()} == {"2026-10": CORE}
+    assert "2026-11" in result["errors"]["nbs_cpi"] and reason in result["errors"]["nbs_cpi"]
+    assert result["requests"] == 3 and cli._failed(result) == ["nbs_cpi"]
+    # Not asked for again on the days after.
+    assert cli.refresh(tmp_path, feeds, now + timedelta(days=1))["requests"] == 0
+
+
+def test_core_cpi_shares_the_directory_and_the_stop(tmp_path, monkeypatch):
+    from finqc.ingest.china import web
+    from finqc.research import china_macro as cli
+
+    pages = {}
+    article(pages, "2026年1—11月份规模以上工业增加值增长3.7%", date(2026, 12, 15), output())
+    title = "2026年11月份居民消费价格同比上涨0.6%"
+    url = article(pages, title, date(2026, 12, 9), cpi())
+    calls = []
+
+    def saved(client, url, *args):
+        calls.append(url)
+        client.requests += 1
+        return pages[url]
+
+    monkeypatch.setattr(web.Client, "_download", saved)
+    now = datetime(2026, 12, 26, tzinfo=storage.LOCAL)
+    feeds = {k: dict(FEEDS[k], history=1) for k in ("nbs_output", "nbs_cpi")}
+    assert not cli.refresh(tmp_path / "open", feeds, now)["errors"]
+    assert len(calls) == 3  # one list page for both
+
+    # A check in the place of the article ends the requests for the groups after it as well.
+    calls.clear()
+    pages[url] = "请完成验证"
+    feeds = dict(reversed(feeds.items()))
+    result = cli.refresh(tmp_path / "check", feeds, now)
+    assert calls == [nbs.URL, url] and result["errors"].keys() == feeds.keys()

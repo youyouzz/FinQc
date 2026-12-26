@@ -123,6 +123,8 @@ def test_update_then_offline_report_records_once_without_network(
 ):
     reader = Mock(return_value=[bulletin()])
     monkeypatch.setitem(FEEDS, FEED, dict(FEEDS[FEED], history=1, fetch=reader))
+    nothing = dict(FEEDS["nbs_cpi"], fetch=Mock(return_value=[]))
+    monkeypatch.setitem(FEEDS, "nbs_cpi", nothing)
     update = run(tmp_path, "update", "--module", "prices")
     assert update["new"] == 1 and not (tmp_path / "ledger").exists()
 

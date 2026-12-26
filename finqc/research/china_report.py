@@ -45,6 +45,7 @@ TITLES = {
     "nbs_year": "人口",
     "nbs_quarter": "经济与居民收入",
     "nbs_month": "物价、需求、就业与住房",
+    "nbs_cpi": "核心 CPI",
     "nbs_property": "房企到位资金与二手房网签",
     "nbs_home_prices": "70 城住宅价格",
     "pbc_money": "货币与信用",

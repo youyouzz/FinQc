@@ -22,8 +22,6 @@ from unicodedata import normalize
 UNREAD = "原文有同比，未能识别"
 UNREAD_ITEM = "原文有此项，句式不同，未能识别"
 MISMATCH = "公布值与库内上年值不符，未采用，请核对原文"
-#: Fields that are left out for a reason of their own.
-_WHY = {"core_cpi_yoy": "原文没有一句写明本期月份的核心 CPI 同比，未采用"}
 
 #: Percentage points by which an announced growth may miss the one worked out from the two
 #: stored amounts. To be changed here, and nowhere else, if it turns out to refuse right figures.
@@ -165,10 +163,7 @@ def gap(row: Mapping, *fields: str | None) -> str | None:
     if not set(row.get("mismatch", ())).isdisjoint(fields):
         return MISMATCH
     unread = set(row.get("unread", ())).intersection(fields)
-    if not unread:
-        return None
-    own = next((_WHY[f] for f in fields if f in unread and f in _WHY), None)
-    return own or (UNREAD if any("_yoy" in f for f in unread) else UNREAD_ITEM)
+    return (UNREAD if any("_yoy" in f for f in unread) else UNREAD_ITEM) if unread else None
 
 
 def _apparent(value: float, unit: str, change: bool) -> float:

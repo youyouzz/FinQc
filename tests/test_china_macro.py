@@ -152,19 +152,19 @@ def test_new_field_at_a_known_period_is_filled_not_revised(tmp_path):
         # First read, then corrected.
         (
             [
-                {"cpi_yoy": 0.6, "core_cpi_yoy": 0.8},
-                {"cpi_yoy": 0.6, "core_cpi_yoy": 0.9},
+                {"cpi_yoy": 0.6, "ppi_mining_yoy": 0.8},
+                {"cpi_yoy": 0.6, "ppi_mining_yoy": 0.9},
             ],
             1,
             0,
         ),
         # One edition that both gains a field and changes an old figure.
-        ([{"cpi_yoy": 0.5, "core_cpi_yoy": 0.8}], 1, 0),
+        ([{"cpi_yoy": 0.5, "ppi_mining_yoy": 0.8}], 1, 0),
         # Two rounds of new fields.
         (
             [
-                {"cpi_yoy": 0.6, "core_cpi_yoy": 0.8},
-                {"cpi_yoy": 0.6, "core_cpi_yoy": 0.8, "ppirm_yoy": 8.4},
+                {"cpi_yoy": 0.6, "ppi_mining_yoy": 0.8},
+                {"cpi_yoy": 0.6, "ppi_mining_yoy": 0.8, "ppirm_yoy": 8.4},
             ],
             0,
             1,
@@ -526,6 +526,8 @@ def test_live_run_preserves_unchanged_releases_and_deduplicates(tmp_path, monkey
     monkeypatch.setitem(
         FEEDS, "nbs_month", dict(FEEDS["nbs_month"], history=1, fetch=reader)
     )
+    nothing = dict(FEEDS["nbs_cpi"], fetch=Mock(return_value=[]))
+    monkeypatch.setitem(FEEDS, "nbs_cpi", nothing)
     first = run(tmp_path, "run", "--module", "prices")
     assert first["forecasts_added"] == 1 and first["new"] == 1
     again = run(tmp_path, "run", "--module", "prices")
@@ -654,7 +656,7 @@ def test_long_term_refresh_fills_all_china_feeds_but_shows_monthly_panel(
     assert set(FEEDS) - set(panel.MONTHLY) == {
         "safe_fx", "safe_gold", "pbc_household", "nbs_year",
         "nbs_property", "nbs_home_prices",
-        "nbs_output", "nbs_profit", "nbs_capacity", "nbs_pmi",
+        "nbs_output", "nbs_profit", "nbs_capacity", "nbs_pmi", "nbs_cpi",
     }
 
     # The month's first packet is offline: no request, but the panel is shown.

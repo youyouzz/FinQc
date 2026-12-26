@@ -1,4 +1,7 @@
-"""Industrial output, profits, capacity and manufacturing surveys from NBS releases."""
+"""Industrial output, profits, capacity, manufacturing surveys and the core CPI from NBS releases.
+
+Each has a release of its own in the list of new ones. The main monthly release has no core CPI
+in its table. The CPI release has it as a row, about a week earlier, and in January too."""
 
 from __future__ import annotations
 
@@ -217,6 +220,18 @@ FEEDS: dict[str, dict[str, Any]] = {
             k: ("制造业调查·" + name, "%", "industry") for k, name in SURVEY.items()
         },
     },
+    "nbs_cpi": {
+        "version": "nbs_cpi@1",
+        "freq": "M",
+        "lag": 9,
+        "history": 13,
+        "fields": {
+            "core_cpi_mom": ("核心居民消费价格环比", "%", "prices"),
+            "core_cpi_yoy": ("核心居民消费价格当月同比", "%", "prices"),
+            "core_cpi_ytd_yoy": ("核心居民消费价格年初至当月平均同比", "%", "prices"),
+        },
+        "optional": {"01": ("core_cpi_ytd_yoy",)},
+    },
 }
 
 _PUNCT = str.maketrans("（）：％–−", "():%--")
@@ -228,7 +243,7 @@ def _text(fragment: str) -> str:
 
 def _number(value: str) -> float:
     if not re.fullmatch(r"-?\d+(?:\.\d+)?", value):
-        raise ValueError(f"统计局工业数据非数值：{value[:20]}")
+        raise ValueError(f"统计局附表数据非数值：{value[:20]}")
     return float(value)
 
 
@@ -266,9 +281,9 @@ def _tables(page: str):
 def _table(tables, caption: str):
     copies = [rows for text, rows in tables if re.search(caption + "$", text)]
     if not copies or not copies[0]:
-        raise ValueError(f"统计局工业附表或期别不符：{caption}")
+        raise ValueError(f"统计局附表或期别不符：{caption}")
     if any(rows != copies[0] for rows in copies[1:]):
-        raise ValueError("统计局工业附表重复版本不一致")
+        raise ValueError("统计局附表重复版本不一致")
     return copies[0]
 
 
@@ -495,6 +510,34 @@ def _profit(page: str, last: date) -> dict[str, float]:
     return values
 
 
+def _core_cpi(page: str, last: date) -> dict[str, float]:
+    """The one row without food and energy, among the headline rows above the categories.
+
+    Other rows begin with 其中 as well, so the whole name counts, and its group. A column is
+    known by its header alone. January has none for the year to date."""
+    m = last.month
+    table = _table(_tables(page), rf"{last.year}年{m}月份?居民消费价格主要数据")
+    rows = [row for row in table if row]
+    spans = {"环比": "core_cpi_mom", "同比": "core_cpi_yoy", f"1-{m}月同比": "core_cpi_ytd_yoy"}
+    if m == 12:  # the average of the whole year
+        spans[f"{last.year}年"] = "core_cpi_ytd_yoy"
+    columns = {span + "涨跌幅(%)": key for span, key in spans.items()}
+    fields = [columns.get(name) for name in rows[0][1:]]
+    expected = {*spans.values()} - ({"core_cpi_ytd_yoy"} if m == 1 else set())
+    if None in fields or len({*fields}) != len(fields) or expected - {*fields}:
+        raise ValueError(f"统计局居民消费价格表的列未识别：{'、'.join(rows[0][1:])}")
+    names = [row[0] for row in rows]
+    if names.count("居民消费价格") != 1 or names.count("按类别分") != 1:
+        raise ValueError("统计局居民消费价格表的分组未识别")
+    group = rows[names.index("居民消费价格") : names.index("按类别分")]
+    found = [cells for name, *cells in group if name == "其中:不包括食品和能源"]
+    if len(found) != 1 or len(found[0]) != len(fields):
+        raise ValueError(f"统计局居民消费价格表里“其中：不包括食品和能源”应有一行，读到 {len(found)} 行")
+    values: dict[str, float] = {}
+    _cells(values, fields, found[0], required=True)
+    return values
+
+
 def _issue(title: str) -> tuple[str, date] | None:
     # Some titles describe a cumulative period, even when the table also has monthly data.
     match = re.match(
@@ -513,6 +556,8 @@ def _issue(title: str) -> tuple[str, date] | None:
         month = 3 * ("一二三四".index(quarter) + 1)
     elif topic.startswith("中国采购经理指数运行情况") and month:
         feed = "nbs_pmi"
+    elif topic.startswith("居民消费价格") and month:
+        feed = "nbs_cpi"
     else:
         return None
     return feed, month_end(int(year), int(month or 12))
@@ -550,7 +595,7 @@ def _releases(feed: str, start: date, get: Callable[..., Any]):
     for number in range(32):
         if number not in directory:
             url = URL + (f"index_{number}.html" if number else "")
-            # A page that could not be read stops all four scans in this run.
+            # A page that could not be read stops all these scans in this run.
             directory[number] = None
             directory[number] = _listing(
                 nbs_property.read(get, url, lambda page: any(nbs_property.entries(page)))
@@ -693,11 +738,12 @@ def fetch(
                     "nbs_output": _output,
                     "nbs_profit": _profit,
                     "nbs_capacity": _capacity,
+                    "nbs_cpi": _core_cpi,
                 }[feed_id]
                 observations = {last: parser(page, last)}
         except (KeyError, ValueError, IndexError) as exc:
             # Transport errors and verification pages still stop the source.
-            reason = f"工业稿解析失败，{exc!s}"[:160]
+            reason = f"稿件解析失败，{exc!s}"[:160]
             logging.getLogger(__name__).warning(
                 "%s %s %s %s", feed_id, period, reason, url
             )

@@ -12,7 +12,6 @@ import pytest
 
 from finqc.features import pit
 from finqc.ingest.china import FEEDS, nbs, nbs_property, storage, web
-from finqc.ingest.china.comparison import gap
 from finqc.ingest.china.storage import missing_fields
 from finqc.research import china_macro
 
@@ -153,18 +152,14 @@ def month_rows() -> list[list[str]]:
     ]
 
 
-CORE = "扣除食品和能源价格后的核心CPI同比"
-
-
 def test_separate_month_and_ytd_columns() -> None:
     rows = month_rows()
-    body = f"3月份，全国居民消费价格（CPI）同比持平。分类别看，衣着价格上涨1.6%。3月份{CORE}上涨0.7%。"
-    pages = release(date(2026, 4, 15), rows, body)
+    pages = release(date(2026, 4, 15), rows)
     (month,) = fetch("month", pages, date(2026, 3, 31))
     values = month["values"]
     assert values.keys() == nbs.FEEDS["nbs_month"]["fields"].keys()
     assert (values["ppi_mining_yoy"], values["ppi_consumer_yoy"]) == (-6, -1.3)
-    assert (values["ppirm_yoy"], values["core_cpi_yoy"]) == (-0.9, 0.7)
+    assert values["ppirm_yoy"] == -0.9
     assert (values["sales_rate"], values["sales_rate_change"]) == (96, -0.4)
     assert (values["sales_rate_ytd"], values["sales_rate_ytd_change"]) == (95.5, 0.2)
     assert (values["export_delivery_yoy"], values["export_delivery_ytd_yoy"]) == (
@@ -182,8 +177,7 @@ def test_separate_month_and_ytd_columns() -> None:
     )
     for row in rows[:4] + rows[5:6]:
         row[1] = row[2] = "…"
-    body = f"1—2月份，全国居民消费价格（CPI）同比上涨0.8%，其中2月份上涨1.3%。{CORE}上涨1.1%。"
-    feb = release(date(2026, 3, 15), rows, body)
+    feb = release(date(2026, 3, 15), rows)
     (month,) = fetch("month", feb, date(2026, 2, 28))
     values = month["values"]
     assert month["period"] == "2026-02"
@@ -273,107 +267,10 @@ def test_migrant_rows_must_name_the_quarter_of_the_release(
     assert migrant.keys() <= set(missing_fields(spec, "2026-Q3", wrong))
 
 
-@pytest.mark.parametrize(
-    ("body", "expected"),
-    [
-        # The sentence with the figure names the month itself.
-        (f"11月份{CORE}下降0.2%。", -0.2),
-        (f"11月份，{CORE}持平。", 0),
-        # Wording of 2025-09 and 2026-09: the cumulative rate first, then the month.
-        (
-            (
-                "<p>前三季度，全国居民消费价格（CPI）同比上涨0.9%。</p>"
-                "<p>11月份，全国居民消费价格同比上涨0.9%，环比上涨0.2%。"
-                f"前三季度，{CORE}上涨1.1%，涨幅比上年同期扩大0.5个百分点。"
-                "其中，11月份核心CPI同比上涨1.0%，比上月扩大0.1个百分点。</p>"
-            ),
-            1,
-        ),
-        # Wording of 2024-11, 2025-10 and 2026-11. The month stands at the head of the paragraph
-        # only, and is not carried over.
-        (
-            (
-                "11月份，全国居民消费价格（CPI）同比上涨0.2%，上月为下降0.3%；环比下降0.6%。"
-                f"分类别看，衣着价格上涨1.1%。{CORE}上涨0.3%，涨幅比上月扩大0.1个百分点。"
-                "1—11月份，全国居民消费价格同比上涨0.3%。"
-            ),
-            None,
-        ),
-        (f"11月份，全国居民消费价格同比上涨0.6%。{CORE}下降0.2%。", None),
-        # Whatever span comes in between, in whatever words.
-        *(
-            (f"11月份，全国居民消费价格同比上涨0.9%。{span}，{CORE}上涨1.1%。", None)
-            for span in ("前三季度", "前11个月", "前十一个月", "前三季", "上月", "全年", "今年以来")
-        ),
-        *(
-            (f"11月份，{CORE[:-4]}比年初回落。{span}，{CORE}上涨1.1%。其中，11月份同比上涨1.0%。", None)
-            for span in ("前三季度", "前十一个月", "上月")
-        ),
-        (f"11月份，全国居民消费价格同比上涨0.9%，前十一个月{CORE}上涨1.1%。", None),
-        (f"11月份，全国居民消费价格同比上涨0.9%，{CORE}上涨0.8%。", None),
-        # Cumulative only.
-        (
-            (
-                "11月份，全国城镇调查失业率为5.1%。全年居民消费价格（CPI）与上年持平。"
-                "扣除食品和能源价格后的核心CPI上涨0.7%。11月份，居民消费价格同比上涨0.8%。"
-            ),
-            None,
-        ),
-        (f"1—11月份，全国居民消费价格同比上涨0.9%。{CORE}上涨0.8%。", None),
-        (f"1–11月份{CORE}上涨0.6%。", None),
-        # Month-on-month, with and without saying so in the same clause.
-        ("从环比看，11月份核心CPI上涨0.2%。", None),
-        ("11月份核心CPI环比上涨0.2%。", None),
-        ("11月份核心CPI上涨0.2%。", None),
-        # Another year.
-        ("上年11月份核心CPI同比上涨0.6%。", None),
-        ("2025年11月份核心CPI同比上涨0.6%。", None),
-        (f"上年前三季度{CORE}上涨0.5%。其中，11月份核心CPI同比上涨0.6%。", None),
-        (f"上年前三季度{CORE}上涨0.5%。<br>其中，11月份核心CPI同比上涨0.6%。", None),
-        # Not one plain figure of its own.
-        ("11月份核心CPI同比上涨1.0%左右。", None),
-        ("11月份核心CPI同比上涨1.0%和0.9%。", None),
-        ("11月份服务价格和核心CPI同比上涨1.0%。", None),
-        # Two different answers are no answer.
-        ("11月份核心CPI同比上涨1.0%。11月份核心CPI同比上涨0.9%。", None),
-    ],
-)
-def test_core_cpi_is_the_month_alone(body: str, expected: float | None) -> None:
-    pages = release(date(2026, 12, 15), month_rows(), body)
-    (month,) = fetch("month", pages, date(2026, 11, 30))
-    assert month["values"].get("core_cpi_yoy") == expected
-    # A figure is printed, so a gap has its reason.
-    assert month.get("unread") == (["core_cpi_yoy"] if expected is None else None)
-    if expected is None:
-        assert "写明本期月份" in gap(month, "core_cpi_yoy")
-
-
-def test_a_core_cpi_without_a_figure_is_not_an_unread_one() -> None:
-    pages = release(date(2026, 12, 15), month_rows(), "核心CPI温和回升。")
-    (month,) = fetch("month", pages, date(2026, 11, 30))
-    assert "core_cpi_yoy" not in month["values"] and "unread" not in month
-
-
-def test_a_core_cpi_left_out_is_no_reason_to_ask_again_every_week() -> None:
-    spec, now = nbs.FEEDS["nbs_month"], datetime(2026, 12, 26)
-    known = {
-        p: {"values": dict.fromkeys(spec["fields"], 1)} for p, _ in storage.periods(spec, now)
-    }
-    checks = {
-        p: {"checked": (now - timedelta(days=8)).isoformat(), "found": True} for p in known
-    }
-    del known["2026-11"]["values"]["core_cpi_yoy"]
-    known["2026-11"]["unread"] = ["core_cpi_yoy"]
-    assert not storage.due_ranges(checks, spec, known, now)
-    del known["2026-11"]["values"]["services_yoy"]
-    assert [list(g) for g in storage.due_ranges(checks, spec, known, now)] == [["2026-11"]]
-
-
 def test_dropped_row_is_a_gap_but_an_unreadable_one_stops_the_release() -> None:
     rows = [r for r in month_rows() if not r[0].startswith("房屋新开工")]
     (month,) = fetch("month", release(date(2026, 12, 15), rows), date(2026, 11, 30))
     assert missing_fields(nbs.FEEDS["nbs_month"], "2026-11", month["values"]) == [
-        "core_cpi_yoy",
         "new_starts",
         "new_starts_yoy",
     ]

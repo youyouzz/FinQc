@@ -6,7 +6,7 @@ and the comparison beside it are taken together or not at all."""
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from itertools import product
 
 import pytest
@@ -438,6 +438,21 @@ def test_an_unread_item_is_kept_and_named_until_it_is_read(tmp_path) -> None:
     row = _stored(tmp_path, "mof_fiscal", later)["2026-11"]
     assert (third["filled"], third["revised"], third["errors"]) == (2, 0, {})
     assert "unread" not in row and row["values"]["education_yoy"] == 1.5
+
+
+def test_an_unread_item_is_no_reason_to_ask_again_every_week() -> None:
+    spec = FEEDS["mof_fiscal"]
+    known = {
+        p: {"values": dict.fromkeys(spec["fields"], 1)} for p, _ in storage.periods(spec, NOW)
+    }
+    asked = (NOW - timedelta(days=8)).isoformat()
+    checks = {p: {"checked": asked, "found": True} for p in known}
+    latest = max(known)
+    del known[latest]["values"]["education_yoy"]
+    known[latest]["unread"] = ["education_yoy"]
+    assert not storage.due_ranges(checks, spec, known, NOW)
+    del known[latest]["values"]["interest"]
+    assert [list(g) for g in storage.due_ranges(checks, spec, known, NOW)] == [[latest]]
 
 
 def _bonds(phrase: str, period: str = "2026-11") -> dict:

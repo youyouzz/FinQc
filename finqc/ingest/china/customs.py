@@ -73,6 +73,4 @@ def _values(freq: str, page: str, last: date) -> dict[str, float]:
 def fetch(
     feed_id: str, start: date, end: date, get: Callable[..., Any]
 ) -> Iterator[dict[str, Any]]:
-    return nbs.releases(
-        "M", start, end, get, lambda *args: {"values": _values(*args)}
-    )
+    return nbs.releases("M", start, end, get, _values)

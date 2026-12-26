@@ -281,10 +281,18 @@ def test_spending_shows_the_rate_the_ministry_announced() -> None:
     assert "|全国一般公共预算支出（累计）（亿元）|103|100|+3.00%（自算）|" in body
 
 
+def test_core_cpi_has_a_section_of_its_own() -> None:
+    core = {"core_cpi_mom": -0.1, "core_cpi_yoy": 0.8, "core_cpi_ytd_yoy": 1.0}
+    rows = _rows({"2025-11": dict.fromkeys(core, 0.5), "2026-11": core})
+    body = cr.section("nbs_cpi", REGISTRY["nbs_cpi"], rows, "2026-12-24")
+    assert "核心 CPI 同比 +0.8%" in body and "观察期 **2026-11**" in body
+    assert "|核心居民消费价格环比（%）|-0.1|0.5|-0.60 个百分点|" in body
+    assert "|核心居民消费价格年初至当月平均同比（%）|1|0.5|+0.50 个百分点|" in body
+
+
 def test_month_notes_state_price_stages_output_and_housing() -> None:
     values = {
         "cpi_yoy": 0.6,
-        "core_cpi_yoy": 0.8,
         "ppi_yoy": 5.3,
         "ppi_mining_yoy": 22.8,
         "ppi_raw_yoy": 11.6,
@@ -301,7 +309,6 @@ def test_month_notes_state_price_stages_output_and_housing() -> None:
     ):
         values |= {key: 5000.0 + i, key + "_yoy": -10.0 - i}
     text = "\n".join(cr.insights("nbs_month", _rows({"2026-02": values})))
-    assert "核心 CPI 同比 +0.8%" in text
     assert "采掘 +22.8%，原材料 +11.6%，加工 +3%，生活资料 -0.4%" in text
     assert "购进价格同比 +8.4%，减出厂价格为 **+3.1 个百分点**" in text
     # February carries only the January-February total.
